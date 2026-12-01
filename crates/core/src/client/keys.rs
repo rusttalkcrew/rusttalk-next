@@ -23,6 +23,7 @@ use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{MessageBody, Server, chat::Opened};
@@ -114,6 +115,33 @@ pub struct Verified {
 
 /// Wraps between refreshes of the still-missing set.
 const WRAP_BATCH: usize = 20;
+
+/// Wait per device ahead in the turn order for shared key work, and the longest wait.
+const TURN_STEP: Duration = Duration::from_millis(250);
+const TURN_MAX: Duration = Duration::from_secs(3);
+
+/// How long this device waits before taking shared key work (a rotation, or wraps for a
+/// device). Every member ranks the devices by the same hash of `task`, so the first online
+/// one acts and the rest find the work done instead of all racing it.
+fn turn_delay<'a>(task: &[u8], me: &str, devices: impl Iterator<Item = &'a str>) -> Duration {
+    let place = |device: &str| -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"rusttalk-key-turn-v1")
+            .chain_update(task)
+            .chain_update(device)
+            .finalize()
+            .into()
+    };
+    let mine = place(me);
+    let ahead = devices.filter(|d| *d != me && place(d) < mine).count();
+    TURN_STEP
+        .saturating_mul(u32::try_from(ahead).unwrap_or(u32::MAX))
+        .min(TURN_MAX)
+}
+
+fn turn_task(kind: &[u8], scope: Scope, epoch: i64, device: &str) -> Vec<u8> {
+    [kind, &scope.id, &epoch.to_le_bytes(), device.as_bytes()].concat()
+}
 
 /// An authenticated client with a live event stream and an in-memory epoch key store.
 pub struct KeyClient<'a> {
@@ -459,6 +487,7 @@ impl<'a> KeyClient<'a> {
     /// Reconcile the current directory, missing envelopes and rotations. SQLite decides races.
     pub async fn sync(&mut self) -> Result<()> {
         let mut waited = false;
+        let mut turned = false;
         let mut attempted = HashSet::new();
         loop {
             let state = self.key_state().await?;
@@ -634,6 +663,22 @@ impl<'a> KeyClient<'a> {
             }
             refetch |= self.rekey_dms().await?;
 
+            // A rotation the server asked for reaches every online reader at once: take turns.
+            let scheduled = (self.scopes.iter())
+                .filter(|s| s.rotate && s.epoch > 0 && !missing.contains(&s.scope))
+                .map(|s| (s.scope, s.epoch))
+                .min_by_key(|(scope, _)| scope.id);
+            if let Some((scope, epoch)) = scheduled
+                && !turned
+            {
+                turned = true;
+                let delay = self.turn_delay(&turn_task(b"rotate", scope, epoch, ""), None);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+
             let states: Vec<_> = (self.scopes.iter())
                 .map(|state| (state.scope, state.epoch, state.rotate))
                 .collect();
@@ -681,13 +726,26 @@ impl<'a> KeyClient<'a> {
                         !held.excluded.contains(&keys::certificate_id(device))
                     })
             });
-            if !pending.is_empty() {
-                // Every online member sees the same need; a random pause lets one wrap and the rest skip.
-                let [a, b, ..] = *keys::random_key()?;
-                let pause = u64::from(u16::from_le_bytes([a, b])) % 3001;
-                tokio::time::sleep(Duration::from_millis(pause)).await;
-                let fresh = self.key_state().await?.pending;
-                pending.retain(|need| fresh.contains(need));
+            // Every online holder sees the same needs. The epoch's creator wraps at once; the
+            // rest wait their turn, so one wraps and the others find little or nothing left.
+            if let Some(first) = pending
+                .iter()
+                .min_by_key(|need| (&need.device, need.scope.id, need.epoch))
+            {
+                let mine = self.identity.certificate.signing_key().to_bytes();
+                let created = (self.keys.get(&(first.scope, first.epoch)))
+                    .is_some_and(|held| held.sender_device == mine);
+                let delay = if created {
+                    Duration::ZERO
+                } else {
+                    let task = turn_task(b"wrap", first.scope, first.epoch, &first.device);
+                    self.turn_delay(&task, Some(&first.device))
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                    let fresh = self.key_state().await?.pending;
+                    pending.retain(|need| fresh.contains(need));
+                }
             }
             // Shuffled so members that wake together start on different devices, and
             // refreshed every 20 wraps to skip needs another member already met.
@@ -973,6 +1031,15 @@ impl<'a> KeyClient<'a> {
     pub fn devices_generation(&self) -> u64 {
         self.devices_generation
             .max(REVOKED_AT.load(Ordering::Acquire))
+    }
+
+    /// This device's place in the turn order for `task`, among the known devices but `skip`.
+    fn turn_delay(&self, task: &[u8], skip: Option<&str>) -> Duration {
+        let me = encode(self.identity.certificate.signing_key().as_bytes());
+        let others = (self.devices.keys())
+            .map(String::as_str)
+            .filter(|device| Some(*device) != skip);
+        turn_delay(task, &me, others)
     }
 
     pub(super) fn device(&self, id: &str) -> Option<&DeviceCertificate> {
@@ -1958,6 +2025,33 @@ mod tests {
     use super::*;
     use crate::identity::DeviceIdentity;
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+    #[test]
+    fn exactly_one_device_takes_each_key_task_first() {
+        let devices: Vec<String> = (0..40).map(|n| format!("device-{n}")).collect();
+        let delays = |task: &[u8]| -> Vec<Duration> {
+            (devices.iter())
+                .map(|me| turn_delay(task, me, devices.iter().map(String::as_str)))
+                .collect()
+        };
+        let scope = Scope {
+            kind: Kind::Channel,
+            id: [7; 32],
+        };
+        let rotate = delays(&turn_task(b"rotate", scope, 3, ""));
+        assert_eq!(rotate.iter().filter(|d| d.is_zero()).count(), 1);
+        assert_eq!(rotate.iter().filter(|d| **d == TURN_STEP).count(), 1);
+        assert!(rotate.iter().all(|d| *d <= TURN_MAX));
+        assert_eq!(rotate, delays(&turn_task(b"rotate", scope, 3, "")));
+        // Another epoch or task picks another order, so no device always goes first.
+        let firsts: HashSet<_> = (1..20)
+            .map(|epoch| {
+                let order = delays(&turn_task(b"wrap", scope, epoch, "device-0"));
+                order.iter().position(Duration::is_zero)
+            })
+            .collect();
+        assert!(firsts.len() > 1);
+    }
 
     async fn socket_pair() -> (
         WebSocketStream<tokio::io::DuplexStream>,

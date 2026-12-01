@@ -11,6 +11,8 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- When people leave a busy server, the apps still online no longer all race to make the new keys, so people joining get their keys reliably.
+
 ## v0.13.0 - 2026-12-01
 
 - What's new and Updates in Settings no longer show their title twice.
