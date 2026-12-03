@@ -4,6 +4,7 @@ pub mod backfill;
 mod calendar;
 mod chat;
 mod files;
+pub mod friend_queue;
 mod keys;
 mod metadata;
 mod reports;
@@ -26,6 +27,7 @@ pub use files::{
     FileClient, Progress, UploadRejected, decode_frames, decode_frames_until, decode_image,
     decode_thumbnail, prepare_file,
 };
+pub use friend_queue::FriendQueue;
 pub use keys::{DmPin, KeyClient, Step, Verified, invite_name};
 pub use metadata::{decode_profile_first_frame, decode_profile_image};
 pub use reports::{

@@ -6,13 +6,13 @@ use anyhow::{Context, Result, ensure};
 use reqwest::{Method, StatusCode};
 use rusttalk_core::{
     auth::encode,
-    client::{FriendSignal, KeyClient, MessageBody, Server},
+    client::{FriendQueue, FriendSignal, KeyClient, MessageBody, Server},
     keys::{self, Scope},
-    messages::{VoiceAnswer, VoiceRequest},
+    messages::{KeyLink, VoiceAnswer, VoiceRequest},
 };
 use serde_json::json;
 
-use super::super::{compose, compose_bytes, pin_dm_as_peer, receive_key, rejected};
+use super::super::{compose, compose_bytes, pin_dm_as_peer, receive_key, rejected, wait};
 
 const BOTH: &str = "W70 Beryl DM on both servers";
 const REPLY: &str = "W70 Iolite DM reply on both servers";
@@ -299,6 +299,145 @@ pub async fn friends(
     (peer.0.post_message(&dms[0].id, id, &message(answer))).await?;
     newest_voice_request(owner.0, dms[0], answer).await?;
     println!("W294 a voice request and its answer arrived as encrypted DM messages");
+    Ok(())
+}
+
+/// A friend request across a re-key whose envelope comes late (#753): the other
+/// person announces and starts a new DM epoch but wraps it for the sender only
+/// later. The send in the old epoch gets a 409; without the new key it can't go,
+/// so the app keeps it waiting. Once the envelope is there, the new epoch is
+/// trusted (its key link) and the same request goes and arrives as one.
+pub async fn late_key(
+    server: &Server,
+    owner: &mut KeyClient<'_>,
+    peer: &mut KeyClient<'_>,
+    dm: Scope,
+) -> Result<()> {
+    let (me, them) = (
+        *owner.identity.certificate.person_id(),
+        *peer.identity.certificate.person_id(),
+    );
+    owner.sync().await?;
+    peer.sync().await?;
+    let (epoch, _) = owner.current_key(dm)?;
+    ensure!(
+        peer.current_key(dm)?.0 == epoch,
+        "the two people were on different DM epochs"
+    );
+    // The peer's side: a key link in the old epoch, then the new epoch with only its
+    // own envelope, as when it went offline before wrapping for the owner.
+    let next = epoch + 1;
+    let key = keys::random_key()?;
+    let context = keys::EnvelopeContext::new_dm(
+        server.known_server().server_id,
+        dm,
+        next,
+        &key,
+        keys::dm_pair(them, me),
+    );
+    let link = MessageBody {
+        key_link: Some(KeyLink {
+            epoch: next,
+            commitment: context.commitment,
+        }),
+        ..Default::default()
+    };
+    peer.post_message(&dm.id, *keys::random_key()?, &link)
+        .await?;
+    let envelope = context.wrap(&key, &peer.identity.certificate, peer.identity)?;
+    let reply = peer
+        .request(Method::POST, "/v1/keys/epochs")
+        .json(&json!({
+            "scope": dm,
+            "epoch": next,
+            "commitment": encode(&context.commitment),
+            "envelope": encode(&envelope),
+        }))
+        .send()
+        .await?;
+    ensure!(
+        reply.status() == StatusCode::CREATED,
+        "starting the new DM epoch failed: {}",
+        reply.status()
+    );
+    // The owner's side: the request in the old epoch is refused with a 409.
+    let request = *keys::random_key()?;
+    let body = MessageBody {
+        friend: Some(FriendSignal::Request),
+        friend_sent: 1,
+        ..Default::default()
+    };
+    let refused = owner.post_message(&dm.id, request, &body).await;
+    ensure!(
+        refused
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<reqwest::Error>())
+            .and_then(reqwest::Error::status)
+            == Some(StatusCode::CONFLICT),
+        "a message in a DM epoch that just ended was not refused with a 409"
+    );
+    // Its key is late: after syncing there is still nothing to send with.
+    owner.sync().await?;
+    ensure!(
+        owner.current_key(dm).is_err(),
+        "the owner held a DM key nobody wrapped for it"
+    );
+    ensure!(
+        owner.post_message(&dm.id, request, &body).await.is_err(),
+        "a message went out without the DM's current key"
+    );
+    // The app keeps the refused request in its friend queue until the key comes.
+    let mut queue = FriendQueue::new();
+    queue.park(dm.id, them, request, None);
+    owner.sync().await?;
+    ensure!(
+        queue
+            .due(std::time::Instant::now(), |_| owner.current_key(dm).is_ok())
+            .is_empty(),
+        "the request went out without the late DM key"
+    );
+    // The peer comes back and wraps; the owner gets the key and trusts the epoch.
+    peer.sync().await?;
+    wait::until(
+        owner,
+        "the late DM key",
+        async |client| Ok(client.current_key(dm).is_ok_and(|(at, _)| at >= next)),
+        |_| false,
+    )
+    .await?;
+    // The same check as the app's after a 409 (`dm_safe`): an epoch still in its
+    // recovery wait is tried at once, which finds the key link.
+    if !owner.dm_private(&dm.id, &them) {
+        owner.rekey_now();
+        owner.sync().await?;
+    }
+    ensure!(
+        owner.dm_private(&dm.id, &them),
+        "the re-keyed DM was not private to the two people"
+    );
+    // Repeated key events make the real queue ready once: exactly one copy goes.
+    let mut delivered = 0;
+    for _ in 0..5 {
+        owner.sync().await?;
+        let keyed = owner.current_key(dm).is_ok();
+        for id in queue.due(std::time::Instant::now(), |_| keyed) {
+            owner.post_message(&dm.id, id, &body).await?;
+            delivered += 1;
+        }
+    }
+    ensure!(
+        delivered == 1,
+        "the queued request went out {delivered} times"
+    );
+    peer.sync().await?;
+    newest_request(peer, dm, request).await?;
+    let copies = peer.message_page(&dm.id, None, 100).await?;
+    ensure!(
+        copies.iter().filter(|record| record.id == request).count() == 1,
+        "the friend request arrived more than once"
+    );
+    println!("W753 a friend request refused with a 409 went out once the late DM key came");
     Ok(())
 }
 

@@ -557,7 +557,7 @@ pub(super) async fn post(
     // Its files may have uploaded over an earlier connection, which saw this DM as
     // private: this one must too, or the message (and its files' keys) stays here.
     if let Some(peer) = peer
-        && !super::dm_ready(ctx, url, client, state, &channel, &peer).await
+        && !super::dm_safe(ctx, url, client, state, &channel, &peer).await
     {
         let files = client.file_client();
         discard(&files, &body.attachments[kept..]).await;
@@ -577,19 +577,21 @@ pub(super) async fn post(
     if pacing.tries > 0 {
         ctx.send(Update::SlowDown(url.clone(), channel, false));
     }
-    // The other person re-keyed the DM just now: take the new key and send once more,
-    // whatever this was (text, sticker, file or friend message).
+    // The other person re-keyed the DM just now: wait for the new key (they wrap it
+    // for us after a short random pause) and send once more, whatever this was
+    // (text, sticker, file or friend message).
+    // The new key gets the same check as the first send's.
     if let Some(peer) = peer
         && posted.as_ref().is_err_and(conflict)
     {
-        posted = match client.sync().await {
-            // The new key must be the pair's alone, as for the first try.
-            Ok(()) if !client.dm_private(&channel, &peer) => {
-                Err(anyhow::anyhow!("this DM's key may be held by someone else"))
-            }
-            Ok(()) => post_once(client, &channel, id, page, &body).await,
-            Err(error) => Err(error),
-        };
+        super::dm_key(client, super::dm_scope(channel)).await;
+        if !super::dm_safe(ctx, url, client, state, &channel, &peer).await {
+            let files = client.file_client();
+            discard(&files, &body.attachments[kept..]).await;
+            at_most(CLEANUP, discard(&files, &leftover)).await;
+            return Ok(false);
+        }
+        posted = post_once(client, &channel, id, page, &body).await;
     }
     let (record, posted_body) = match posted {
         Ok(record) => {

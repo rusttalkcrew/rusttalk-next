@@ -39,6 +39,26 @@ impl Home {
             .collect()
     }
 
+    /// Whether a friend message to them waits for a server to take it.
+    pub(super) fn friend_waiting(&self, person: &Id) -> bool {
+        self.friend_outbox.waiting(person)
+    }
+
+    /// Send the friend messages no server took yet that can go over the server at
+    /// `index`, which just came online (after a restart too).
+    pub(super) fn resend_friends(&self, index: usize) {
+        let waiting: Vec<_> = self.friend_outbox.entries().cloned().collect();
+        for entry in waiting {
+            let Some(signal) = entry.signal() else {
+                continue;
+            };
+            if self.reachable(&entry.person).contains(&index) {
+                let draft = friend_draft(entry.person, entry.id, signal, entry.at);
+                self.servers[index].send(Command::Send(draft));
+            }
+        }
+    }
+
     /// Do something about someone, tell them when it concerns them, and sync it.
     pub(super) fn befriend(&mut self, person: Id, act: Act, now: f64) {
         let targets = self.reachable(&person);
@@ -49,6 +69,10 @@ impl Home {
         }
         let name = self.peer_name(&person);
         let was_blocked = self.friends.is_blocked(&person);
+        // What still waits on a server, online or not, is replaced by what is said now.
+        for server in &self.servers {
+            server.send(Command::DropFriend(person));
+        }
         if let Some(signal) = self.friends.act(person, act, &name, now_ms()) {
             self.signal(person, signal, &targets);
         }
@@ -83,33 +107,17 @@ impl Home {
     }
 
     /// Send a friend message in the DM on each server, with one ID so the copies merge.
-    fn signal(&self, person: Id, signal: FriendSignal, targets: &[usize]) {
+    fn signal(&mut self, person: Id, signal: FriendSignal, targets: &[usize]) {
         let Ok(id) = rusttalk_core::keys::random_key() else {
             tracing::warn!("no randomness for a message ID");
             return;
         };
+        let at = now_ms().max(0) as u64;
+        // Waits here until a server has it, over restarts too.
+        self.friend_outbox.add(person, *id, signal, at);
         for index in targets {
-            self.servers[*index].send(Command::Send(Draft {
-                forum_post: false,
-                queued: Default::default(),
-                id: *id,
-                channel: [0; 32],
-                peer: Some(person),
-                text: String::new(),
-                reply_to: None,
-                edit_of: None,
-                revision: 0,
-                files: Vec::new(),
-                sensitive: false,
-                keep: Vec::new(),
-                sticker: None,
-                friend: Some((signal, now_ms().max(0) as u64)),
-                poke: false,
-                poll: None,
-                voice_request: None,
-                preview: None,
-                inline: Vec::new(),
-            }));
+            let draft = friend_draft(person, *id, signal, at);
+            self.servers[*index].send(Command::Send(draft));
         }
     }
 
@@ -133,7 +141,8 @@ impl Home {
                 now_ms(),
             );
         if let Some(answer) = answer {
-            self.signal(peer, answer, &self.reachable(&peer));
+            let targets = self.reachable(&peer);
+            self.signal(peer, answer, &targets);
         }
         self.publish_friends();
     }
@@ -509,6 +518,8 @@ fn list(ui: &mut Ui, home: &mut Home, now: f64) {
             let presence = home.presence(person);
             let caption = match relation {
                 Relation::Incoming => t!("friends.wants"),
+                // Not "sent" while it waits for their key somewhere.
+                Relation::Outgoing if home.friend_waiting(person) => t!("friends.waiting"),
                 Relation::Outgoing => t!("friends.sent"),
                 Relation::Blocked => t!("friends.tab_blocked"),
                 _ => match presence {
@@ -674,6 +685,31 @@ pub fn line(signal: FriendSignal, name: &str) -> String {
     match signal {
         FriendSignal::Accept => t!("friends.line_accept", name = name),
         _ => t!("friends.line_request", name = name),
+    }
+}
+
+/// A friend message to `person`: the same ID on every server and every try.
+fn friend_draft(person: Id, id: Id, signal: FriendSignal, at: u64) -> Draft {
+    Draft {
+        forum_post: false,
+        queued: Default::default(),
+        id,
+        channel: [0; 32],
+        peer: Some(person),
+        text: String::new(),
+        reply_to: None,
+        edit_of: None,
+        revision: 0,
+        files: Vec::new(),
+        sensitive: false,
+        keep: Vec::new(),
+        sticker: None,
+        friend: Some((signal, at)),
+        poke: false,
+        poll: None,
+        voice_request: None,
+        preview: None,
+        inline: Vec::new(),
     }
 }
 

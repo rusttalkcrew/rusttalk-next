@@ -1518,6 +1518,7 @@ friends.empty_pending = No friend requests.
 friends.empty_blocked = You haven't blocked anyone.
 friends.wants = Wants to be friends
 friends.sent = Request sent
+friends.waiting = Waiting to send
 friends.offline = Offline
 friends.more = More
 friends.remove = Remove friend

@@ -27,6 +27,7 @@ mod dm;
 mod emoji;
 mod emoji_zip;
 mod files;
+mod friend_outbox;
 mod friends;
 mod home;
 mod hotkeys;

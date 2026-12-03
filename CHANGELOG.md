@@ -34,6 +34,7 @@ Unreleased under the new version and date.
 - The quick switcher is a plain search box with one-line results, finds servers too, and narrows with @ (people), # (text channels), ! (voice channels) and * (servers); Settings are found by typing.
 - A voice channel's header floats over the call with the call's own buttons and shows while the pointer is on it; the show or hide chat button sits at the call's bottom left.
 - Put servers in folders: drop a server onto another, or use Move to folder in its menu. Click a folder to open or close it, and give it a name and colour in Folder settings. Folders are the same on all your devices.
+- A first friend request to someone you never messaged no longer gets lost when their app changes the new chat's key at once. If that key comes late or sending fails, Friends says Waiting to send until a server has it, and it goes out again after a restart.
 
 ## v0.13.0 - 2026-12-01
 

@@ -1514,6 +1514,7 @@ friends.empty_pending = フレンド申請はありません。
 friends.empty_blocked = ブロックしている人はいません。
 friends.wants = フレンド申請が届いています
 friends.sent = 申請済み
+friends.waiting = 送信待ち
 friends.offline = オフライン
 friends.more = その他
 friends.remove = フレンドから削除

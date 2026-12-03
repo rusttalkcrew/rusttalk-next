@@ -148,6 +148,8 @@ pub struct Home {
     /// Friends, requests and blocks; synced between this person's devices only.
     pub(crate) friends: Friends,
     friends_tab: friends::Tab,
+    /// Friend messages no server confirmed yet; kept on this device only.
+    friend_outbox: crate::friend_outbox::Outbox,
     /// What the Friends page is searched for.
     friends_search: String,
     /// Pokes received and sent; kept on this device only.
@@ -493,6 +495,7 @@ impl Home {
             friends_tab: friends::Tab::default(),
             friends_search: String::new(),
             pokes: crate::pokes::Pokes::open(data_dir.join("pokes.json")),
+            friend_outbox: crate::friend_outbox::Outbox::open(data_dir.join("friend_outbox.json")),
             nsfw_agreed: nsfw::Agreed::open(data_dir.join("nsfw_agreed.json")),
             popup: None,
             requests: Default::default(),
@@ -1729,8 +1732,12 @@ impl Home {
                         thread.forget(&address);
                     }
                 }
+                let online = status == Status::Online;
                 server.status = status;
                 self.load_dms(index);
+                if online {
+                    self.resend_friends(index);
+                }
             }
             Update::Compatibility(address, compatibility) => {
                 if let Some(index) = self.index(&address) {
@@ -2422,6 +2429,7 @@ impl Home {
                     forum::send_part(chat, (server.view_as.as_ref(), &server.commands), next);
                 }
             }
+            Update::FriendSent(peer, id) => self.friend_outbox.delivered(&peer, &id),
             Update::Unsent(address, draft) => {
                 if draft.forum_post {
                     if let Some(index) = self.index(&address)
@@ -9383,6 +9391,7 @@ mod tests {
     mod emoji;
     mod empty_categories;
     mod file_limits;
+    mod friend_waiting;
     mod full_screen;
     mod gallery;
     mod image_reload;

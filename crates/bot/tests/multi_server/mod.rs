@@ -313,6 +313,9 @@ pub async fn exercise(
     )
     .await
     .context("W71 friends over a DM")?;
+    dm::late_key(server_a, &mut *owner_a, &mut peer_a, dms[0])
+        .await
+        .context("W753 a friend request across a late DM key")?;
 
     #[cfg(feature = "media")]
     {

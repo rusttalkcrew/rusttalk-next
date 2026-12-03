@@ -173,6 +173,10 @@ pub enum Command {
     /// Load the page before a message: channel, oldest loaded message.
     Older(Id, Id),
     Send(Draft),
+    /// Forget the friend messages to this person still waiting here: something newer
+    /// was said (a cancel, a block). Taken also while offline, so a cancel made then
+    /// never lets the old request out on reconnect.
+    DropFriend(Id),
     /// Channel, message, and the IDs of its stored files to remove too.
     Delete(Id, Id, Id, Vec<Id>),
     /// Check that a deleted DM copy (channel, message) is really gone here.
@@ -579,6 +583,8 @@ pub enum Update {
     Synced(Box<Synced>),
     /// Sending this message failed; put it back in the composer.
     Unsent(Url, Draft),
+    /// A server has the friend message with this ID to this person.
+    FriendSent(Id, Id),
     /// Slow mode refused a message in this channel: the seconds to wait.
     SlowMode(Url, Id, u64),
     ForumSent(Url, Id, Id),
@@ -978,6 +984,7 @@ struct State {
     identities: voice::Identities,
     /// DMs the server relabelled, already warned about.
     relabelled: HashSet<Id>,
+    parked: Parked,
     /// The voice room LiveKit last removed this device from, and when: a move notice for
     /// it may arrive just after.
     removed_from: Option<(Id, std::time::Instant)>,
@@ -1602,6 +1609,13 @@ async fn offline<T>(
                         }
                     }
                 }
+                Command::DropFriend(person) => {
+                    state.parked.drop_person(&person);
+                    if let Some(queued) = queued.as_deref_mut() {
+                        queued.push_back(Command::DropFriend(person));
+                        drop_cancelled_friends(queued);
+                    }
+                }
                 command @ Command::JoinVoice(_) => {
                     if let Some(channel) = voice::close(ctx, state) {
                         ctx.send(Update::Call(url.clone(), channel, None));
@@ -1667,6 +1681,7 @@ fn refuse(ctx: &Ctx, url: &Url, command: Command) {
         | Command::SetBanner(_)
         | Command::SetGuestbookMode(_)
         | Command::CheckGone(..)
+        | Command::DropFriend(_)
         | Command::Backfill(_) => {}
         Command::ShareApp(app) => {
             ctx.send(Update::AppStopped(app.id));
@@ -1889,6 +1904,12 @@ async fn serve(
     *resumed = true;
     apply_keys(ctx, url, client, state);
     voice::name_audio(ctx, client, state);
+    // `resume` already showed the server online without reading commands, so a Cancel
+    // or Block made meanwhile still has to drop its waiting request before it goes out.
+    while let Ok(command) = commands.try_recv() {
+        queued.push_back(command);
+    }
+    drop_cancelled_friends(queued);
     // What was asked while connecting. Never drain commands over a stale route.
     while let Some(command) = queued.pop_front() {
         if route_rx.has_changed().unwrap_or(false)
@@ -1901,6 +1922,8 @@ async fn serve(
         }
         run_command(ctx, url, client, state, command).await;
     }
+    // Only now, with every queued cancel applied, send what still waits.
+    send_parked(ctx, url, client, state).await;
     let mut stats = tokio::time::interval(Duration::from_secs(2));
     let retry_every = Duration::from_secs(30);
     let mut avatar_retry =
@@ -1918,6 +1941,14 @@ async fn serve(
         let rekey = client.next_rekey();
         let rekey_due = async move {
             match rekey {
+                Some(at) => tokio::time::sleep_until(at.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        // A failed friend message is tried again after its wait, also on a quiet server.
+        let friend_retry = state.parked.next_retry();
+        let friend_due = async move {
+            match friend_retry {
                 Some(at) => tokio::time::sleep_until(at.into()).await,
                 None => std::future::pending().await,
             }
@@ -1951,6 +1982,7 @@ async fn serve(
                         tracing::warn!(error = %format_args!("{error:#}"), "key sync for new events failed");
                         return End::Error;
                     }
+                    send_parked(ctx, url, client, state).await;
                 }
                 // Only wraps for other devices wait on this: a failure is tried again
                 // later, and keys it learned apply right away.
@@ -1986,6 +2018,7 @@ async fn serve(
                         tracing::warn!(error = %format_args!("{error:#}"), "handling a server event failed");
                     }
                     apply_keys(ctx, url, client, state);
+                    send_parked(ctx, url, client, state).await;
                 }
                 Ok(None) => return End::Closed(client.close_reason.clone()),
                 Err(error) => {
@@ -2008,6 +2041,7 @@ async fn serve(
                         if let Err(error) = retry_messages(ctx, url, client, state).await {
                             tracing::warn!(%error, "retrying messages after re-key failed");
                         }
+                        send_parked(ctx, url, client, state).await;
                     },
                     Err(error) => {
                         tracing::warn!(error = %format_args!("{error:#}"), "DM key recovery failed");
@@ -2016,6 +2050,7 @@ async fn serve(
                     }
                 }
             }
+            () = friend_due => send_parked(ctx, url, client, state).await,
             () = tokio::time::sleep(refresh) => {
                 if let Err(error) = client.refresh().await {
                     tracing::warn!(error = %format_args!("{error:#}"), "token refresh failed");
@@ -2474,6 +2509,33 @@ async fn send(
         && let Some(wait) = error.downcast_ref::<rusttalk_core::client::SlowMode>()
     {
         ctx.send(Update::SlowMode(url.clone(), target.0, wait.0));
+    }
+    // A friend message has no composer to go back to: it waits here for the DM's
+    // key, or after a failed send tries again a little later, with the same ID.
+    if let Some(peer) = draft.peer.filter(|_| draft.friend.is_some()) {
+        match &sent {
+            Ok(true) => ctx.send(Update::FriendSent(peer, draft.id)),
+            // Refused on purpose (the DM isn't private): the app's outbox tries again
+            // on the next connection.
+            Ok(false) => {}
+            Err(error) => {
+                // A lost reply can hide a successful commit: check this device's
+                // message with the same ID before sending it again.
+                if let Ok(record) = client.message(&target.0, &draft.id).await
+                    && record.person == *ctx.identity.certificate.person_id()
+                    && record.sender_device == ctx.identity.certificate.signing_key().to_bytes()
+                {
+                    ctx.send(Update::FriendSent(peer, draft.id));
+                    return Ok(());
+                }
+                tracing::info!(error = %format_args!("{error:#}"), "friend message waits to be sent again");
+                let keyed = client.current_key(dm_scope(target.0)).is_ok();
+                let retry = keyed.then(|| std::time::Instant::now() + FRIEND_RETRY);
+                state.parked.park(target.0, peer, draft, retry);
+                return Ok(());
+            }
+        }
+        return sent.map(|_| ());
     }
     if matches!(sent, Ok(true)) && draft.forum_post {
         ctx.send(Update::ForumSent(url.clone(), target.0, draft.id));
@@ -3277,7 +3339,12 @@ async fn on_command(
         Command::Older(channel, before) => {
             page(ctx, url, client, state, channel, Some(before)).await;
         }
+        Command::DropFriend(person) => state.parked.drop_person(&person),
         Command::Send(draft) => {
+            // A newer friend message replaces one still waiting here.
+            if let Some(peer) = draft.peer.filter(|_| draft.friend.is_some()) {
+                state.parked.drop_person(&peer);
+            }
             // Sent after a message whose files are still uploading: it waits for it.
             let Some(mut draft) = state.jobs.wait(draft) else {
                 return Ok(());
@@ -3290,13 +3357,25 @@ async fn on_command(
             let channel = match channel {
                 Ok(channel) => channel,
                 Err(error) => {
-                    ctx.send(Update::Unsent(url.clone(), draft));
+                    // No DM channel to send on yet: a friend message goes back in
+                    // the queue and tries again, instead of waiting for a reconnect.
+                    if let Some(peer) = draft.peer.filter(|_| draft.friend.is_some()) {
+                        let retry = Some(std::time::Instant::now() + FRIEND_RETRY);
+                        state.parked.park(draft.channel, peer, draft, retry);
+                    } else {
+                        ctx.send(Update::Unsent(url.clone(), draft));
+                    }
                     return Err(error);
                 }
             };
-            // A missing key fails below as before.
+            // A DM just made (a first friend request, say) can get a new key from
+            // the other side at once; until its envelope is here, sending fails. Wait
+            // for it a moment, syncing.
+            if draft.peer.is_some() && client.current_key(dm_scope(channel)).is_err() {
+                dm_key(client, dm_scope(channel)).await;
+            }
             if let Some(peer) = draft.peer
-                && !dm_ready(ctx, url, client, state, &channel, &peer).await
+                && !dm_safe(ctx, url, client, state, &channel, &peer).await
             {
                 ctx.send(Update::Unsent(url.clone(), draft));
                 return Ok(());
@@ -3746,10 +3825,18 @@ async fn dm_channel(
     Ok(scope.id)
 }
 
-/// Whether a DM message can go: only to a DM that just the two people can read, pinned
-/// to this person, with a key from one of their devices. Says why when it can't. A
-/// channel without a key passes here: sending fails on it.
-async fn dm_ready(
+/// A DM channel's key scope.
+fn dm_scope(channel: Id) -> rusttalk_core::keys::Scope {
+    rusttalk_core::keys::Scope {
+        kind: rusttalk_core::keys::Kind::Channel,
+        id: channel,
+    }
+}
+
+/// Whether a message may go to this DM: only one just the two people can read,
+/// pinned to this person, with a key from one of their devices. Says so when not.
+/// A missing key is no reason here; sending fails on it.
+async fn dm_safe(
     ctx: &Ctx,
     url: &Url,
     client: &mut KeyClient<'_>,
@@ -3757,11 +3844,7 @@ async fn dm_ready(
     channel: &Id,
     peer: &Id,
 ) -> bool {
-    let scope = rusttalk_core::keys::Scope {
-        kind: rusttalk_core::keys::Kind::Channel,
-        id: *channel,
-    };
-    if client.current_key(scope).is_err()
+    if client.current_key(dm_scope(*channel)).is_err()
         || client.dm_private(channel, peer)
         || recovered(ctx, url, client, state, channel, peer).await
     {
@@ -3772,6 +3855,65 @@ async fn dm_ready(
     ctx.send(Update::Failed(t!("net.dm_not_private", server = server)));
     false
 }
+
+/// Send the parked friend messages that are due: their DM key is here, and a failed
+/// one waited its turn.
+async fn send_parked(ctx: &Ctx, url: &Url, client: &mut KeyClient<'_>, state: &mut State) {
+    let now = std::time::Instant::now();
+    let keyed = |channel: &Id| client.current_key(dm_scope(*channel)).is_ok();
+    for draft in state.parked.due(now, keyed) {
+        run_command(ctx, url, client, state, Command::Send(draft)).await;
+    }
+}
+
+/// How long a friend message waits after a failed send before it tries again.
+const FRIEND_RETRY: Duration = Duration::from_secs(30);
+
+/// Friend messages waiting here, one per person (the newest said): for the DM's
+/// key, or until `not_before` after a failed send.
+type Parked = rusttalk_core::client::FriendQueue<Draft>;
+
+/// A cancel queued while connecting comes before the queued friend messages it
+/// replaces are sent: drop those.
+fn drop_cancelled_friends(queued: &mut VecDeque<Command>) {
+    let dropped: Vec<(usize, Id)> = (queued.iter().enumerate())
+        .filter_map(|(at, command)| match command {
+            Command::DropFriend(person) => Some((at, *person)),
+            _ => None,
+        })
+        .collect();
+    let mut at = 0;
+    queued.retain(|command| {
+        let here = at;
+        at += 1;
+        !matches!(command, Command::Send(draft)
+            if draft.friend.is_some()
+                && dropped.iter().any(|(drop_at, person)| *drop_at > here && draft.peer == Some(*person)))
+    });
+}
+
+/// Sync until this DM's current key is here, for a few seconds at most; the send
+/// after it reports a key that never came. Syncs first: a key held here can be
+/// stale when the other side re-keyed the DM just now.
+async fn dm_key(client: &mut KeyClient<'_>, scope: rusttalk_core::keys::Scope) {
+    for attempt in 0..DM_KEY_TRIES {
+        if attempt > 0 {
+            tokio::time::sleep(DM_KEY_WAIT).await;
+        }
+        if let Err(error) = client.sync().await {
+            tracing::warn!(error = %format_args!("{error:#}"), "DM key sync failed");
+            return;
+        }
+        if client.current_key(scope).is_ok() {
+            return;
+        }
+    }
+}
+
+/// How often and how long `dm_key` waits for a DM's key: longer than the other
+/// side's random pause (up to 3 s) before it wraps a new key for us.
+const DM_KEY_TRIES: u32 = 10;
+const DM_KEY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A DM message waits on an epoch that isn't trusted yet: try to recover it now
 /// instead of at the next scheduled attempt. Whether the DM is private afterwards.
@@ -4783,5 +4925,90 @@ mod protocol_tests {
         )
         .await;
         assert!(matches!(outcome, RecoveryWait::Quit));
+    }
+}
+
+#[cfg(test)]
+mod parked_tests {
+    use super::*;
+    use rusttalk_core::client::FriendSignal;
+
+    fn friend(peer: u8, id: u8, signal: FriendSignal) -> Draft {
+        Draft {
+            forum_post: false,
+            queued: Default::default(),
+            id: [id; 32],
+            channel: [0; 32],
+            peer: Some([peer; 32]),
+            text: String::new(),
+            reply_to: None,
+            edit_of: None,
+            revision: 0,
+            files: Vec::new(),
+            sensitive: false,
+            keep: Vec::new(),
+            sticker: None,
+            friend: Some((signal, 1)),
+            poke: false,
+            poll: None,
+            voice_request: None,
+            preview: None,
+            inline: Vec::new(),
+        }
+    }
+
+    /// A request waiting for the DM's key goes out once when it comes, however many
+    /// key events follow; one that failed waits its turn; a cancel drops it.
+    #[test]
+    fn a_parked_friend_message_goes_out_once() {
+        let now = std::time::Instant::now();
+        let dm = [9; 32];
+        let mut parked = Parked::default();
+        parked.park(dm, [1; 32], friend(1, 7, FriendSignal::Request), None);
+        assert!(parked.due(now, |_| false).is_empty(), "no key yet");
+        let sent: usize = (0..5).map(|_| parked.due(now, |_| true).len()).sum();
+        assert_eq!(sent, 1, "one delivery over repeated key events");
+
+        // Failed with the key here: not again before its retry time.
+        parked.park(
+            dm,
+            [1; 32],
+            friend(1, 7, FriendSignal::Request),
+            Some(now + FRIEND_RETRY),
+        );
+        assert_eq!(parked.next_retry(), Some(now + FRIEND_RETRY));
+        assert!(parked.due(now, |_| true).is_empty());
+        let later = parked.due(now + FRIEND_RETRY, |_| true);
+        assert_eq!(later.iter().map(|d| d.id).collect::<Vec<_>>(), [[7; 32]]);
+
+        // A newer message replaces the waiting one; a drop removes it.
+        parked.park(dm, [1; 32], friend(1, 7, FriendSignal::Request), None);
+        parked.park(dm, [1; 32], friend(1, 8, FriendSignal::Cancel), None);
+        let left = parked.due(now, |_| true);
+        assert_eq!(left.iter().map(|d| d.id).collect::<Vec<_>>(), [[8; 32]]);
+        parked.park(dm, [1; 32], friend(1, 7, FriendSignal::Request), None);
+        parked.drop_person(&[1; 32]);
+        assert!(parked.due(now, |_| true).is_empty());
+    }
+
+    /// A cancel queued while connecting drops the friend messages queued before it.
+    #[test]
+    fn a_queued_cancel_drops_the_earlier_request() {
+        let mut queued = VecDeque::from([
+            Command::Send(friend(1, 7, FriendSignal::Request)),
+            Command::Send(friend(2, 3, FriendSignal::Request)),
+            Command::DropFriend([1; 32]),
+            Command::Send(friend(1, 8, FriendSignal::Cancel)),
+        ]);
+        drop_cancelled_friends(&mut queued);
+        let left: Vec<_> = queued
+            .iter()
+            .map(|command| match command {
+                Command::Send(draft) => draft.id[0],
+                Command::DropFriend(_) => 0,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(left, [3, 0, 8]);
     }
 }
