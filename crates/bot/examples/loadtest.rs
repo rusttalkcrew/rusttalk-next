@@ -325,6 +325,13 @@ async fn leave_server(
 async fn key_step(keys: &mut KeyClient<'_>, step: Result<Option<Step>>) -> Result<()> {
     match step? {
         Some(Step::Sync) => keys.sync_queued().await,
+        // A failed wrap or rotation turn is tried again later; it doesn't end the bot.
+        Some(Step::Wrap) => {
+            if let Err(error) = keys.sync().await {
+                eprintln!("wrapping keys failed: {error:#}");
+            }
+            Ok(())
+        }
         Some(Step::Update(_)) => Ok(()),
         None => Err(anyhow!("event stream closed")),
     }
