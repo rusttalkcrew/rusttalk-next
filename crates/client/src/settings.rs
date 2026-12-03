@@ -796,6 +796,7 @@ fn account_page(ui: &mut Ui, home: &mut Home) {
     name_row(ui, home);
     bio_editor(ui, home);
     banner_row(ui, home);
+    guestbook_row(ui, home);
     local_time_rows(ui, home);
     ui::page_section(ui, t!("settings.your_id"));
     ui.weak(t!("settings.your_id_help"));
@@ -859,6 +860,53 @@ fn name_row(ui: &mut Ui, home: &mut Home) {
                 .map(|server| (server, Command::SetDisplayName(name.clone())))
                 .collect()
         });
+    }
+}
+
+/// Who may write in my guestbook (#786), on every server, and the servers where notes
+/// wait for me, each with Review.
+fn guestbook_row(ui: &mut Ui, home: &mut Home) {
+    use rusttalk_core::guestbook::Mode;
+    let saved = home.voice.audio.snapshot().guestbook_mode;
+    let mut mode = saved;
+    let help = t!("settings.guestbook_help");
+    ui::setting_row(ui, t!("settings.guestbook"), help, |_| {});
+    let choices = [
+        (Mode::Off, t!("settings.guestbook_off"), ""),
+        (Mode::Approve, t!("settings.guestbook_approve"), ""),
+        (Mode::Open, t!("settings.guestbook_open"), ""),
+    ];
+    if ui::segmented(ui, &mut mode, &choices) && mode != saved {
+        home.set_guestbook_mode(mode);
+    }
+    let mut review = None;
+    for index in 0..home.servers.len() {
+        let me = home.servers[index].dir.me;
+        let writers: Vec<crate::server::Id> = (home.guestbook(index, me).into_iter().flatten())
+            .filter(|note| !note.approved)
+            .map(|note| note.writer)
+            .collect();
+        // Like their messages, notes from people I blocked don't call for attention.
+        let waiting = (writers.iter())
+            .filter(|writer| !home.is_blocked(writer))
+            .count();
+        if waiting == 0 {
+            continue;
+        }
+        let server = home.servers[index].name().to_owned();
+        let text = t!(
+            "settings.guestbook_waiting",
+            count = waiting,
+            server = server
+        );
+        ui::setting_row(ui, &text, "", |ui| {
+            if ui::secondary(ui, t!("settings.guestbook_review")).clicked() {
+                review = Some((index, me));
+            }
+        });
+    }
+    if let Some((index, me)) = review {
+        crate::home::guestbook::open(home, index, me);
     }
 }
 

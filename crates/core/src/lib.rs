@@ -18,6 +18,7 @@ pub mod client;
 pub mod control;
 #[cfg(feature = "voice")]
 pub mod diagram;
+pub mod guestbook;
 pub mod identity;
 pub mod index;
 pub mod keys;

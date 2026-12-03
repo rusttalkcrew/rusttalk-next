@@ -12,6 +12,7 @@ Unreleased under the new version and date.
 ## Unreleased
 
 - When people leave a busy server, the apps still online no longer all race to make the new keys, so people joining get their keys reliably.
+- In a private channel, the member list shows only the people who can see it. "Show everyone" at the top lists the whole server again.
 - Connections to servers use post-quantum encryption (X25519MLKEM768) where the server supports it, so recorded traffic stays safe from future quantum computers. Older servers keep working.
 
 ## v0.14.0 - 2026-12-03
@@ -22,12 +23,14 @@ Unreleased under the new version and date.
 - A short connection drop shows the server as reconnecting instead of offline, uploads keep going through it, and their percentage no longer jumps back.
 - Profile cards show a strip of colours made from the person's key, so two people with the same name and picture look different.
 - Your reactions, poll votes, edits and deletes show at once, also on far-away servers, and go back if they fail.
+- Profile cards have a guestbook: others leave you a short note, and you choose whether notes need your approval first, show right away, or the guestbook is closed (Settings → Profile). Each server has its own guestbook. Moderators can remove notes.
 - Pick your own profile banner in Settings → Profile: style, colours, mood and shape size, with Shuffle and a way back to the default.
 - Profile cards now have a banner on top. Everyone gets one made from their key, so no two look the same. It's drawn by the app, not uploaded.
 - Show your local time on your profile card, if you want: others see the time where you are and how far ahead or behind it is. It's off by default and only shares your offset from UTC.
 - Set a custom status with an emoji and a short text from the status menu. It can clear itself after 30 minutes, 1 or 4 hours or at midnight, and shows on your profile card, in the member list and in the bottom bar.
 - Direct messages are sorted by their newest message, so a DM moves to the top when a message comes in or you send one.
 - A click on someone's tile in a call focuses it and another click lets go; Profile in their right-click menu opens their card, in full screen too.
+- The Friends page has its tabs beside its title, a search and a count, and an Active now column with the voice channels friends are in; a Quick switcher button sits above the DM list.
 - The quick switcher is a plain search box with one-line results, finds servers too, and narrows with @ (people), # (text channels), ! (voice channels) and * (servers); Settings are found by typing.
 - A voice channel's header floats over the call with the call's own buttons and shows while the pointer is on it; the show or hide chat button sits at the call's bottom left.
 - Put servers in folders: drop a server onto another, or use Move to folder in its menu. Click a folder to open or close it, and give it a name and colour in Folder settings. Folders are the same on all your devices.

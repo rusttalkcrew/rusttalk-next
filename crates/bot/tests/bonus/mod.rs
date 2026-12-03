@@ -308,8 +308,36 @@ pub async fn profile(a: &mut KeyClient<'_>, b: &KeyClient<'_>) -> Result<()> {
     );
     b.set_banner(None).await?;
     assert_eq!(member(a, &person).await?["banner_ct"], Value::Null);
+    // A writes in B's guestbook (#786); it waits until B approves it.
+    let writer = *a.identity.certificate.person_id();
+    a.write_guestbook_note(person_id, b"Great call :wave:")
+        .await?;
+    ensure!(
+        member(a, &person).await?["guestbook"]["shown"] == 0,
+        "a waiting note shows"
+    );
+    let waiting = b.guestbook(person_id).await?;
+    let note = waiting
+        .first()
+        .context("the owner doesn't see the waiting note")?;
+    b.approve_guestbook_note(&writer, &note.signature).await?;
+    let notes = a.guestbook(person_id).await?;
+    ensure!(
+        notes.len() == 1 && notes[0].approved,
+        "the note is not shown"
+    );
+    ensure!(!notes[0].note_ct.contains("Great"), "note is not encrypted");
+    assert_eq!(
+        a.open_guestbook_note(person_id, &notes[0])?,
+        b"Great call :wave:"
+    );
+    a.remove_guestbook_note(person_id, &writer).await?;
+    ensure!(
+        a.guestbook(person_id).await?.is_empty(),
+        "note not withdrawn"
+    );
     println!(
-        "B4b a peer decrypted another member's name from the inline notice and the directory, and saw the bio, custom status, local time and banner cleared"
+        "B4b a peer decrypted another member's name from the inline notice and the directory, saw the bio, custom status, local time and banner cleared, and wrote, saw approved and withdrew a guestbook note"
     );
     Ok(())
 }

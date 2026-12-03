@@ -477,6 +477,7 @@ fn forget_profile(data: &std::path::Path, settings: crate::audio::Settings) {
         channels_width: settings.channels_width,
         members_width: settings.members_width,
         members_hidden: settings.members_hidden,
+        members_everyone: settings.members_everyone,
         call_side_by_side: settings.call_side_by_side,
         call_split: settings.call_split,
         call_chat_hidden: settings.call_chat_hidden,

@@ -1,4 +1,4 @@
-//! This person's name, bio (#201), custom status (#774), local time (#779) and banner (#782): one default name for every server, which a
+//! This person's name, bio (#201), custom status (#774), local time (#779), banner (#782) and guestbook mode (#786): one default name for every server, which a
 //! server can override with a name of its own, and one bio. The default, the bio and
 //! which servers have their own name sync to the person's other devices. Each device
 //! also keeps the servers it still has to tell about a change made there, like
@@ -30,6 +30,34 @@ pub struct Pending {
     pub local_time: BTreeMap<String, Option<i16>>,
     /// The banner to store there, `None` for the default from my key.
     pub banner: BTreeMap<String, Option<crate::banner::Banner>>,
+    /// Who may write in my guestbook there.
+    pub guestbook_mode: BTreeMap<String, rusttalk_core::guestbook::Mode>,
+}
+
+/// A mode a newer device picked reads as unknown here: kept, but never sent, since this
+/// app can't name it to a server.
+fn sendable(mode: rusttalk_core::guestbook::Mode) -> bool {
+    mode != rusttalk_core::guestbook::Mode::Unknown
+}
+
+/// A guestbook note as saved (#786): one line, trimmed and cut to `NOTE_CHARS`.
+pub fn clean_note(text: &str) -> String {
+    let line: String = (text.chars())
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(rusttalk_core::guestbook::NOTE_CHARS)
+        .collect();
+    line.trim().to_owned()
+}
+
+/// Why a note can't be saved, if it can't: it holds a link or invite, as for a status.
+pub fn note_problem(text: &str) -> Option<String> {
+    rusttalk_core::names::contains_link(text).then(|| t!("guestbook.no_links").into())
+}
+
+/// Someone's note as decrypted: unreadable, empty or holding a link is none.
+pub fn received_note(clear: &[u8]) -> Option<String> {
+    let note = clean_note(std::str::from_utf8(clear).ok()?);
+    (!note.is_empty() && note_problem(&note).is_none()).then_some(note)
 }
 
 /// `text` cut to the bio's line and character caps, as the editor keeps it.
@@ -242,6 +270,21 @@ impl Settings {
         mine.published()
     }
 
+    /// The person picked who may write in their guestbook: every server gets it.
+    pub fn set_guestbook_mode<'a>(
+        &mut self,
+        mode: rusttalk_core::guestbook::Mode,
+        servers: impl Iterator<Item = &'a Url>,
+    ) {
+        self.guestbook_mode = mode;
+        if mode == rusttalk_core::guestbook::Mode::Unknown {
+            return;
+        }
+        for server in servers {
+            (self.profile_pending.guestbook_mode).insert(server.to_string(), mode);
+        }
+    }
+
     /// The person saved `name` for `server` only. Their default name there counts as
     /// no name of its own, so it follows later changes.
     pub fn name_on(&mut self, server: &Url, name: &str) {
@@ -284,6 +327,9 @@ impl Settings {
         if let Some(banner) = self.banner.published() {
             (self.profile_pending.banner).insert(server.to_string(), Some(banner));
         }
+        if sendable(self.guestbook_mode) && self.guestbook_mode != Default::default() {
+            (self.profile_pending.guestbook_mode).insert(server.to_string(), self.guestbook_mode);
+        }
     }
 
     /// A server this person is no longer in has nothing left to be told.
@@ -293,6 +339,7 @@ impl Settings {
         self.profile_pending.status.remove(server.as_str());
         self.profile_pending.local_time.remove(server.as_str());
         self.profile_pending.banner.remove(server.as_str());
+        self.profile_pending.guestbook_mode.remove(server.as_str());
     }
 
     /// After taking over synced values from another device: what this device still
@@ -316,6 +363,13 @@ impl Settings {
         }
         for value in pending.banner.values_mut() {
             *value = self.banner.published();
+        }
+        if sendable(self.guestbook_mode) {
+            for value in pending.guestbook_mode.values_mut() {
+                *value = self.guestbook_mode;
+            }
+        } else {
+            pending.guestbook_mode.clear();
         }
     }
 
@@ -404,6 +458,26 @@ impl Settings {
             Some(want) if stored && *want != theirs => Some(*want),
             Some(_) => {
                 self.profile_pending.banner.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Like [`Self::reported_status`] for the guestbook mode `theirs` on `server`;
+    /// `None` on servers without guestbooks.
+    pub fn reported_guestbook_mode(
+        &mut self,
+        server: &Url,
+        theirs: Option<rusttalk_core::guestbook::Mode>,
+    ) -> Option<rusttalk_core::guestbook::Mode> {
+        let key = server.as_str();
+        match self.profile_pending.guestbook_mode.get(key) {
+            Some(want) if sendable(*want) && theirs.is_some_and(|theirs| theirs != *want) => {
+                Some(*want)
+            }
+            Some(_) => {
+                self.profile_pending.guestbook_mode.remove(key);
                 None
             }
             None => None,
@@ -731,6 +805,79 @@ mod tests {
         adopted.adopt_pending();
         assert!(!adopted.banner.chosen);
         assert_eq!(adopted.profile_pending.banner[b.as_str()], None);
+    }
+
+    #[test]
+    fn guestbook_modes_reach_every_server_and_sync() {
+        use rusttalk_core::guestbook::Mode;
+        let (a, b, old) = (server(1), server(2), server(3));
+        let mut me = Settings::default();
+        me.set_guestbook_mode(Mode::Off, [&a, &b, &old].into_iter());
+        assert_eq!(
+            me.reported_guestbook_mode(&a, Some(Mode::Approve)),
+            Some(Mode::Off)
+        );
+        assert_eq!(me.reported_guestbook_mode(&a, Some(Mode::Off)), None);
+        // A server without guestbooks has nothing to be told.
+        assert_eq!(me.reported_guestbook_mode(&old, None), None);
+        assert!(!me.profile_pending.guestbook_mode.contains_key(old.as_str()));
+        me.left(&b);
+        assert!(me.profile_pending.guestbook_mode.is_empty());
+        // A new server starts with approval, so only another mode is sent.
+        me.joined(&b, "Ann");
+        assert_eq!(me.profile_pending.guestbook_mode[b.as_str()], Mode::Off);
+        let mut other = me.clone();
+        other.guestbook_mode = Mode::Open;
+        let synced = crate::device_sync::synced(&other);
+        let mut adopted = crate::device_sync::adopt(&me, &synced);
+        adopted.adopt_pending();
+        assert_eq!(adopted.guestbook_mode, Mode::Open);
+        assert_eq!(
+            adopted.profile_pending.guestbook_mode[b.as_str()],
+            Mode::Open
+        );
+    }
+
+    #[test]
+    fn a_mode_from_a_newer_device_is_never_sent() {
+        use rusttalk_core::guestbook::Mode;
+        let (a, b) = (server(1), server(2));
+        let mut me = Settings::default();
+        me.set_guestbook_mode(Mode::Off, [&a].into_iter());
+        let mut other = me.clone();
+        other.guestbook_mode = Mode::Unknown;
+        let synced = crate::device_sync::synced(&other);
+        let mut adopted = crate::device_sync::adopt(&me, &synced);
+        adopted.adopt_pending();
+        assert_eq!(adopted.guestbook_mode, Mode::Unknown);
+        assert!(adopted.profile_pending.guestbook_mode.is_empty());
+        adopted.set_guestbook_mode(Mode::Unknown, [&a].into_iter());
+        adopted.joined(&b, "Ann");
+        assert!(adopted.profile_pending.guestbook_mode.is_empty());
+        adopted
+            .profile_pending
+            .guestbook_mode
+            .insert(a.to_string(), Mode::Unknown);
+        assert_eq!(adopted.reported_guestbook_mode(&a, Some(Mode::Off)), None);
+        assert!(adopted.profile_pending.guestbook_mode.is_empty());
+    }
+
+    #[test]
+    fn notes_are_one_clean_line_without_links() {
+        assert_eq!(clean_note("  Great\ncall!\t "), "Great call!");
+        let long = "x".repeat(rusttalk_core::guestbook::NOTE_CHARS + 10);
+        assert_eq!(
+            clean_note(&long).chars().count(),
+            rusttalk_core::guestbook::NOTE_CHARS
+        );
+        assert!(note_problem("see https://example.org").is_some());
+        assert_eq!(
+            received_note("Thanks 👋".as_bytes()).as_deref(),
+            Some("Thanks 👋")
+        );
+        assert_eq!(received_note(b"   "), None);
+        assert_eq!(received_note(b"\xff\xfe"), None);
+        assert_eq!(received_note(b"join discord.gg/abc"), None);
     }
 
     #[test]

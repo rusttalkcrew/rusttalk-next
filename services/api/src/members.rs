@@ -370,6 +370,7 @@ pub(crate) async fn remove_member(
         .bind(person)
         .execute(&mut *db)
         .await?;
+    crate::guestbook::writer_removed(&mut *db, person).await?;
     let closed = query_scalar("DELETE FROM sessions WHERE person_id = ? RETURNING expires_at")
         .bind(person)
         .fetch_all(&mut *db)

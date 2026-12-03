@@ -1,4 +1,4 @@
-//! Sidebar widths, the member list toggle and the voice channel split, remembered on
+//! Sidebar widths, the member list toggles and the voice channel split, remembered on
 //! this device only.
 
 use std::ops::RangeInclusive;
@@ -31,6 +31,7 @@ struct Saved {
     channels: f32,
     members: f32,
     members_open: bool,
+    members_everyone: bool,
     split: Split,
 }
 
@@ -115,6 +116,8 @@ pub struct Layout {
     pub members: f32,
     /// The person's choice for windows wide enough for the member list.
     members_open: bool,
+    /// "Show everyone": the member list doesn't leave out who can't see the open channel.
+    pub members_everyone: bool,
     /// Opened by hand in a narrow window; forgotten when the window size class changes.
     peek: bool,
     narrow: bool,
@@ -139,12 +142,14 @@ impl Layout {
             channels: width(settings.channels_width, CHANNELS_WIDTH, CHANNELS_RANGE),
             members: width(settings.members_width, MEMBERS_WIDTH, MEMBERS_RANGE),
             members_open: !settings.members_hidden,
+            members_everyone: settings.members_everyone,
             split: Split::new(settings),
         };
         Self {
             channels: saved.channels,
             members: saved.members,
             members_open: saved.members_open,
+            members_everyone: saved.members_everyone,
             peek: false,
             narrow: false,
             list: true,
@@ -225,6 +230,7 @@ impl Layout {
             channels: self.channels,
             members: self.members,
             members_open: self.members_open,
+            members_everyone: self.members_everyone,
             split: self.split,
         };
         if now == self.saved {
@@ -235,6 +241,7 @@ impl Layout {
         settings.channels_width = now.channels;
         settings.members_width = now.members;
         settings.members_hidden = !now.members_open;
+        settings.members_everyone = now.members_everyone;
         settings.call_side_by_side = now.split.side_by_side;
         settings.call_split = now.split.ratio;
         settings.call_chat_hidden = now.split.chat_hidden;

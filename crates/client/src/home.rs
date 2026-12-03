@@ -116,6 +116,7 @@ pub(crate) mod focus;
 pub(crate) mod forum;
 mod friends;
 mod gallery;
+pub(crate) mod guestbook;
 pub mod layout;
 mod markdown;
 pub mod mentions;
@@ -147,6 +148,8 @@ pub struct Home {
     /// Friends, requests and blocks; synced between this person's devices only.
     pub(crate) friends: Friends,
     friends_tab: friends::Tab,
+    /// What the Friends page is searched for.
+    friends_search: String,
     /// Pokes received and sent; kept on this device only.
     pokes: crate::pokes::Pokes,
     /// NSFW channels this device agreed to see; kept on this device only.
@@ -195,6 +198,8 @@ pub struct Home {
     custom_status: Option<custom_status::Dialog>,
     /// The open banner editor (#782).
     banner_editor: Option<banner_editor::Dialog>,
+    guestbooks: guestbook::Cache,
+    guestbook_view: Option<guestbook::View>,
     /// The crop step for a picked profile picture or server icon.
     pub(crate) crop: Option<crate::crop::Crop>,
     /// My account: the default name being edited, and the bio as typed, unsaved.
@@ -486,6 +491,7 @@ impl Home {
             next_backfill: 2.0,
             friends,
             friends_tab: friends::Tab::default(),
+            friends_search: String::new(),
             pokes: crate::pokes::Pokes::open(data_dir.join("pokes.json")),
             nsfw_agreed: nsfw::Agreed::open(data_dir.join("nsfw_agreed.json")),
             popup: None,
@@ -522,6 +528,8 @@ impl Home {
             timeout: None,
             custom_status: None,
             banner_editor: None,
+            guestbooks: Default::default(),
+            guestbook_view: None,
             crop: None,
             name_draft: None,
             bio_draft: None,
@@ -611,6 +619,7 @@ impl Home {
         self.server_settings = None;
         let server = self.servers.remove(index);
         self.net.forget(&server.address);
+        self.guestbooks.forget(&server.address);
         self.files.forget_full_pictures(&server.address);
         let mut settings = self.voice.audio.settings();
         settings.hide_offline.left(&server.address);
@@ -751,6 +760,18 @@ impl Home {
             .cloned()
             .unwrap_or_else(|| t!("server.member_unnamed", id = &fingerprint(peer)[..4])),
         }
+    }
+
+    /// Who is in which room on a server is stale once its connection ends; the next
+    /// one reloads it, so people who left meanwhile don't linger with a Join. The room
+    /// of this device's call stays: the call can outlast the connection, and a screen
+    /// or terminal watched there would stop when its sharer seems to leave.
+    fn forget_rooms(&mut self, index: usize) {
+        let server = &mut self.servers[index];
+        let call = (self.voice.call.as_ref())
+            .filter(|call| call.server == server.address)
+            .map(|call| call.channel);
+        server.voice.retain(|channel, _| Some(*channel) == call);
     }
 
     /// Load every DM on a server that is online, so friend requests sent while this
@@ -982,6 +1003,10 @@ impl Home {
             let stored = server.dir.banners;
             if let Some(banner) = settings.reported_banner(&server.address, mine.banner, stored) {
                 server.send(Command::SetBanner(banner));
+            }
+            let theirs = mine.guestbook.map(|state| state.mode);
+            if let Some(mode) = settings.reported_guestbook_mode(&server.address, theirs) {
+                server.send(Command::SetGuestbookMode(mode));
             }
         }
         self.voice.audio.set_settings(settings);
@@ -1623,6 +1648,11 @@ impl Home {
                     self.load_dms(i);
                 }
             }
+            Update::ConnectionEnded(address) => {
+                if let Some(index) = self.index(&address) {
+                    self.forget_rooms(index);
+                }
+            }
             Update::Status(address, status) => {
                 let Some(index) = self.index(&address) else {
                     return;
@@ -1667,6 +1697,7 @@ impl Home {
                 let server = &mut self.servers[index];
                 if status == Status::Online {
                     self.next_backfill = now;
+                    self.guestbooks.reconnected(&address);
                     server.order_unavailable = false;
                     // Opens that failed while offline.
                     for (channel, chat) in &server.chats {
@@ -1685,6 +1716,10 @@ impl Home {
                         }
                     }
                 }
+                if matches!(status, Status::Offline | Status::Stopped(_)) {
+                    self.forget_rooms(index);
+                }
+                let server = &mut self.servers[index];
                 if matches!(status, Status::Stopped(_)) {
                     self.files.forget_full_pictures(&address);
                     server.chats.clear();
@@ -1808,6 +1843,7 @@ impl Home {
                 }
             }
             Update::Left(address) => {
+                self.guestbooks.forget(&address);
                 if let Some(index) = self.index(&address) {
                     self.leave_server(index);
                 }
@@ -2263,6 +2299,22 @@ impl Home {
                 {
                     self.voice.link.push(&stats);
                     call.stats = stats;
+                }
+            }
+            Update::Guestbook(address, owner, notes) => {
+                self.guestbook_loaded(address, owner, notes);
+            }
+            Update::GuestbookKeys(address, owners) => {
+                self.guestbooks.keys_arrived(&address, &owners);
+            }
+            Update::GuestbookRevoked(address, gone) => {
+                (self.guestbooks).drop_notes(&address, |writer, device| {
+                    gone.contains(&(*writer, *device))
+                });
+            }
+            Update::GuestbookWritten(address, owner, ok) => {
+                if let Some(view) = &mut self.guestbook_view {
+                    view.written(&address, owner, ok);
                 }
             }
             Update::SharedFiles(address, channel, list) => {
@@ -2869,6 +2921,7 @@ pub fn show(
     admin::timeout::dialog(ui.ctx(), home);
     custom_status::dialog(ui.ctx(), home);
     banner_editor::dialog(ui.ctx(), home);
+    guestbook::dialog(ui.ctx(), home);
     switcher::show(ui.ctx(), home);
     action
 }
@@ -3420,12 +3473,37 @@ fn frame_when(ui: &Ui, picture: &Picture, play: bool) -> TextureHandle {
     }
 }
 
+/// "Quick switcher" with its shortcut as keys, at the top of the DM list.
+fn switcher_button(ui: &mut Ui) -> Response {
+    let label = t!("switcher.button");
+    ui::row_button(ui, ui::ROW_HEIGHT, label, |ui| {
+        ui.add_space(ui::SPACE_XS);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.add_space(ui::SPACE_XS);
+            if !ui::TOUCH {
+                ui::key_chip(ui, "K");
+                ui::key_chip(
+                    ui,
+                    if cfg!(target_os = "macos") {
+                        "⌘"
+                    } else {
+                        "Ctrl"
+                    },
+                );
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(ui::caption(label)).truncate());
+            });
+        });
+    })
+}
+
 fn dm_list(ui: &mut Ui, home: &mut Home) {
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.add_space(ui::SPACE_S);
-        ui.label(ui::title(t!("home.direct_messages")));
-    });
+    if switcher_button(ui).clicked() {
+        home.switcher.open();
+    }
     ui.separator();
     let waiting = (home.friends.contacts())
         .filter(|(_, contact)| contact.relation == Relation::Incoming)
@@ -3442,6 +3520,11 @@ fn dm_list(ui: &mut Ui, home: &mut Home) {
         home.layout.list = false;
     }
     pokes::nav_row(ui, home);
+    ui.add_space(ui::SPACE_S);
+    ui.horizontal(|ui| {
+        ui.add_space(ui::SPACE_S);
+        ui::caption_label(ui, t!("home.direct_messages"));
+    });
     ui.add_space(ui::SPACE_XS);
     let (mut shown, mut requests) = home.dm_split();
     hold_order(ui, "dm-order", &mut shown);
@@ -3949,7 +4032,7 @@ fn category_name(kind: ChannelKind) -> &'static str {
 /// Only some roles can see this channel: the role everyone gets can't read it.
 fn limited(server: &Server, channel: &Channel) -> bool {
     let everyone = &server.dir.default_role;
-    !everyone.is_empty() && admin::channel_role_flags(channel, everyone) & 1 == 0
+    !everyone.is_empty() && !channel.readable_by(std::slice::from_ref(everyone))
 }
 
 /// The glyph before a channel's name.
@@ -4073,19 +4156,25 @@ fn member_face_speaking(
 
 /// The member list's grouping: who is listed, under which heading, in display order.
 /// Kept between frames and rebuilt only when the members (their presence too), the
-/// separately listed roles or who this is change, so a big server isn't regrouped or
-/// re-sorted every frame.
+/// separately listed roles, who this is, the open channel and who may read it, or
+/// "Show everyone" change, so a big server isn't regrouped or re-sorted every frame.
 struct MemberGroups {
     generation: u64,
     me: Id,
     separate: Vec<String>,
+    /// The open channel and its flags per role, when one is open.
+    channel: Option<(Id, Vec<(String, u8)>)>,
+    everyone: bool,
     listed: usize,
+    /// How many of those who would be listed can't see the open channel.
+    hidden: usize,
     /// Each heading's role (`None` for everyone else) and its members' places in the list.
     groups: Vec<(Option<String>, Vec<usize>)>,
 }
 
 impl MemberGroups {
-    fn of(dir: &Directory) -> Self {
+    /// Only who can see `channel`, unless `everyone`; with no channel open, everyone.
+    fn of(dir: &Directory, channel: Option<&Channel>, everyone: bool) -> Self {
         let separate: Vec<String> = (dir.roles.iter())
             .filter(|role| role.separate)
             .map(|role| role.id.clone())
@@ -4095,11 +4184,17 @@ impl MemberGroups {
             .map(|id| (Some(id.clone()), Vec::new()))
             .chain([(None, Vec::new())])
             .collect();
-        let mut listed = 0;
+        let (mut listed, mut hidden) = (0, 0);
         for (at, member) in dir.members.iter().enumerate() {
             // You always see yourself, also while invisible.
             if !member.listed() && member.person != dir.me {
                 continue;
+            }
+            if channel.is_some_and(|channel| !channel.readable_by(&member.roles)) {
+                hidden += 1;
+                if !everyone {
+                    continue;
+                }
             }
             listed += 1;
             let group = dir
@@ -4125,25 +4220,36 @@ impl MemberGroups {
             generation: dir.members.generation(),
             me: dir.me,
             separate,
+            channel: channel.map(|channel| (channel.id, channel.flags.clone())),
+            everyone,
             listed,
+            hidden,
             groups,
         }
     }
 
-    fn current(&self, dir: &Directory) -> bool {
+    fn current(&self, dir: &Directory, channel: Option<&Channel>, everyone: bool) -> bool {
         self.generation == dir.members.generation()
             && self.me == dir.me
+            && self.everyone == everyone
+            && (self.channel.as_ref()).map(|(id, flags)| (id, flags))
+                == channel.map(|channel| (&channel.id, &channel.flags))
             && (self.separate.iter()).eq((dir.roles.iter()).filter(|r| r.separate).map(|r| &r.id))
     }
 
     /// The cached grouping for `dir`, regrouped first if it changed.
-    fn cached(ctx: &egui::Context, dir: &Directory) -> Arc<Self> {
+    fn cached(
+        ctx: &egui::Context,
+        dir: &Directory,
+        channel: Option<&Channel>,
+        everyone: bool,
+    ) -> Arc<Self> {
         let id = UiId::unique("member groups");
         let cached = ctx.data(|d| d.get_temp::<Arc<Self>>(id));
         match cached {
-            Some(groups) if groups.current(dir) => groups,
+            Some(groups) if groups.current(dir, channel, everyone) => groups,
             _ => {
-                let groups = Arc::new(Self::of(dir));
+                let groups = Arc::new(Self::of(dir, channel, everyone));
                 ctx.data_mut(|d| d.insert_temp(id, groups.clone()));
                 groups
             }
@@ -4155,7 +4261,10 @@ fn member_list(ui: &mut Ui, home: &mut Home, index: usize) {
     const ROW: f32 = 40.0;
     let server = &home.servers[index];
     let dir = &server.dir;
-    let grouped = MemberGroups::cached(ui.ctx(), dir);
+    // A text or voice channel lists who can see it; Events and the like list everyone.
+    let channel = server.open.and_then(|id| server.channel(&id));
+    let everyone = home.layout.members_everyone;
+    let grouped = MemberGroups::cached(ui.ctx(), dir, channel, everyone);
     let show_you = home.voice.audio.snapshot().show_you;
     let now = crate::notify::unix_now();
     ui.add_space(6.0);
@@ -4163,6 +4272,38 @@ fn member_list(ui: &mut Ui, home: &mut Home, index: usize) {
         ui.add_space(ui::SPACE_XS);
         ui::caption_label(ui, &t!("home.members_count", count = grouped.listed));
     });
+    // Only where the channel leaves someone out. Its own line, so a long count or a
+    // longer translation never runs into it; a full-height row to tap on phones.
+    let mut toggled = false;
+    if grouped.hidden > 0 {
+        let label = if everyone {
+            t!("home.members_only_channel")
+        } else {
+            t!("home.members_show_everyone")
+        };
+        let height = if ui::TOUCH { ui::TOUCH_TARGET } else { 0.0 };
+        let row = ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), height),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add_space(ui::SPACE_XS);
+                ui.link(ui::caption(label))
+                    .on_hover_text(t!("home.members_hidden_help"))
+            },
+        );
+        toggled = row.inner.clicked();
+        if ui::TOUCH {
+            let tap = ui.interact(
+                row.response.rect,
+                ui.scope_id().with("members_everyone"),
+                Sense::click(),
+            );
+            toggled |= tap.clicked();
+        }
+    }
+    if toggled {
+        home.layout.members_everyone = !everyone;
+    }
     let mut pick = None;
     let headings = grouped.groups.len() > 1;
     ScrollArea::vertical().show_viewport(ui, |ui, viewport| {
@@ -6035,6 +6176,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
                 status: None,
                 local_time: None,
                 banner: None,
+                guestbook: None,
                 voice_muted: false,
                 timeout_until: None,
             })
@@ -9023,6 +9165,7 @@ mod tests {
                         status: None,
                         local_time: None,
                         banner: None,
+                        guestbook: None,
                         voice_muted: false,
                         timeout_until: None,
                     }]
@@ -9111,6 +9254,7 @@ mod tests {
                 status: None,
                 local_time: None,
                 banner: None,
+                guestbook: None,
                 voice_muted: false,
                 timeout_until: None,
             }]
@@ -9325,6 +9469,7 @@ mod tests {
             status: None,
             local_time: None,
             banner: None,
+            guestbook: None,
             voice_muted: false,
             timeout_until: None,
         };
@@ -10101,6 +10246,7 @@ mod tests {
             status: None,
             local_time: None,
             banner: None,
+            guestbook: None,
             voice_muted: false,
             timeout_until: None,
         }]

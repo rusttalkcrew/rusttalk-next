@@ -255,6 +255,8 @@ pub struct Profile {
     local_time_ct: Option<Option<String>>,
     #[serde(default, deserialize_with = "patch_field")]
     banner_ct: Option<Option<String>>,
+    #[serde(default)]
+    guestbook_mode: Option<rusttalk_core::guestbook::Mode>,
 }
 
 pub async fn update_profile(
@@ -270,7 +272,9 @@ pub async fn update_profile(
         status_ct,
         local_time_ct,
         banner_ct,
+        guestbook_mode,
     } = payload(body)?;
+    let guestbook_mode = guestbook_mode.map(crate::guestbook::stored).transpose()?;
     let (mut tx, actor) = authenticate(&app, &headers).await?;
     let epoch = keys::space_epoch(&mut tx, &app).await?;
     let avatar = optional(Metadata::Avatar, epoch, avatar_ct.clone().flatten())?;
@@ -283,7 +287,9 @@ pub async fn update_profile(
             bio_ct = CASE WHEN ? THEN ? ELSE bio_ct END,
             status_ct = CASE WHEN ? THEN ? ELSE status_ct END,
             local_time_ct = CASE WHEN ? THEN ? ELSE local_time_ct END,
-            banner_ct = CASE WHEN ? THEN ? ELSE banner_ct END
+            banner_ct = CASE WHEN ? THEN ? ELSE banner_ct END,
+            guestbook_rev = guestbook_rev + (? AND guestbook_mode IS NOT ?),
+            guestbook_mode = COALESCE(?, guestbook_mode)
          WHERE person_id = ? AND (NOT ? OR (avatar_initialized = 0 AND avatar_ct IS NULL))",
     )
     .bind(display_name_ct.is_some())
@@ -309,6 +315,9 @@ pub async fn update_profile(
     )?)
     .bind(banner_ct.is_some())
     .bind(optional(Metadata::Banner, epoch, banner_ct.flatten())?)
+    .bind(guestbook_mode.is_some())
+    .bind(guestbook_mode)
+    .bind(guestbook_mode)
     .bind(actor.person.as_slice())
     .bind(avatar_if_unset)
     .execute(&mut *tx)
@@ -337,10 +346,15 @@ pub(crate) async fn profile(
         bool,
         bool,
         bool,
+        String,
+        i64,
+        i64,
         Option<i64>,
     );
     let row: Option<ProfileRow> = query_as(
         "SELECT display_name_ct, avatar_hash, bio_ct, status_ct, local_time_ct, banner_ct, hide_offline, avatar_initialized, voice_muted,
+                guestbook_mode, guestbook_rev,
+                (SELECT COUNT(*) FROM guestbook_notes g WHERE g.owner_id = m.person_id AND g.approved AND m.guestbook_mode <> 'off'),
                 (SELECT ends_at FROM timeouts t WHERE t.person_id = m.person_id AND ends_at > ?)
          FROM members m WHERE person_id = ?",
     )
@@ -359,6 +373,9 @@ pub(crate) async fn profile(
             hide_offline,
             avatar_initialized,
             voice_muted,
+            guestbook_mode,
+            guestbook_rev,
+            guestbook_shown,
             timeout,
         )| {
             MemberProfile {
@@ -372,6 +389,11 @@ pub(crate) async fn profile(
                 avatar_initialized,
                 voice_muted,
                 timeout_until: timeout,
+                guestbook: Some(crate::guestbook::state(
+                    &guestbook_mode,
+                    guestbook_rev,
+                    guestbook_shown,
+                )),
             }
         },
     ))
@@ -392,6 +414,8 @@ pub struct Member {
     local_time_ct: Option<String>,
     /// Always present (null without one), so clients can tell this server stores it.
     banner_ct: Option<String>,
+    /// Their guestbook at a glance (#786).
+    guestbook: rusttalk_core::guestbook::State,
     role_ids: Vec<String>,
     /// Clients leave this member out of member lists while they are offline.
     hide_offline: bool,
@@ -416,6 +440,9 @@ type MemberRow = (
     bool,
     bool,
     bool,
+    String,
+    i64,
+    i64,
     Option<i64>,
 );
 
@@ -423,6 +450,8 @@ pub async fn members(State(app): State<App>, headers: HeaderMap) -> ApiResult<Js
     let (mut tx, _) = authenticate_read(&app, &headers).await?;
     let rows: Vec<MemberRow> = query_as(
         "SELECT person_id, display_name_ct, avatar_hash, bio_ct, status_ct, local_time_ct, banner_ct, hide_offline, voice_muted, avatar_initialized,
+                guestbook_mode, guestbook_rev,
+                (SELECT COUNT(*) FROM guestbook_notes g WHERE g.owner_id = m.person_id AND g.approved AND m.guestbook_mode <> 'off'),
                 (SELECT ends_at FROM timeouts t WHERE t.person_id = m.person_id AND ends_at > ?)
          FROM members m
          ORDER BY person_id",
@@ -458,6 +487,9 @@ pub async fn members(State(app): State<App>, headers: HeaderMap) -> ApiResult<Js
                     hide_offline,
                     voice_muted,
                     avatar_initialized,
+                    guestbook_mode,
+                    guestbook_rev,
+                    guestbook_shown,
                     timeout_until,
                 )| {
                     let person_id = encode(&person);
@@ -474,6 +506,11 @@ pub async fn members(State(app): State<App>, headers: HeaderMap) -> ApiResult<Js
                         status_ct: encoded(status),
                         local_time_ct: encoded(local_time),
                         banner_ct: encoded(banner),
+                        guestbook: crate::guestbook::state(
+                            &guestbook_mode,
+                            guestbook_rev,
+                            guestbook_shown,
+                        ),
                         role_ids: roles.remove(&person).unwrap_or_default(),
                         hide_offline,
                         voice_muted,

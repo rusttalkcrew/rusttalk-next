@@ -55,6 +55,7 @@ fn crowd(dir: &mut Directory) {
             status: None,
             local_time: None,
             banner: None,
+            guestbook: None,
             voice_muted: false,
             timeout_until: None,
         }
@@ -108,7 +109,7 @@ fn old_grouping(dir: &Directory) -> Vec<(Option<String>, Vec<Id>)> {
 }
 
 fn new_grouping(dir: &Directory) -> Vec<(Option<String>, Vec<Id>)> {
-    let groups = MemberGroups::of(dir);
+    let groups = MemberGroups::of(dir, None, false);
     (groups.groups.iter())
         .map(|(id, list)| {
             let people = list.iter().map(|&at| dir.members[at].person).collect();
@@ -123,7 +124,7 @@ fn member_groups_match_the_old_grouping() {
     crowd(&mut dir);
     assert_eq!(new_grouping(&dir), old_grouping(&dir));
     assert_eq!(
-        MemberGroups::of(&dir).listed,
+        MemberGroups::of(&dir, None, false).listed,
         old_grouping(&dir)
             .iter()
             .map(|(_, l)| l.len())
@@ -134,7 +135,7 @@ fn member_groups_match_the_old_grouping() {
         role.separate = false;
     }
     assert_eq!(new_grouping(&dir), old_grouping(&dir));
-    assert_eq!(MemberGroups::of(&dir).groups.len(), 1);
+    assert_eq!(MemberGroups::of(&dir, None, false).groups.len(), 1);
     // A lower role listed separately, and an empty list.
     dir.roles[2].separate = true;
     assert_eq!(new_grouping(&dir), old_grouping(&dir));
@@ -165,6 +166,7 @@ fn member_groups_list_online_then_dnd_then_away_then_offline_by_name() {
         status: None,
         local_time: None,
         banner: None,
+        guestbook: None,
         voice_muted: false,
         timeout_until: None,
     };
@@ -182,7 +184,7 @@ fn member_groups_list_online_then_dnd_then_away_then_offline_by_name() {
     ]
     .into();
     let names = |dir: &Directory| -> Vec<Vec<String>> {
-        (MemberGroups::of(dir).groups.iter())
+        (MemberGroups::of(dir, None, false).groups.iter())
             .map(|(_, list)| {
                 list.iter()
                     .map(|&at| dir.members[at].display_name())
@@ -199,10 +201,10 @@ fn member_groups_list_online_then_dnd_then_away_then_offline_by_name() {
     );
     // Presence changes re-sort: anna comes online, Dana goes offline.
     let ctx = egui::Context::default();
-    let before = MemberGroups::cached(&ctx, &dir);
+    let before = MemberGroups::cached(&ctx, &dir, None, false);
     dir.members.edit()[4].presence = Presence::Online;
     dir.members.edit()[7].presence = Presence::Offline;
-    let after = MemberGroups::cached(&ctx, &dir);
+    let after = MemberGroups::cached(&ctx, &dir, None, false);
     assert!(!Arc::ptr_eq(&before, &after));
     assert_eq!(
         names(&dir)[1],
@@ -215,9 +217,9 @@ fn member_groups_regroup_only_when_the_grouping_can_change() {
     let ctx = egui::Context::default();
     let mut dir = Directory::default();
     crowd(&mut dir);
-    let first = MemberGroups::cached(&ctx, &dir);
+    let first = MemberGroups::cached(&ctx, &dir, None, false);
     let same = |dir: &Directory, before: &Arc<MemberGroups>| {
-        let now = MemberGroups::cached(&ctx, dir);
+        let now = MemberGroups::cached(&ctx, dir, None, false);
         assert_eq!(new_grouping(dir), old_grouping(dir));
         (Arc::ptr_eq(before, &now), now)
     };
@@ -324,7 +326,7 @@ fn member_list_builds_only_the_rows_in_view() {
                 .unwrap();
         }
         let dir = &h.state().servers[0].dir;
-        let listed = MemberGroups::of(dir).listed;
+        let listed = MemberGroups::of(dir, None, false).listed;
         assert!(listed > 250, "{listed} listed");
         let screenful = (height / 42.0).ceil() as usize + 1;
         let top = rows(&h);
@@ -400,6 +402,7 @@ fn link_named(dir: &mut Directory) {
         status: None,
         local_time: None,
         banner: None,
+        guestbook: None,
         voice_muted: false,
         timeout_until: None,
     };
@@ -451,5 +454,196 @@ fn member_list_shows_a_link_name_as_the_fallback() {
             crate::profile::NAME_CHARS + 1,
             "{long}"
         );
+    }
+}
+
+fn channel(n: u8, readers: &[&str]) -> Channel {
+    Channel {
+        id: [n; 32],
+        name: format!("channel {n}"),
+        topic: String::new(),
+        voice: false,
+        page: false,
+        forum: false,
+        audio_kbps: 64,
+        member_limit: 0,
+        focus_until: None,
+        slow_mode_secs: 0,
+        nsfw: false,
+        flags: readers.iter().map(|role| (role.to_string(), 15)).collect(),
+    }
+}
+
+/// Who `MemberGroups` lists, in no particular order.
+fn people(dir: &Directory, groups: &MemberGroups) -> Vec<Id> {
+    let mut people: Vec<Id> = (groups.groups.iter())
+        .flat_map(|(_, list)| list.iter().map(|&at| dir.members[at].person))
+        .collect();
+    people.sort();
+    people
+}
+
+#[test]
+fn member_groups_list_only_who_can_see_the_channel() {
+    let mut dir = Directory::default();
+    crowd(&mut dir);
+    let everyone = MemberGroups::of(&dir, None, false);
+    // Admins only, as the server hands out its keys; the owner reads every channel.
+    let staff = channel(1, &["admin"]);
+    let owner = (dir.members.iter())
+        .position(|m| m.listed() && !m.roles.iter().any(|r| r == "admin"))
+        .unwrap();
+    dir.members.edit()[owner].roles.push("owner".into());
+    let readers = MemberGroups::of(&dir, Some(&staff), false);
+    let mut expected: Vec<Id> = (dir.members.iter())
+        .filter(|m| m.listed() || m.person == dir.me)
+        .filter(|m| m.roles.iter().any(|r| r == "admin" || r == "owner"))
+        .map(|m| m.person)
+        .collect();
+    expected.sort();
+    assert_eq!(people(&dir, &readers), expected);
+    assert!(expected.len() > 5 && expected.contains(&dir.members[owner].person));
+    assert_eq!(readers.listed, expected.len());
+    assert_eq!(readers.hidden, everyone.listed - expected.len());
+    // Still grouped: the admins under their heading, the owner with everyone else.
+    assert_eq!(readers.groups[0].1.len() + 1, expected.len());
+
+    // "Show everyone" lists the whole server again, and still knows some can't see it.
+    let shown = MemberGroups::of(&dir, Some(&staff), true);
+    assert_eq!(people(&dir, &shown), people(&dir, &everyone));
+    assert_eq!(shown.listed, everyone.listed);
+    assert_eq!(shown.hidden, readers.hidden);
+
+    // A channel the everyone role reads lists exactly what no channel does.
+    let public = channel(2, &["member", "admin"]);
+    let open = MemberGroups::of(&dir, Some(&public), false);
+    assert_eq!(
+        new_grouping_of(&dir, &open),
+        new_grouping_of(&dir, &everyone)
+    );
+    assert_eq!(open.hidden, 0);
+}
+
+fn new_grouping_of(dir: &Directory, groups: &MemberGroups) -> Vec<(Option<String>, Vec<Id>)> {
+    (groups.groups.iter())
+        .map(|(id, list)| {
+            (
+                id.clone(),
+                list.iter().map(|&at| dir.members[at].person).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn member_groups_regroup_when_the_channel_or_toggle_changes() {
+    let ctx = egui::Context::default();
+    let mut dir = Directory::default();
+    crowd(&mut dir);
+    let mut staff = channel(1, &["admin"]);
+    let first = MemberGroups::cached(&ctx, &dir, Some(&staff), false);
+    let again = MemberGroups::cached(&ctx, &dir, Some(&staff), false);
+    assert!(Arc::ptr_eq(&first, &again), "nothing changed");
+    let shown = MemberGroups::cached(&ctx, &dir, Some(&staff), true);
+    assert!(!Arc::ptr_eq(&first, &shown), "toggled");
+    let other = MemberGroups::cached(&ctx, &dir, Some(&channel(2, &["admin"])), true);
+    assert!(!Arc::ptr_eq(&shown, &other), "another channel");
+    // Helpers may read it now.
+    staff.flags.push(("helper".into(), 1));
+    let before = MemberGroups::cached(&ctx, &dir, Some(&staff), false);
+    assert!(!Arc::ptr_eq(&other, &before));
+    assert!(before.listed > first.listed, "flags changed");
+    let none = MemberGroups::cached(&ctx, &dir, None, false);
+    assert_eq!(none.hidden, 0);
+}
+
+/// The caption over the list, as it reads on screen.
+fn caption(count: usize) -> String {
+    t!("home.members_count", count = count).to_uppercase()
+}
+
+/// A private and a public channel on the crowd's server, with me an admin.
+fn channels(h: &mut Harness<'_, Home>) -> (Id, Id) {
+    let (private, public) = (channel(1, &["admin"]), channel(2, &["member", "admin"]));
+    let ids = (private.id, public.id);
+    let server = &mut h.state_mut().servers[0];
+    server.dir.categories = vec![crate::server::Category {
+        id: None,
+        name: "Text".into(),
+        channels: vec![private, public],
+    }];
+    let me = server.dir.me;
+    let at = server.dir.members.iter().position(|m| m.person == me);
+    server.dir.members.edit()[at.unwrap()]
+        .roles
+        .push("admin".into());
+    ids
+}
+
+/// Set `RUSTTALK_CHANNEL_MEMBERS_SCREENSHOTS` to a folder to save the list at phone and
+/// desktop size, in both themes, for a private channel and with everyone shown.
+#[test]
+fn member_list_shows_who_can_see_the_open_channel() {
+    let save = std::env::var_os("RUSTTALK_CHANNEL_MEMBERS_SCREENSHOTS").map(PathBuf::from);
+    for ((width, height), dark) in [(390.0, 844.0), (1100.0, 700.0)]
+        .into_iter()
+        .flat_map(|size| [(size, true), (size, false)])
+    {
+        let mut h = harness(width, height, dark);
+        let (private, public) = channels(&mut h);
+        let shot = |h: &mut Harness<'_, Home>, name: &str| {
+            if let Some(dir) = &save {
+                let theme = if dark { "dark" } else { "light" };
+                (h.render().unwrap())
+                    .save(dir.join(format!("{name}-{theme}-{width}x{height}.png")))
+                    .unwrap();
+            }
+        };
+        let everyone = MemberGroups::of(&h.state().servers[0].dir, None, false).listed;
+
+        // No channel open (Events, say): everyone, and no toggle.
+        h.run_steps(2);
+        assert!(h.query_by_label(&caption(everyone)).is_some());
+        assert!(h.query_by_label(t!("home.members_show_everyone")).is_none());
+
+        // The private channel lists only its readers, with "Show everyone".
+        h.state_mut().servers[0].open = Some(private);
+        h.run_steps(2);
+        let dir = &h.state().servers[0].dir;
+        let readers: Vec<String> = (dir.members.iter())
+            .filter(|m| m.listed() || m.person == dir.me)
+            .filter(|m| m.roles.iter().any(|r| r == "admin"))
+            .map(|m| m.display_name())
+            .collect();
+        assert!(readers.len() > 5 && readers.len() < everyone);
+        assert!(h.query_by_label(&caption(readers.len())).is_some());
+        let shown = rows(&h);
+        assert!(!shown.is_empty());
+        for (name, _) in &shown {
+            let reads = |r: &String| *name == *r || *name == t!("home.name_you", name = r);
+            assert!(readers.iter().any(reads), "{name}");
+        }
+        shot(&mut h, "private");
+
+        // Show everyone: the whole server, remembered on this device.
+        h.get_by_label(t!("home.members_show_everyone")).click();
+        h.run_steps(2);
+        assert!(h.state().layout.members_everyone);
+        assert!(h.query_by_label(&caption(everyone)).is_some());
+        // The toggle sits below the count, never over it, even with a long count.
+        let count = h.get_by_label(&caption(everyone)).rect();
+        let link = h.get_by_label(t!("home.members_only_channel")).rect();
+        assert!(link.top() >= count.bottom(), "{count:?} {link:?}");
+        shot(&mut h, "everyone");
+        h.get_by_label(t!("home.members_only_channel")).click();
+        h.run_steps(2);
+        assert!(!h.state().layout.members_everyone);
+        assert!(h.query_by_label(&caption(readers.len())).is_some());
+
+        // A channel everyone can see looks as before: everyone, no toggle.
+        h.state_mut().servers[0].open = Some(public);
+        h.run_steps(2);
+        assert!(h.query_by_label(&caption(everyone)).is_some());
+        assert!(h.query_by_label(t!("home.members_show_everyone")).is_none());
     }
 }

@@ -75,6 +75,7 @@ fn window() -> (Harness<'static, Option<Home>>, UnboundedReceiver<Command>) {
         status: None,
         local_time: None,
         banner: None,
+        guestbook: None,
         voice_muted: false,
         timeout_until: None,
     }]

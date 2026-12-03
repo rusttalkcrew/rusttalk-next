@@ -393,6 +393,7 @@ impl Listing {
                     status: None,
                     local_time: None,
                     banner: None,
+                    guestbook: None,
                     voice_muted: false,
                     timeout_until: None,
                 })
@@ -668,6 +669,11 @@ impl State {
             self.save_history();
             self.image_originals.clear();
             ctx.send(Update::ResetHistory(url.clone(), pages));
+        }
+        let gone =
+            (self.guestbooks).revoked(|writer, device| revoked.check(writer, device).is_err());
+        if !gone.is_empty() {
+            ctx.send(Update::GuestbookRevoked(url.clone(), gone));
         }
     }
 

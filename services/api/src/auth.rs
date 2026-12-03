@@ -661,6 +661,7 @@ pub async fn revoke(
     .execute(&mut *tx)
     .await?;
     let closed = remove_device_sessions(&mut tx, &actor.person, device).await?;
+    let mut guestbooks = Vec::new();
     if added.rows_affected() != 0 {
         let removed = query("DELETE FROM member_devices WHERE person_id = ? AND device_id = ?")
             .bind(actor.person.as_slice())
@@ -675,6 +676,7 @@ pub async fn revoke(
         // expire like any file.
         crate::files::unshare_from(&app, &mut tx, &actor.person, Some(device)).await?;
         crate::page_files::release_from(&app, &mut tx, &actor.person, Some(device)).await?;
+        guestbooks = crate::guestbook::device_revoked(&mut tx, &actor.person, device).await?;
         audit(
             &mut tx,
             &actor.person,
@@ -688,6 +690,7 @@ pub async fn revoke(
     tx.commit().await?;
     log_closed(closed, actor.at, "revoked");
     keys::changed(&app, &actor.person, Some(device));
+    crate::guestbook::owners_changed(&app, guestbooks);
     crate::voice::enforce(&app, None);
     Ok(StatusCode::NO_CONTENT)
 }

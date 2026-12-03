@@ -55,13 +55,17 @@ pub fn preview(real: &Directory, roles: &[String]) -> Directory {
     let roles: Vec<&Role> = (choosable(real).into_iter())
         .filter(|role| roles.contains(&role.id))
         .collect();
-    let ids: Vec<String> = roles.iter().map(|role| role.id.clone()).collect();
+    let mine = real.perms;
+    // Only the owner previews the Owner role (see `choosable`), so channels and
+    // permissions below always agree on it.
+    let ids: Vec<String> = (roles.iter())
+        .map(|role| role.id.clone())
+        .filter(|id| mine.owner || id != "owner")
+        .collect();
     let grants = |permission: &str| {
         (roles.iter()).any(|role| role.permissions.iter().any(|p| p == permission))
     };
-    let mine = real.perms;
-    // The server lets the owner read every channel, whatever the roles say.
-    let owner = mine.owner && ids.iter().any(|id| id == "owner");
+    let owner = ids.iter().any(|id| id == "owner");
     let perms = Perms {
         owner,
         admin: mine.admin && (owner || ids.iter().any(|id| id == "admin")),
@@ -95,10 +99,9 @@ pub fn preview(real: &Directory, roles: &[String]) -> Directory {
     dir.perms = perms;
     // A channel shows when one of the roles may read it, as on the server.
     for category in &mut dir.categories {
-        category.channels.retain(|channel| {
-            owner
-                || (channel.flags.iter()).any(|(role, flags)| flags & 1 != 0 && ids.contains(role))
-        });
+        category
+            .channels
+            .retain(|channel| channel.readable_by(&ids));
     }
     // Members never see a category without a channel they can read.
     dir.categories
@@ -151,6 +154,7 @@ pub fn allowed(command: &Command) -> bool {
             | StickerFile(..)
             | Save(..)
             | SharedFiles(_)
+            | LoadGuestbook(_)
             | SetStatus(_)
             | SetHideOffline(_)
             | SyncVoiceStatus
@@ -368,6 +372,7 @@ mod tests {
                 status: None,
                 local_time: None,
                 banner: None,
+                guestbook: None,
                 voice_muted: false,
                 timeout_until: None,
             }]

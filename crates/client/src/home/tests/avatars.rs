@@ -46,7 +46,8 @@ fn channel(id: Id, name: &str, voice: bool) -> Channel {
         slow_mode_secs: 0,
         nsfw: false,
         focus_until: None,
-        flags: Vec::new(),
+        // Everyone reads it, as members get the Member role.
+        flags: vec![("member".into(), 15)],
     }
 }
 
@@ -96,7 +97,7 @@ fn demo_window(size: Vec2, dark: bool) -> Harness<'static, Option<Screen>> {
                 person: me_id,
                 name: Some("Alex".into()),
                 devices: Vec::new(),
-                roles: Vec::new(),
+                roles: vec!["member".into()],
                 avatar: Some(me_pic.clone()),
                 presence: Presence::Online,
                 hide_offline: false,
@@ -104,6 +105,7 @@ fn demo_window(size: Vec2, dark: bool) -> Harness<'static, Option<Screen>> {
                 status: None,
                 local_time: None,
                 banner: None,
+                guestbook: None,
                 voice_muted: false,
                 timeout_until: None,
             },
@@ -111,7 +113,7 @@ fn demo_window(size: Vec2, dark: bool) -> Harness<'static, Option<Screen>> {
                 person: ANN,
                 name: Some("Ann".into()),
                 devices: Vec::new(),
-                roles: Vec::new(),
+                roles: vec!["member".into()],
                 avatar: None,
                 presence: Presence::Away,
                 hide_offline: false,
@@ -119,6 +121,7 @@ fn demo_window(size: Vec2, dark: bool) -> Harness<'static, Option<Screen>> {
                 status: None,
                 local_time: None,
                 banner: None,
+                guestbook: None,
                 voice_muted: false,
                 timeout_until: None,
             },
@@ -1145,6 +1148,425 @@ fn the_banner_editor_picks_a_style_and_saves_it() {
             let mine = home_mut(&mut h).voice.audio.settings().banner;
             assert!(mine.chosen);
             assert_eq!(mine.banner.style, style);
+        }
+    }
+}
+
+#[test]
+fn a_guestbook_load_for_a_server_i_left_is_dropped() {
+    let mut h = demo_window(Vec2::new(1100.0, 700.0), true);
+    h.run_steps(2);
+    let home = home_mut(&mut h);
+    let note = crate::net::guestbook::Note {
+        writer: [0x31; 32],
+        device: [0x41; 32],
+        text: "hi".into(),
+        written_at: 0,
+        approved: true,
+        signature: String::new(),
+    };
+    let gone = url::Url::parse("https://gone.test").unwrap();
+    home.guestbook_loaded(gone.clone(), ANN, Some(vec![note.clone()]));
+    assert!(!home.guestbooks.holds(&gone));
+    let here = home.servers[0].address.clone();
+    home.guestbook_loaded(here.clone(), ANN, Some(vec![note]));
+    assert!(home.guestbooks.holds(&here));
+}
+
+/// Guestbooks (#786): Ann's card opens her guestbook, where I write a note; my own
+/// shows notes waiting for me; Settings → Profile picks who may write. Set
+/// `RUSTTALK_GUESTBOOK_SCREENSHOTS` to a folder to save captures in both themes at
+/// desktop and phone size.
+#[test]
+fn a_guestbook_opens_from_the_card_and_takes_a_note() {
+    use crate::net::guestbook::{Change, Note};
+    use rusttalk_core::guestbook::{Mode, State};
+    const BO: Id = [0x31; 32];
+    const CY: Id = [0x32; 32];
+    let dir = std::env::var("RUSTTALK_GUESTBOOK_SCREENSHOTS").ok();
+    if let Some(dir) = &dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let themes: &[(&str, bool)] = match dir {
+        Some(_) => &[("dark", true), ("light", false)],
+        None => &[("dark", true)],
+    };
+    let sizes: &[(&str, Vec2)] = match dir {
+        Some(_) => &[
+            ("desktop-1100x700", Vec2::new(1100.0, 700.0)),
+            ("phone-390x844", Vec2::new(390.0, 844.0)),
+        ],
+        None => &[("desktop-1100x700", Vec2::new(1100.0, 700.0))],
+    };
+    let now = crate::notify::unix_now();
+    let note = |writer: Id, text: &str, ago: i64, approved: bool| Note {
+        writer,
+        device: writer,
+        text: text.into(),
+        written_at: now - ago,
+        approved,
+        signature: String::new(),
+    };
+    for &(theme, dark) in themes {
+        for &(tag, size) in sizes {
+            let mut h = demo_window(size, dark);
+            h.run_steps(3);
+            let save = |h: &mut Harness<'static, Option<Screen>>, part: &str| {
+                if let Some(dir) = &dir {
+                    h.render()
+                        .unwrap()
+                        .save(format!("{dir}/{tag}-{theme}-{part}.png"))
+                        .unwrap();
+                }
+            };
+            let home = home_mut(&mut h);
+            let me = home.servers[0].dir.me;
+            let (sent, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            for server in &mut home.servers {
+                server.commands = sent.clone();
+                let mut members = server.dir.members.edit();
+                let ann = members.iter().find(|m| m.person == ANN).unwrap().clone();
+                for (person, name) in [(BO, "Bo"), (CY, "Cy")] {
+                    members.push(Member {
+                        person,
+                        name: Some(name.into()),
+                        ..ann.clone()
+                    });
+                }
+                for member in members.iter_mut() {
+                    if member.person == ANN {
+                        member.guestbook = Some(State {
+                            mode: Mode::Approve,
+                            shown: 2,
+                            rev: 1,
+                        });
+                    } else if member.person == me {
+                        member.guestbook = Some(State {
+                            mode: Mode::Approve,
+                            shown: 1,
+                            rev: 1,
+                        });
+                    }
+                }
+            }
+            for index in 0..home.servers.len() {
+                let address = home.servers[index].address.clone();
+                let anns = vec![
+                    note(
+                        BO,
+                        "Great call yesterday, thanks for the help! 👋",
+                        3600,
+                        true,
+                    ),
+                    note(CY, "Welcome to the server 🎉", 86_400 * 3, true),
+                ];
+                home.guestbook_loaded(address.clone(), ANN, Some(anns));
+                let mine = vec![
+                    note(CY, "Your talk on Rust async was the best one", 600, false),
+                    note(ANN, "Thanks for organising the game night!", 7200, false),
+                    note(BO, "Always fun in voice with you", 86_400, true),
+                ];
+                home.guestbook_loaded(address, me, Some(mine));
+            }
+            h.run_steps(2);
+            h.query_all_by_role_and_label(egui::Role::Button, "Ann")
+                .min_by(|a, b| a.rect().width().total_cmp(&b.rect().width()))
+                .expect("Ann")
+                .click();
+            h.run_steps(4);
+            save(&mut h, "card");
+            let button = t!("guestbook.button", count = 2);
+            h.get_by_label(&button).click();
+            h.run_steps(4);
+            let field = egui_kittest::kittest::by()
+                .role(egui::accesskit::Role::TextInput)
+                .label(t!("guestbook.write"));
+            h.get(field.clone()).focus();
+            h.run_steps(2);
+            h.get(field).type_text("Loved the playlist last night 🎶");
+            h.run_steps(3);
+            save(&mut h, "write");
+            h.get_by_label(t!("guestbook.save")).click();
+            h.run_steps(3);
+            let written = std::iter::from_fn(|| commands.try_recv().ok()).find_map(|c| match c {
+                Command::Guestbook(owner, Change::Write(text)) => Some((owner, text)),
+                _ => None,
+            });
+            assert_eq!(
+                written,
+                Some((ANN, "Loved the playlist last night 🎶".to_owned()))
+            );
+
+            // My own guestbook: two notes wait for me, one shows.
+            let home = home_mut(&mut h);
+            home.guestbook_view = None;
+            crate::home::guestbook::open(home, 0, me);
+            h.run_steps(4);
+            save(&mut h, "mine");
+            (h.query_all_by_label(t!("guestbook.approve")).next())
+                .expect("Approve")
+                .click();
+            h.run_steps(2);
+            let approved = std::iter::from_fn(|| commands.try_recv().ok()).any(
+                |c| matches!(c, Command::Guestbook(owner, Change::Approve(..)) if owner == me),
+            );
+            assert!(approved);
+            home_mut(&mut h).guestbook_view = None;
+
+            // Settings → Profile: who may write, and where notes wait.
+            home_mut(&mut h).settings = Some(Tab::Profile);
+            h.run_steps(4);
+            let off = || {
+                egui_kittest::kittest::by()
+                    .role(egui::Role::RadioButton)
+                    .label(t!("settings.guestbook_off"))
+            };
+            if h.query(off()).is_none() {
+                h.query_all_by_label(t!("settings.my_account"))
+                    .next()
+                    .expect("My account")
+                    .click();
+                h.run_steps(4);
+            }
+            h.get(off()).scroll_to_me();
+            h.run_steps(3);
+            save(&mut h, "settings");
+            h.get(off()).click();
+            h.run_steps(3);
+            let mode = home_mut(&mut h).voice.audio.settings().guestbook_mode;
+            assert_eq!(mode, Mode::Off);
+        }
+    }
+}
+
+/// The guestbook window (#786) after review: it stays on its server by address when
+/// another goes, a failed load offers Retry, a blocked writer's note is folded but can
+/// be deleted, server emoji stay text, and a refused note keeps its draft.
+#[test]
+fn the_guestbook_window_keeps_its_server_draft_and_folds_blocked_notes() {
+    use crate::net::guestbook::{Change, Note};
+    use rusttalk_core::guestbook::{Mode, State};
+    const BO: Id = [0x31; 32];
+    let mut h = demo_window(Vec2::new(1100.0, 700.0), true);
+    h.run_steps(3);
+    let home = home_mut(&mut h);
+    assert!(home.servers.len() > 1);
+    let (sent, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let server = &mut home.servers[1];
+    server.commands = sent;
+    let mut members = server.dir.members.edit();
+    let ann = members.iter().find(|m| m.person == ANN).unwrap().clone();
+    members.push(Member {
+        person: BO,
+        name: Some("Bo".into()),
+        ..ann
+    });
+    for member in members.iter_mut().filter(|m| m.person == ANN) {
+        member.guestbook = Some(State {
+            mode: Mode::Open,
+            shown: 1,
+            rev: 1,
+        });
+    }
+    drop(members);
+    server.dir.emoji.push(crate::server::CustomEmoji {
+        id: [0x44; 32],
+        name: "partyblob".into(),
+        sticker: false,
+        pack: [0; 32],
+        picture: None,
+    });
+    let address = server.address.clone();
+    home.friends.act(BO, crate::friends::Act::Block, "Bo", 1);
+    crate::home::guestbook::open(home, 1, ANN);
+    home.guestbook_loaded(address.clone(), ANN, None);
+    h.run_steps(3);
+    let mut sent = || std::iter::from_fn(|| commands.try_recv().ok()).collect::<Vec<_>>();
+    sent();
+
+    // A failed load says so, and Retry asks again, once.
+    assert!(h.query_by_label(t!("guestbook.load_failed")).is_some());
+    h.get_by_label(t!("guestbook.retry")).click();
+    h.run_steps(3);
+    let loads = (sent().into_iter())
+        .filter(|c| matches!(c, Command::LoadGuestbook(owner) if *owner == ANN))
+        .count();
+    assert_eq!(loads, 1);
+
+    // Bo's note is folded; Show reveals it, with the server emoji as text.
+    let note = Note {
+        writer: BO,
+        device: BO,
+        text: "Buy now :partyblob:".into(),
+        written_at: crate::notify::unix_now() - 60,
+        approved: true,
+        signature: String::new(),
+    };
+    home_mut(&mut h).guestbook_loaded(address.clone(), ANN, Some(vec![note]));
+    h.run_steps(3);
+    assert!(h.query_by_label(t!("guestbook.load_failed")).is_none());
+    assert!(h.query_by_label(t!("guestbook.blocked")).is_some());
+    assert!(h.query_by_label_contains("Buy now").is_none());
+    h.get_by_label(t!("home.show_blocked_message")).click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Buy now :partyblob:").is_some());
+
+    // A refused note keeps its draft; a taken one clears it.
+    let field = egui_kittest::kittest::by()
+        .role(egui::accesskit::Role::TextInput)
+        .label(t!("guestbook.write"));
+    h.get(field.clone()).focus();
+    h.run_steps(2);
+    h.get(field.clone()).type_text("Hello");
+    h.run_steps(3);
+    h.get_by_label(t!("guestbook.save")).click();
+    h.run_steps(3);
+    assert!(sent().iter().any(|c| matches!(c, Command::Guestbook(owner, Change::Write(text)) if *owner == ANN && text == "Hello")));
+    let view = home_mut(&mut h).guestbook_view.as_mut().unwrap();
+    view.written(&address, ANN, false);
+    h.run_steps(3);
+    assert_eq!(h.get(field.clone()).value().as_deref(), Some("Hello"));
+
+    // The server before it goes: the window stays on Ann's guestbook there.
+    let home = home_mut(&mut h);
+    home.remove_server(0);
+    h.run_steps(3);
+    h.get_by_label(t!("guestbook.save")).click();
+    h.run_steps(3);
+    assert!(
+        sent()
+            .iter()
+            .any(|c| matches!(c, Command::Guestbook(owner, Change::Write(_)) if *owner == ANN))
+    );
+    home_mut(&mut h)
+        .guestbook_view
+        .as_mut()
+        .unwrap()
+        .written(&address, ANN, true);
+    h.run_steps(3);
+    assert_eq!(h.get(field).value().as_deref(), Some(""));
+
+    // Its own server going closes it.
+    let home = home_mut(&mut h);
+    let index = home.index(&address).unwrap();
+    home.remove_server(index);
+    h.run_steps(3);
+    assert!(home_mut(&mut h).guestbook_view.is_none());
+}
+
+#[test]
+fn saving_a_note_while_viewing_as_a_role_doesnt_spin() {
+    use rusttalk_core::guestbook::{Mode, State};
+    let mut h = demo_window(Vec2::new(1100.0, 700.0), true);
+    h.run_steps(3);
+    let home = home_mut(&mut h);
+    let server = &mut home.servers[0];
+    for member in (server.dir.members.edit().iter_mut()).filter(|m| m.person == ANN) {
+        member.guestbook = Some(State {
+            mode: Mode::Open,
+            shown: 0,
+            rev: 1,
+        });
+    }
+    crate::home::view_as::show_as(server, Vec::new());
+    let address = server.address.clone();
+    crate::home::guestbook::open(home, 0, ANN);
+    home.guestbook_loaded(address, ANN, Some(Vec::new()));
+    h.run_steps(3);
+    let field = egui_kittest::kittest::by()
+        .role(egui::accesskit::Role::TextInput)
+        .label(t!("guestbook.write"));
+    h.get(field.clone()).focus();
+    h.run_steps(2);
+    h.get(field.clone()).type_text("Hello");
+    h.run_steps(3);
+    h.get_by_label(t!("guestbook.save")).click();
+    h.run_steps(3);
+    let view = home_mut(&mut h).guestbook_view.as_ref().unwrap();
+    assert!(!view.sending(), "nothing went, so nothing is on its way");
+    assert_eq!(h.get(field).value().as_deref(), Some("Hello"));
+}
+
+/// Moderators remove notes from someone else's guestbook (#786); members can't. Set
+/// `RUSTTALK_GUESTBOOK_MOD_SCREENSHOTS` to a folder to save captures in both themes
+/// at desktop and phone size.
+#[test]
+fn moderators_remove_notes_from_a_guestbook() {
+    use crate::net::guestbook::{Change, Note};
+    use rusttalk_core::guestbook::{Mode, State};
+    const BO: Id = [0x31; 32];
+    let dir = std::env::var("RUSTTALK_GUESTBOOK_MOD_SCREENSHOTS").ok();
+    if let Some(dir) = &dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let themes: &[(&str, bool)] = match dir {
+        Some(_) => &[("dark", true), ("light", false)],
+        None => &[("dark", true)],
+    };
+    let sizes: &[(&str, Vec2)] = match dir {
+        Some(_) => &[
+            ("desktop-1100x700", Vec2::new(1100.0, 700.0)),
+            ("phone-390x844", Vec2::new(390.0, 844.0)),
+        ],
+        None => &[("desktop-1100x700", Vec2::new(1100.0, 700.0))],
+    };
+    for &(theme, dark) in themes {
+        for &(tag, size) in sizes {
+            for moderator in [false, true] {
+                let mut h = demo_window(size, dark);
+                h.run_steps(3);
+                let home = home_mut(&mut h);
+                let (sent, mut commands) = tokio::sync::mpsc::unbounded_channel();
+                let server = &mut home.servers[0];
+                server.commands = sent;
+                server.dir.perms.delete_messages = moderator;
+                let mut members = server.dir.members.edit();
+                let ann = members.iter().find(|m| m.person == ANN).unwrap().clone();
+                members.push(Member {
+                    person: BO,
+                    name: Some("Bo".into()),
+                    ..ann
+                });
+                for member in members.iter_mut().filter(|m| m.person == ANN) {
+                    member.guestbook = Some(State {
+                        mode: Mode::Open,
+                        shown: 1,
+                        rev: 1,
+                    });
+                }
+                drop(members);
+                let address = server.address.clone();
+                let note = Note {
+                    writer: BO,
+                    device: BO,
+                    text: "Buy cheap followers here".into(),
+                    written_at: crate::notify::unix_now() - 600,
+                    approved: true,
+                    signature: String::new(),
+                };
+                home.guestbook_loaded(address, ANN, Some(vec![note]));
+                crate::home::guestbook::open(home, 0, ANN);
+                h.run_steps(4);
+                let remove = h.query_all_by_label(t!("guestbook.remove")).next();
+                assert_eq!(remove.is_some(), moderator);
+                if !moderator {
+                    continue;
+                }
+                if let Some(dir) = &dir {
+                    h.render()
+                        .unwrap()
+                        .save(format!("{dir}/{tag}-{theme}-moderator.png"))
+                        .unwrap();
+                }
+                (h.query_all_by_label(t!("guestbook.remove")).next())
+                    .expect("Remove")
+                    .click();
+                h.run_steps(2);
+                let removed = std::iter::from_fn(|| commands.try_recv().ok()).any(|c| {
+                    matches!(c, Command::Guestbook(owner, Change::Remove(writer)) if owner == ANN && writer == BO)
+                });
+                assert!(removed);
+            }
         }
     }
 }

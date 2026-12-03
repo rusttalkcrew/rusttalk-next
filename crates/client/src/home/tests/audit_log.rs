@@ -179,6 +179,12 @@ fn audit_log_shows_what_changed() {
                     None,
                     serde_json::json!({ "enabled": true }),
                 ),
+                entry(
+                    "guestbook_note_removed",
+                    Some(ME),
+                    None,
+                    serde_json::json!({ "owner": rusttalk_core::auth::encode(&ANN) }),
+                ),
                 // From a server before details.
                 entry(
                     "channel_permissions_changed",
@@ -204,7 +210,14 @@ fn audit_log_shows_what_changed() {
                     )))
                     .unwrap();
             }
+            let me = h.state().servers[0].member_name(&ME);
             for text in [
+                t!(
+                    "audit.guestbook_note_removed",
+                    actor = "Ann",
+                    target = me,
+                    owner = "Ann"
+                ),
                 t!(
                     "audit.channel_role_permissions",
                     actor = "Ann",

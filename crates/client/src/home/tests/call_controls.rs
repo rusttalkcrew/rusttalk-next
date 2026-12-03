@@ -1207,3 +1207,138 @@ fn two_enters_on_the_chat_button_toggle_the_chat() {
     );
     assert_eq!(home(&h).layout.members_shown(), members);
 }
+
+/// The Friends page lists friends with a search, and on a wide window shows the
+/// voice channels friends are talking in, with a button to join.
+#[test]
+fn friends_page_shows_who_is_active_now() {
+    use crate::friends::Act;
+    use rusttalk_core::client::FriendSignal;
+    let data = tempfile::tempdir().unwrap();
+    for dark in [true, false] {
+        let size = Vec2::new(1100.0, 700.0);
+        let mut h = in_call(dark, size, data.path());
+        {
+            let home = &mut h.state_mut().as_mut().unwrap().0;
+            home.friends.act(ANN, Act::Add, "Ann", 1);
+            home.friends
+                .receive(ANN, ([1; 32], 2, FriendSignal::Accept), "Ann", 3);
+            home.view = View::Direct(None);
+            // Someone else's room: the button joins it.
+            home.voice.call = None;
+        }
+        h.run_steps(4);
+        capture(&mut h, size, dark, "friends-active-now");
+        assert!(h.query_by_label(t!("friends.active_now")).is_some());
+        assert!(
+            h.query_by_label(&format!("📞 {}", t!("call.join_voice")))
+                .is_some()
+        );
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, t!("switcher.button"))
+                .is_some()
+        );
+        capture(&mut h, size, dark, "friends-active-now");
+        let join = format!("📞 {}", t!("call.join_voice"));
+        let joinable = |h: &mut Harness<'static, Option<Screen>>,
+                        edit: &dyn Fn(&mut crate::server::Server)| {
+            edit(&mut h.state_mut().as_mut().unwrap().0.servers[0]);
+            h.run_steps(4);
+            h.query_by_label(&join).is_some()
+        };
+        // Ann fills the one place (your own devices don't count): Join would only fail.
+        let limit = |n| {
+            move |s: &mut crate::server::Server| s.dir.categories[0].channels[0].member_limit = n
+        };
+        assert!(!joinable(&mut h, &limit(1)));
+        // Channel managers may join a full room.
+        assert!(joinable(&mut h, &|s| s.dir.perms.manage_channels = true));
+        assert!(!joinable(&mut h, &|s| s.dir.perms.manage_channels = false));
+        assert!(joinable(&mut h, &limit(2)));
+        // Nor while you are in a timeout.
+        let timeout = |until| {
+            move |s: &mut crate::server::Server| {
+                let me = s.dir.me;
+                for m in s.dir.members.edit().iter_mut().filter(|m| m.person == me) {
+                    m.timeout_until = until;
+                }
+            }
+        };
+        assert!(!joinable(&mut h, &timeout(Some(i64::MAX))));
+        assert!(joinable(&mut h, &timeout(None)));
+        // A roster of a text channel never becomes a voice card.
+        let card = |h: &Harness<'static, Option<Screen>>| h.query_by_label("🔊 projects").is_some();
+        assert!(card(&h));
+        assert!(!joinable(&mut h, &|s| s.dir.categories[0].channels[0].voice = false));
+        assert!(!card(&h));
+        assert!(joinable(&mut h, &|s| s.dir.categories[0].channels[0].voice = true));
+        assert!(card(&h));
+        // A dropped connection forgets who was where, so nobody stale shows after it.
+        let ctx = h.ctx.clone();
+        let home = &mut h.state_mut().as_mut().unwrap().0;
+        let address = home.servers[0].address.clone();
+        home.apply(
+            &ctx,
+            crate::net::Update::Status(address, Status::Offline),
+            0.0,
+        );
+        assert!(home.servers[0].voice.is_empty());
+        h.run_steps(4);
+        assert!(h.query_by_label(t!("friends.active_empty")).is_some());
+        assert!(
+            h.query_by_label(&format!("📞 {}", t!("call.join_voice")))
+                .is_none()
+        );
+        // A search that finds nobody says so, not "no friends yet".
+        let home = &mut h.state_mut().as_mut().unwrap().0;
+        home.friends_tab = crate::home::friends::Tab::All;
+        home.friends_search = "zzz".into();
+        h.run_steps(4);
+        assert!(h.query_by_label(t!("settings.nothing_found")).is_some());
+        assert!(h.query_by_label(t!("friends.empty_all")).is_none());
+    }
+}
+
+/// A dropped API connection (or a switch of network route) forgets the other
+/// rooms, but keeps the room of this device's call: the call can stay connected,
+/// and a terminal watched there must not stop as if its sharer left.
+#[test]
+fn a_dropped_connection_keeps_the_calls_room_and_watch() {
+    let data = tempfile::tempdir().unwrap();
+    let mut h = in_call(true, Vec2::new(1100.0, 700.0), data.path());
+    let other: Id = [77; 32];
+    {
+        let home = &mut h.state_mut().as_mut().unwrap().0;
+        let server = &mut home.servers[0];
+        let ann = (server.voice.get_mut(&PROJECTS).unwrap().iter_mut())
+            .find(|p| p.person == ANN)
+            .unwrap();
+        ann.terminal = Some("ann-shell".into());
+        let stale = ann.clone();
+        server.voice.insert(other, vec![stale]);
+        home.voice.terminals.watching = Some(("ann-shell".into(), None));
+    }
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    let updates: [fn(url::Url) -> crate::net::Update; 2] =
+        [crate::net::Update::ConnectionEnded, |address| {
+            crate::net::Update::Status(address, Status::Offline)
+        }];
+    for update in updates {
+        let home = &mut h.state_mut().as_mut().unwrap().0;
+        let address = home.servers[0].address.clone();
+        home.servers[0].voice.insert(other, vec![]);
+        home.apply(&ctx, update(address), 0.0);
+        assert!(
+            !home.servers[0].voice.contains_key(&other),
+            "other rooms go"
+        );
+        assert!(
+            home.servers[0].voice.contains_key(&PROJECTS),
+            "the call's stays"
+        );
+        h.run_steps(2);
+        let home = &h.state().as_ref().unwrap().0;
+        assert_eq!(home.voice.terminals.watched(), Some("ann-shell"));
+    }
+}

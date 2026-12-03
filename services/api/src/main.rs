@@ -6,6 +6,7 @@ mod emoji;
 mod events;
 mod file_settings;
 mod files;
+mod guestbook;
 mod history;
 mod index;
 mod keys;
@@ -408,6 +409,18 @@ fn routes(app: App) -> Router {
         .route("/v1/space/icon", get(metadata::icon))
         .route("/v1/members", get(metadata::members))
         .route("/v1/members/{person}/avatar", get(metadata::avatar))
+        .route(
+            "/v1/members/{person}/guestbook",
+            get(guestbook::list).put(guestbook::write),
+        )
+        .route(
+            "/v1/members/{person}/guestbook/{writer}",
+            delete(guestbook::remove),
+        )
+        .route(
+            "/v1/me/guestbook/{writer}/approve",
+            post(guestbook::approve),
+        )
         .route("/v1/events", get(events::upgrade))
         .route("/v1/keys", get(keys::state).post(keys::upload))
         .route("/v1/keys/epochs", post(keys::new_epoch))

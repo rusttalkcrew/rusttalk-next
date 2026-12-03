@@ -538,6 +538,7 @@ mod tests {
                 status_ct: None,
                 local_time_ct: None,
                 banner_ct: None,
+                guestbook: None,
                 hide_offline: false,
                 avatar_initialized: true,
                 voice_muted: false,

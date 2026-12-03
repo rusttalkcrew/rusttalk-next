@@ -1545,6 +1545,21 @@ fn sentence(server: &Server, entry: &AuditEntry) -> String {
         "emoji_pack_changed" => t!("audit.emoji_pack_changed", actor = actor),
         "device_certificate_changed" => t!("audit.device_certificate_changed", actor = actor),
         "owner_claimed" => t!("audit.owner_claimed", actor = actor),
+        // Whose note from whose guestbook; the server never records what it said.
+        "guestbook_note_removed" => {
+            let owner = (entry.details["owner"].as_str())
+                .and_then(|owner| decode::<32>(owner).ok())
+                .map_or_else(
+                    || t!("admin.someone_lower").into(),
+                    |owner| server.member_name(&owner),
+                );
+            t!(
+                "audit.guestbook_note_removed",
+                actor = actor,
+                target = target,
+                owner = owner
+            )
+        }
         other => format!("{actor}: {}", other.replace('_', " ")),
     }
 }

@@ -425,6 +425,9 @@ fn patch_profile(sources: &mut Sources, person: &str, profile: &MemberProfile, o
     set_newer_field(row, "status_ct", &profile.status_ct);
     set_newer_field(row, "local_time_ct", &profile.local_time_ct);
     set_newer_field(row, "banner_ct", &profile.banner_ct);
+    if let Some(guestbook) = profile.guestbook {
+        row["guestbook"] = json!(guestbook);
+    }
     row["hide_offline"] = json!(profile.hide_offline);
     row["avatar_initialized"] = json!(profile.avatar_initialized);
     row["voice_muted"] = json!(profile.voice_muted);
@@ -893,6 +896,7 @@ fn build(
                 .and_then(|clear| crate::profile::received_offset(&clear)),
             banner: bytes(Metadata::Banner, &person, row["banner_ct"].as_str())
                 .and_then(|clear| crate::banner::Banner::received(&clear)),
+            guestbook: serde_json::from_value(row["guestbook"].clone()).ok(),
             voice_muted: row["voice_muted"].as_bool().unwrap_or_default(),
             timeout_until: row["timeout_until"].as_i64(),
         });
@@ -1402,6 +1406,7 @@ mod tests {
             status_ct: None,
             local_time_ct: None,
             banner_ct: None,
+            guestbook: None,
             hide_offline: true,
             avatar_initialized: true,
             voice_muted: true,
@@ -1418,6 +1423,16 @@ mod tests {
         profile.avatar_hash = None;
         assert!(patch_profile(&mut sources, "a", &profile, false));
         assert!(sources.members[0]["avatar_hash"].is_null());
+        // A changed guestbook goes in as the member list would show it (#786).
+        let state = rusttalk_core::guestbook::State {
+            mode: rusttalk_core::guestbook::Mode::Open,
+            shown: 2,
+            rev: 5,
+        };
+        profile.guestbook = Some(state);
+        assert!(patch_profile(&mut sources, "a", &profile, false));
+        let read = serde_json::from_value(sources.members[0]["guestbook"].clone());
+        assert_eq!(read.ok(), Some(state));
         // Someone this directory doesn't list yet needs a full load.
         assert!(!patch_profile(&mut sources, "c", &profile, false));
     }
@@ -1449,6 +1464,7 @@ mod tests {
             avatar_initialized: true,
             voice_muted: false,
             timeout_until: None,
+            guestbook: None,
         };
         assert!(patch_profile(&mut sources, "a", &profile, false));
         assert!(sources.members[0].get("status_ct").is_none());
@@ -1597,6 +1613,7 @@ mod tests {
             status: None,
             local_time: None,
             banner: None,
+            guestbook: None,
             voice_muted: false,
             timeout_until: None,
         }

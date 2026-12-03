@@ -139,6 +139,8 @@ pub struct Settings {
     pub channels_width: f32,
     pub members_width: f32,
     pub members_hidden: bool,
+    /// The member list shows everyone, not only who can see the open channel.
+    pub members_everyone: bool,
     /// The voice channel view: chat beside the call instead of under it, the call's
     /// share of the space, which side is hidden and "Show only video"; this device only.
     pub call_side_by_side: bool,
@@ -189,6 +191,8 @@ pub struct Settings {
     pub local_time: crate::profile::LocalTime,
     /// My generated banner, or the default from my key (#782). Synced.
     pub banner: crate::banner::Mine,
+    /// Who may write in my guestbook on every server (#786). Synced.
+    pub guestbook_mode: rusttalk_core::guestbook::Mode,
     /// Addresses of the servers where this person picked a name of their own.
     pub name_overrides: Vec<String>,
     /// Server addresses in the order the rail shows them (see `home::rail_order`). Synced.
@@ -267,6 +271,7 @@ impl Default for Settings {
             channels_width: crate::home::layout::CHANNELS_WIDTH,
             members_width: crate::home::layout::MEMBERS_WIDTH,
             members_hidden: false,
+            members_everyone: false,
             call_side_by_side: false,
             call_split: crate::home::layout::SPLIT,
             call_chat_hidden: false,
@@ -292,6 +297,7 @@ impl Default for Settings {
             custom_status: Default::default(),
             local_time: Default::default(),
             banner: Default::default(),
+            guestbook_mode: Default::default(),
             name_overrides: Vec::new(),
             server_order: Vec::new(),
             server_folders: Vec::new(),

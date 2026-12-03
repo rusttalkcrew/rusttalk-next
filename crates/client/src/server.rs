@@ -631,6 +631,14 @@ impl Channel {
     pub fn focus(&self, now: i64) -> Option<i64> {
         self.focus_until.filter(|until| self.voice && *until > now)
     }
+
+    /// Whether someone with these roles may read this channel (and join it, if it is a
+    /// voice channel), as the server decides who gets its keys: one of the roles has its
+    /// Read flag, and the owner reads every channel.
+    pub fn readable_by(&self, roles: &[String]) -> bool {
+        roles.iter().any(|role| role == "owner")
+            || (self.flags.iter()).any(|(role, flags)| flags & 1 != 0 && roles.contains(role))
+    }
 }
 
 /// The member list, with an index by person so a painted row's lookup doesn't scan it.
@@ -744,6 +752,8 @@ pub struct Member {
     pub local_time: Option<i16>,
     /// Their generated banner; `None` draws the default from their key (#782).
     pub banner: Option<crate::banner::Banner>,
+    /// Their guestbook at a glance; `None` on servers without guestbooks (#786).
+    pub guestbook: Option<rusttalk_core::guestbook::State>,
     /// A moderator muted them in every voice channel.
     pub voice_muted: bool,
     /// While a moderator has them in a timeout: when it ends, in unix seconds.
@@ -1829,6 +1839,7 @@ mod tests {
             status: None,
             local_time: None,
             banner: None,
+            guestbook: None,
             voice_muted: false,
             timeout_until: None,
         };
@@ -2199,6 +2210,7 @@ mod tests {
             status: None,
             local_time: None,
             banner: None,
+            guestbook: None,
             voice_muted: false,
             timeout_until: None,
         }

@@ -222,6 +222,9 @@ pub struct MemberProfile {
     /// Their generated banner's settings (#782), sealed as [`Metadata::Banner`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banner_ct: Option<String>,
+    /// Their guestbook at a glance (#786). Absent from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guestbook: Option<crate::guestbook::State>,
     pub hide_offline: bool,
     pub avatar_initialized: bool,
     pub voice_muted: bool,
@@ -480,6 +483,8 @@ pub enum Metadata {
     LocalTime,
     /// A member's generated banner: style, palette, seed and sliders (#782).
     Banner,
+    /// A note in a member's guestbook (#786), under `guestbook::note_id`.
+    GuestbookNote,
 }
 
 impl Metadata {
