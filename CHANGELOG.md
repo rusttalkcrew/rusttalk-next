@@ -11,6 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- When people leave a busy server, the apps still online no longer all race to make the new keys, so people joining get their keys reliably.
 - In a private channel, the member list shows only the people who can see it. "Show everyone" at the top lists the whole server again.
 - Connections to servers use post-quantum encryption (X25519MLKEM768) where the server supports it, so recorded traffic stays safe from future quantum computers. Older servers keep working.
 
