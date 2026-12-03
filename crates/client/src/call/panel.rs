@@ -456,7 +456,7 @@ fn people(
                 video: None,
                 moderate: true,
             };
-            if let Some(pick) = person::interact(ui, &face, &target, false) {
+            if let Some(pick) = person::interact(ui, &face, &target) {
                 picked = Some((peer.person, pick));
             }
         }

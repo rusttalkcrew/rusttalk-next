@@ -945,7 +945,7 @@ mod tests {
 
     #[test]
     fn recovery_words_never_reach_the_keyboard() {
-        use crate::android::{Bridge, cursor, set_cursor, start};
+        use crate::keyboard::{Bridge, cursor, set_cursor, start};
         let ctx = egui::Context::default();
         let mut words = Zeroizing::new("apple banana cherry".to_owned());
         let frame = |words: &mut Zeroizing<String>| {

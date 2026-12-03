@@ -30,6 +30,16 @@
                 android:name="androidx.emoji2.text.EmojiCompatInitializer"
                 tools:node="remove" />
         </provider>
+        <!-- Lends the camera app the file for a photo taken for an upload. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.photos"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/photo_paths" />
+        </provider>
         <!-- GameActivity (MainActivity counts the keyboard's action key) loads
              librusttalk_client.so, which runs android_main. It takes every
              configuration change itself, so the activity, and with it the process

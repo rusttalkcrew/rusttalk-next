@@ -359,7 +359,7 @@ fn row(
     );
     let id = crate::home::person::popup_id(&more, person);
     let menu = ui::menu_with_id(&more, id, |m| person.menu(m)).flatten();
-    interact(ui, &row, person, false).or(menu)
+    interact(ui, &row, person).or(menu)
 }
 
 /// The name on one line and the roles as a caption under it, wrapping onto a second
@@ -464,6 +464,9 @@ mod tests {
             presence: Presence::Offline,
             hide_offline: false,
             bio: None,
+            status: None,
+            local_time: None,
+            banner: None,
             voice_muted: false,
             timeout_until: None,
         }

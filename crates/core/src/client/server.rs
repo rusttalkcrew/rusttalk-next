@@ -77,6 +77,7 @@ impl Server {
 
     #[cfg(test)]
     pub(super) fn for_test(protocol: u32, profile: &Path) -> Self {
+        crate::pinned_tls::install_crypto_provider();
         Self {
             protocol,
             revocations: Some(super::revocations::Revocations::in_profile(profile)),
@@ -171,6 +172,15 @@ impl Server {
         Ok(load_pins(&data.join("servers.json"))?
             .into_iter()
             .find(|entry| &entry.address == address))
+    }
+
+    /// Start over with new connections, keeping what was verified. After the event stream
+    /// failed, a kept connection may be dead too, and a request on it would wait for its
+    /// timeout. Transfers already running keep theirs.
+    pub fn fresh_connections(&mut self) -> Result<()> {
+        self.http = pinned_tls::https_client(self.server.tls_fingerprint)
+            .map_err(anyhow::Error::from_boxed)?;
+        Ok(())
     }
 
     /// Return the verified origin, server ID and optional TLS fingerprint.

@@ -101,6 +101,10 @@ fn server_rail_marks_only_unavailable_servers() {
         h.get_by_role_and_label(Role::Button, "Camp").hover();
         h.run_steps(6);
         capture(&mut h, "before");
+        // A moment after the connection drops it is reconnecting, not unavailable yet.
+        apply(&mut h, Status::Reconnecting);
+        assert_eq!(description(&h, "Camp").as_deref(), Some("Camp"));
+        assert!(!has_badge(&h, "Camp"));
         apply(&mut h, Status::Offline);
         assert_eq!(description(&h, "Camp").as_deref(), Some(status));
         assert_eq!(description(&h, "Friends").as_deref(), Some("Friends"));

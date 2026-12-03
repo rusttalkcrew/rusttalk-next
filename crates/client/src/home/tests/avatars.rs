@@ -101,6 +101,9 @@ fn demo_window(size: Vec2, dark: bool) -> Harness<'static, Option<Screen>> {
                 presence: Presence::Online,
                 hide_offline: false,
                 bio: None,
+                status: None,
+                local_time: None,
+                banner: None,
                 voice_muted: false,
                 timeout_until: None,
             },
@@ -113,6 +116,9 @@ fn demo_window(size: Vec2, dark: bool) -> Harness<'static, Option<Screen>> {
                 presence: Presence::Away,
                 hide_offline: false,
                 bio: None,
+                status: None,
+                local_time: None,
+                banner: None,
                 voice_muted: false,
                 timeout_until: None,
             },
@@ -820,6 +826,325 @@ fn do_not_disturb_captures_screenshots() {
                 .click();
             h.run_steps(4);
             save(&mut h, "-card");
+        }
+    }
+}
+
+/// A custom status (#774): set from the status menu, shown in the bar, the member list
+/// and on Ann's card with the time left. Set `RUSTTALK_CUSTOM_STATUS_SCREENSHOTS` to a
+/// folder to save captures in both themes at desktop and phone size.
+#[test]
+fn a_custom_status_is_set_from_the_menu_and_shows_everywhere() {
+    use crate::profile::CustomStatus;
+    use egui_kittest::kittest::by;
+    let dir = std::env::var("RUSTTALK_CUSTOM_STATUS_SCREENSHOTS").ok();
+    if let Some(dir) = &dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let themes: &[(&str, bool)] = match dir {
+        Some(_) => &[("dark", true), ("light", false)],
+        None => &[("dark", true)],
+    };
+    let sizes: &[(&str, Vec2)] = match dir {
+        Some(_) => &[
+            ("desktop-1100x700", Vec2::new(1100.0, 700.0)),
+            ("phone-390x844", Vec2::new(390.0, 844.0)),
+        ],
+        None => &[("desktop-1100x700", Vec2::new(1100.0, 700.0))],
+    };
+    for &(theme, dark) in themes {
+        for &(tag, size) in sizes {
+            let mut h = demo_window(size, dark);
+            let now = crate::notify::unix_now();
+            let tea = CustomStatus::new("Making tea 🍵", Some(now + 25 * 60));
+            for server in &mut home_mut(&mut h).servers {
+                let mut members = server.dir.members.edit();
+                for member in members.iter_mut() {
+                    if member.name.as_deref() == Some("Ann") {
+                        member.status = Some(tea.clone());
+                    }
+                }
+            }
+            h.run_steps(3);
+            let save = |h: &mut Harness<'static, Option<Screen>>, part: &str| {
+                if let Some(dir) = &dir {
+                    h.render()
+                        .unwrap()
+                        .save(format!("{dir}/{tag}-{theme}{part}.png"))
+                        .unwrap();
+                }
+            };
+            let me = t!("status.button", name = "Alex", status = t!("status.online"));
+            h.get_by_label(&me).click();
+            h.run_steps(4);
+            save(&mut h, "-menu");
+            h.get_by_label(t!("custom_status.set")).click();
+            h.run_steps(4);
+            let field = by()
+                .role(egui::accesskit::Role::TextInput)
+                .label(t!("custom_status.label"));
+            h.get(field.clone()).focus();
+            h.run_steps(2);
+            h.get(field).type_text("Deep work 🎧");
+            h.run_steps(3);
+            save(&mut h, "-dialog");
+            h.get_by_label(t!("custom_status.save")).click();
+            h.run_steps(4);
+            let mine = home_mut(&mut h).voice.audio.settings().custom_status;
+            assert_eq!(mine.text, "Deep work 🎧");
+            assert!(mine.until.is_some_and(|until| until > now));
+            // Saving also syncs to my other devices, which these demo servers aren't
+            // registered for, so the rest is drawn in a fresh window as servers echo it back.
+            let mut h = demo_window(size, dark);
+            let home = home_mut(&mut h);
+            let mut settings = home.voice.audio.settings();
+            settings.custom_status = mine.clone();
+            home.voice.audio.set_settings(settings);
+            for server in &mut home.servers {
+                let mut members = server.dir.members.edit();
+                for member in members.iter_mut() {
+                    if member.name.as_deref() == Some("Alex") {
+                        member.status = Some(mine.clone());
+                    } else if member.name.as_deref() == Some("Ann") {
+                        member.status = Some(tea.clone());
+                    }
+                }
+            }
+            h.run_steps(4);
+            save(&mut h, "");
+            if size.x >= ui::DESKTOP_WIDTH {
+                let shown = h.query_all_by_label_contains("Deep work").count();
+                assert!(shown >= 2, "bar and member list");
+            }
+            h.query_all_by_role_and_label(egui::Role::Button, "Ann")
+                .min_by(|a, b| a.rect().width().total_cmp(&b.rect().width()))
+                .expect("Ann")
+                .click();
+            h.run_steps(4);
+            assert!(
+                h.query_all_by_label_contains("Clears in").count() >= 1,
+                "time left on the card"
+            );
+            save(&mut h, "-card");
+        }
+    }
+}
+
+/// Local time (#779): Ann shows hers on her card, and my own switch and time zone in
+/// Settings → Profile. Set `RUSTTALK_LOCAL_TIME_SCREENSHOTS` to a folder to save
+/// captures in both themes at desktop and phone size.
+#[test]
+fn a_local_time_shows_on_the_card_and_in_settings() {
+    let dir = std::env::var("RUSTTALK_LOCAL_TIME_SCREENSHOTS").ok();
+    if let Some(dir) = &dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let themes: &[(&str, bool)] = match dir {
+        Some(_) => &[("dark", true), ("light", false)],
+        None => &[("dark", true)],
+    };
+    let sizes: &[(&str, Vec2)] = match dir {
+        Some(_) => &[
+            ("desktop-1100x700", Vec2::new(1100.0, 700.0)),
+            ("phone-390x844", Vec2::new(390.0, 844.0)),
+        ],
+        None => &[("desktop-1100x700", Vec2::new(1100.0, 700.0))],
+    };
+    let ahead = crate::profile::device_offset() + 540;
+    let ann = if crate::profile::valid_offset(ahead) {
+        ahead
+    } else {
+        -300
+    };
+    for &(theme, dark) in themes {
+        for &(tag, size) in sizes {
+            let mut h = demo_window(size, dark);
+            let home = home_mut(&mut h);
+            let mut settings = home.voice.audio.settings();
+            settings.local_time.shown = true;
+            home.voice.audio.set_settings(settings);
+            for server in &mut home.servers {
+                let mut members = server.dir.members.edit();
+                for member in members.iter_mut() {
+                    if member.name.as_deref() == Some("Ann") {
+                        member.local_time = Some(ann);
+                    }
+                }
+            }
+            h.run_steps(3);
+            let save = |h: &mut Harness<'static, Option<Screen>>, part: &str| {
+                if let Some(dir) = &dir {
+                    h.render()
+                        .unwrap()
+                        .save(format!("{dir}/{tag}-{theme}{part}.png"))
+                        .unwrap();
+                }
+            };
+            h.query_all_by_role_and_label(egui::Role::Button, "Ann")
+                .min_by(|a, b| a.rect().width().total_cmp(&b.rect().width()))
+                .expect("Ann")
+                .click();
+            h.run_steps(4);
+            assert!(h.query_by_label_contains("for Ann").is_some());
+            save(&mut h, "-card");
+            h.key_press(Key::Escape);
+            home_mut(&mut h).settings = Some(Tab::Profile);
+            h.run_steps(4);
+            let switch = || {
+                egui_kittest::kittest::by()
+                    .role(egui::accesskit::Role::Switch)
+                    .label(t!("settings.local_time"))
+            };
+            // Phones open on the list of pages first; the profile is under My account.
+            if h.query(switch()).is_none() {
+                h.query_all_by_label(t!("settings.my_account"))
+                    .next()
+                    .expect("My account")
+                    .click();
+                h.run_steps(4);
+            }
+            h.get(switch()).scroll_to_me();
+            h.run_steps(3);
+            assert!(h.query_all_by_label(t!("settings.time_zone")).count() >= 1);
+            save(&mut h, "-settings");
+        }
+    }
+}
+
+/// Generated banners (#782): Ann's card with the default from her key, then with each
+/// style. Set `RUSTTALK_BANNER_SCREENSHOTS` to a folder to save captures in both themes
+/// at desktop and phone size.
+#[test]
+fn a_banner_tops_every_profile_card() {
+    use crate::banner::{Banner, STYLES};
+    let dir = std::env::var("RUSTTALK_BANNER_SCREENSHOTS").ok();
+    if let Some(dir) = &dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let themes: &[(&str, bool)] = match dir {
+        Some(_) => &[("dark", true), ("light", false)],
+        None => &[("dark", true)],
+    };
+    let sizes: &[(&str, Vec2)] = match dir {
+        Some(_) => &[
+            ("desktop-1100x700", Vec2::new(1100.0, 700.0)),
+            ("phone-390x844", Vec2::new(390.0, 844.0)),
+        ],
+        None => &[("desktop-1100x700", Vec2::new(1100.0, 700.0))],
+    };
+    let set_ann = |h: &mut Harness<'static, Option<Screen>>, banner: Option<Banner>| {
+        for server in &mut home_mut(h).servers {
+            let mut members = server.dir.members.edit();
+            for member in members.iter_mut() {
+                if member.name.as_deref() == Some("Ann") {
+                    member.banner = banner;
+                }
+            }
+        }
+    };
+    for &(theme, dark) in themes {
+        for &(tag, size) in sizes {
+            let mut h = demo_window(size, dark);
+            h.run_steps(3);
+            let save = |h: &mut Harness<'static, Option<Screen>>, part: &str| {
+                if let Some(dir) = &dir {
+                    h.render()
+                        .unwrap()
+                        .save(format!("{dir}/{tag}-{theme}-{part}.png"))
+                        .unwrap();
+                }
+            };
+            h.query_all_by_role_and_label(egui::Role::Button, "Ann")
+                .min_by(|a, b| a.rect().width().total_cmp(&b.rect().width()))
+                .expect("Ann")
+                .click();
+            h.run_steps(4);
+            save(&mut h, "default");
+            for (index, style) in STYLES.into_iter().enumerate() {
+                let banner = Banner {
+                    style,
+                    palette: index as u8 + 1,
+                    seed: 42,
+                    wild: 70,
+                    coarse: 40,
+                };
+                set_ann(&mut h, Some(banner));
+                h.run_steps(2);
+                save(&mut h, &format!("{style:?}").to_lowercase());
+            }
+            // The card stays open while the banner changes.
+            assert!(h.query_all_by_label(t!("home.message")).count() >= 1);
+        }
+    }
+}
+
+/// The banner editor (#782): Settings → Profile shows my banner with Edit; the editor
+/// changes the style and Save keeps it. Set `RUSTTALK_BANNER_EDITOR_SCREENSHOTS` to a
+/// folder to save captures in both themes at desktop and phone size.
+#[test]
+fn the_banner_editor_picks_a_style_and_saves_it() {
+    use crate::banner::Style;
+    let dir = std::env::var("RUSTTALK_BANNER_EDITOR_SCREENSHOTS").ok();
+    if let Some(dir) = &dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let themes: &[(&str, bool)] = match dir {
+        Some(_) => &[("dark", true), ("light", false)],
+        None => &[("dark", true)],
+    };
+    let sizes: &[(&str, Vec2)] = match dir {
+        Some(_) => &[
+            ("desktop-1100x700", Vec2::new(1100.0, 700.0)),
+            ("phone-390x844", Vec2::new(390.0, 844.0)),
+        ],
+        None => &[("desktop-1100x700", Vec2::new(1100.0, 700.0))],
+    };
+    for &(theme, dark) in themes {
+        for &(tag, size) in sizes {
+            let mut h = demo_window(size, dark);
+            h.run_steps(3);
+            let save = |h: &mut Harness<'static, Option<Screen>>, part: &str| {
+                if let Some(dir) = &dir {
+                    h.render()
+                        .unwrap()
+                        .save(format!("{dir}/{tag}-{theme}-{part}.png"))
+                        .unwrap();
+                }
+            };
+            home_mut(&mut h).settings = Some(Tab::Profile);
+            h.run_steps(4);
+            let edit = || {
+                egui_kittest::kittest::by()
+                    .role(egui::Role::Button)
+                    .label(t!("settings.banner_edit"))
+            };
+            // Phones open on the list of pages first; the profile is under My account.
+            if h.query(edit()).is_none() {
+                h.query_all_by_label(t!("settings.my_account"))
+                    .next()
+                    .expect("My account")
+                    .click();
+                h.run_steps(4);
+            }
+            h.get(edit()).scroll_to_me();
+            h.run_steps(3);
+            save(&mut h, "settings");
+            h.get(edit()).click();
+            h.run_steps(4);
+            // The demo key is random; pick a style its default banner doesn't already use.
+            let me = *home_mut(&mut h).identity.certificate.person_id();
+            let (style, label) = match crate::banner::Banner::from_key(&me).style {
+                Style::Pixels => (Style::Stars, t!("banner.stars")),
+                _ => (Style::Pixels, t!("banner.pixels")),
+            };
+            h.get_by_label(label).click();
+            h.run_steps(20);
+            save(&mut h, "editor");
+            h.get_by_label(t!("banner.save")).click();
+            h.run_steps(4);
+            let mine = home_mut(&mut h).voice.audio.settings().banner;
+            assert!(mine.chosen);
+            assert_eq!(mine.banner.style, style);
         }
     }
 }

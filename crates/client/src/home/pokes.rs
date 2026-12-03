@@ -269,7 +269,7 @@ pub fn view(ui: &mut Ui, home: &mut Home) {
                         moderate: false,
                         ..Person::of(home, &home.servers[index], poke.person)
                     };
-                    if let Some(pick) = person::interact(ui, &row, &target, false) {
+                    if let Some(pick) = person::interact(ui, &row, &target) {
                         picked = Some((index, poke.person, pick));
                     }
                 }

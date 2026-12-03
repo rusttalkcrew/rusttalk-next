@@ -795,6 +795,8 @@ fn account_page(ui: &mut Ui, home: &mut Home) {
     });
     name_row(ui, home);
     bio_editor(ui, home);
+    banner_row(ui, home);
+    local_time_rows(ui, home);
     ui::page_section(ui, t!("settings.your_id"));
     ui.weak(t!("settings.your_id_help"));
     ui::card(ui, |ui| {
@@ -859,6 +861,86 @@ fn name_row(ui: &mut Ui, home: &mut Home) {
         });
     }
 }
+
+/// The banner on my profile card (#782): a preview and Edit, which opens the editor.
+fn banner_row(ui: &mut Ui, home: &mut Home) {
+    use crate::home::banner_editor;
+    let me = *home.identity.certificate.person_id();
+    let mine = home.voice.audio.snapshot().banner;
+    let help = if mine.chosen {
+        t!("settings.banner_help")
+    } else {
+        t!("settings.banner_default")
+    };
+    let mut edit = false;
+    ui::setting_row(ui, t!("settings.banner"), help, |ui| {
+        edit = ui::secondary(ui, t!("settings.banner_edit")).clicked();
+    });
+    banner_editor::preview(ui, &banner_editor::shown(mine, &me), 48.0);
+    if edit {
+        banner_editor::open(home);
+    }
+}
+
+/// "UTC+05:30" for an offset in minutes.
+pub fn utc_label(minutes: i16) -> String {
+    let sign = if minutes < 0 { '−' } else { '+' };
+    let minutes = minutes.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// Showing my local time on my profile (#779): off by default, following this device
+/// or a fixed offset.
+fn local_time_rows(ui: &mut Ui, home: &mut Home) {
+    use crate::profile::{OFFSETS, device_offset};
+    let saved = home.voice.audio.snapshot().local_time;
+    let mut local_time = saved;
+    let label = t!("settings.local_time");
+    ui::toggle_row(
+        ui,
+        &mut local_time.shown,
+        label,
+        t!("settings.local_time_help"),
+    );
+    if local_time.shown {
+        let zone = t!("settings.time_zone");
+        ui::setting_row(ui, zone, t!("settings.time_zone_help"), |ui| {
+            let auto = t!(
+                "settings.time_zone_auto",
+                offset = utc_label(device_offset())
+            );
+            let current = local_time.fixed.map_or_else(|| auto.to_string(), utc_label);
+            let combo = ComboBox::from_id_salt("time-zone")
+                .selected_text(current)
+                .height(320.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut local_time.fixed, None, auto.to_string());
+                    for minutes in OFFSETS
+                        .step_by(15)
+                        .filter(|m| m % 60 == 0 || COMMON.contains(m))
+                    {
+                        ui.selectable_value(
+                            &mut local_time.fixed,
+                            Some(minutes),
+                            utc_label(minutes),
+                        );
+                    }
+                });
+            combo
+                .response
+                .widget_info(|| egui::WidgetInfo::labeled(Role::ComboBox, true, zone));
+        });
+    }
+    if local_time != saved {
+        home.set_local_time(local_time);
+    }
+}
+
+/// Offsets off the hour that places use: India, Nepal, Iran, Newfoundland, parts of
+/// Australia and others.
+const COMMON: [i16; 12] = [
+    -570, -210, -150, 210, 270, 330, 345, 390, 525, 570, 630, 765,
+];
 
 /// The bio: a few lines with a live count, saved to every server.
 fn bio_editor(ui: &mut Ui, home: &mut Home) {

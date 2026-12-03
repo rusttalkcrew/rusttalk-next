@@ -390,6 +390,9 @@ impl Listing {
                     devices: vec![],
                     roles: vec![],
                     bio: None,
+                    status: None,
+                    local_time: None,
+                    banner: None,
                     voice_muted: false,
                     timeout_until: None,
                 })
@@ -547,6 +550,7 @@ impl State {
     }
 
     pub fn deleted(&mut self, ctx: &Ctx, url: &Url, channel: Id, id: Id) {
+        self.deleted_meanwhile.insert(id);
         self.store().history().delete(channel, id);
         if let Some(ids) = self.waiting.get_mut(&channel) {
             ids.remove(&id);
@@ -591,6 +595,10 @@ impl State {
         self.sources.retain(|id, _| !ids.contains(id));
         if let Some(dir) = &mut self.last {
             dir.discard_channels(&ids);
+        }
+        // Also from what the next rebuild (say, once pictures load) starts from.
+        if let Some(raw) = &mut self.raw {
+            raw.discard_channels(&ids);
         }
         match self.store().read::<Listing>("directory") {
             Ok(Some(mut listing)) => {
@@ -847,6 +855,7 @@ mod tests {
                 let dir = state.last.clone().unwrap();
                 state.prune_history(&dir);
                 state.deleted(&net.ctx, &known.address, channel, [10; 32]);
+                rusttalk_core::pinned_tls::install_crypto_provider();
                 let error = net.handle().block_on(async {
                     reqwest::Client::new()
                         .get(known.address.clone())

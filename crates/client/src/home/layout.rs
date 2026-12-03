@@ -3,7 +3,7 @@
 
 use std::ops::RangeInclusive;
 
-use egui::{Id, Rect, Sense, Stroke, Ui, Vec2, WidgetInfo, accesskit::Role, pos2};
+use egui::{Id, Rect, Response, Sense, Stroke, Ui, Vec2, WidgetInfo, accesskit::Role, pos2};
 
 use crate::{
     audio::{Audio, Settings},
@@ -21,7 +21,10 @@ pub const SPLIT: f32 = 0.55;
 pub const SPLIT_RANGE: RangeInclusive<f32> = 0.2..=0.8;
 /// The gap between call and chat that holds the divider.
 const DIVIDER: f32 = 12.0;
-const SPLIT_BUTTON: Vec2 = Vec2::new(30.0, 26.0);
+/// The least height the call keeps over the chat below it: the strips for its
+/// header and chat button, and a row of tiles between them.
+const MIN_CALL_HEIGHT: f32 = 160.0;
+pub const SPLIT_BUTTON: Vec2 = Vec2::new(30.0, 26.0);
 
 #[derive(Clone, Copy, PartialEq)]
 struct Saved {
@@ -96,7 +99,9 @@ pub fn split(area: Rect, split: &Split) -> (Option<Rect>, Option<Rect>, Option<R
             Some(Rect::from_min_max(pos2(x + half, area.top()), area.max)),
         )
     } else {
-        let y = area.top() + area.height() * ratio;
+        // Never so short that the tiles shrink to nothing; the chat keeps half.
+        let least = MIN_CALL_HEIGHT.min(area.height() / 2.0);
+        let y = (area.top() + area.height() * ratio).max(area.top() + least);
         (
             Some(Rect::from_min_max(area.min, pos2(area.right(), y - half))),
             Some(Rect::from_x_y_ranges(area.x_range(), y - half..=y + half)),
@@ -265,8 +270,25 @@ pub fn members_button(ui: &mut Ui, layout: &mut Layout) {
     }
 }
 
-/// The voice channel header buttons: chat below or beside the call, hide the chat,
-/// hide the call. Hiding one always shows the other.
+/// Show or hide the chat beside the call, at the bottom left of the call. Hiding
+/// the chat shows the call.
+pub fn chat_button(ui: &mut Ui, split: &mut Split, size: Vec2) -> Response {
+    let tip = if split.chat_hidden {
+        t!("layout.show_chat")
+    } else {
+        t!("layout.hide_chat")
+    };
+    // Looks the same either way; the chat itself shows whether it is open.
+    let button = ui::icon_button(ui, "💬", tip, Look::Plain, size);
+    if button.clicked() {
+        split.chat_hidden ^= true;
+        split.stage_hidden = false;
+    }
+    button
+}
+
+/// The voice channel header buttons: chat below or beside the call, hide the call.
+/// Hiding one always shows the other; the chat's own button is on the call.
 pub fn split_buttons(ui: &mut Ui, split: &mut Split) {
     let (glyph, tip) = if split.side_by_side {
         ("⬍", t!("layout.chat_below"))
@@ -282,20 +304,6 @@ pub fn split_buttons(ui: &mut Ui, split: &mut Split) {
         .clicked()
     {
         split.side_by_side ^= true;
-    }
-    let tip = if split.chat_hidden {
-        t!("layout.show_chat")
-    } else {
-        t!("layout.hide_chat")
-    };
-    let look = if split.chat_hidden {
-        Look::Ghost
-    } else {
-        Look::Plain
-    };
-    if ui::icon_button(ui, "💬", tip, look, SPLIT_BUTTON).clicked() {
-        split.chat_hidden ^= true;
-        split.stage_hidden = false;
     }
     let tip = if split.stage_hidden {
         t!("layout.show_call")

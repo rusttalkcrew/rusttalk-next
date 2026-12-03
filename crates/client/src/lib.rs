@@ -16,6 +16,7 @@ mod android;
 mod app;
 mod audio;
 mod back;
+mod banner;
 mod call;
 mod camera;
 mod crop;
@@ -33,6 +34,8 @@ mod idle;
 #[cfg(target_os = "ios")]
 mod ios;
 mod key_storage;
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+mod keyboard;
 mod keystore;
 mod link_cards;
 mod log_file;
@@ -44,9 +47,11 @@ mod paste;
 mod phone;
 #[cfg(any(target_os = "android", target_os = "ios", test))]
 mod phone_clipboard;
+mod photo_details;
 mod pokes;
 mod previews;
 mod profile;
+mod rail;
 mod reorder;
 mod route;
 mod screen;
@@ -126,6 +131,8 @@ pub fn sensitive_check(dir: Option<std::ffi::OsString>) -> ExitCode {
 }
 
 fn start(android: Option<Android>) -> ExitCode {
+    // Before any HTTP client: update checks, link cards and the server API.
+    rusttalk_core::pinned_tls::install_crypto_provider();
     let command = env::args_os().nth(1);
     if command.as_deref() == Some("--version".as_ref()) {
         println!("{}", env!("CARGO_PKG_VERSION"));

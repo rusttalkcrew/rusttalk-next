@@ -36,7 +36,7 @@ fn two_servers(dark: bool) -> (Home, tokio::sync::mpsc::UnboundedReceiver<Comman
 }
 
 #[test]
-fn quick_switcher_opens_people_channels_and_settings() {
+fn quick_switcher_opens_people_channels_and_servers() {
     for ((width, height), dark) in [(390, 844), (1100, 700)]
         .into_iter()
         .flat_map(|size| [(size, true), (size, false)])
@@ -142,13 +142,63 @@ fn quick_switcher_opens_people_channels_and_settings() {
         h.run_steps(3);
         assert!(h.state().view == View::Direct(Some(ANN)));
 
-        // A main option opens its Settings page.
+        // A server opens it; * looks for servers only.
         open(&mut h);
+        search(&mut h, "*camp");
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        let camp = (h.state().servers.iter()).position(|s| s.name() == "Camp");
+        assert!(h.state().view == View::Server(camp.unwrap()));
+        assert!(h.state().layout.list);
+
+        // Settings aren't listed in an empty box, but typing finds them.
+        open(&mut h);
+        let settings = t!("settings.title").to_uppercase();
+        assert!(h.query_by_label(&settings).is_none());
         search(&mut h, t!("settings.language"));
         h.key_press(Key::Enter);
         h.run_steps(3);
         assert!(h.state().settings == Some(Tab::Appearance));
         h.state_mut().settings = None;
+        // Not even when picked before.
+        open(&mut h);
+        assert!(h.query_by_label(t!("settings.language")).is_none());
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+
+        // # finds text channels; a page with the same name is left out.
+        let channels = t!("switcher.channels").to_uppercase();
+        open(&mut h);
+        search(&mut h, "#gen");
+        assert!(h.query_by_label(&channels).is_some());
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        h.state_mut().servers[1].dir.categories[0].channels[0].page = true;
+        open(&mut h);
+        search(&mut h, "#gen");
+        assert!(h.query_by_label(&channels).is_none());
+        h.state_mut().servers[1].dir.categories[0].channels[0].page = false;
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+
+        // Someone blocked while the box is open (on another device too) drops out,
+        // and Enter doesn't start a DM with them.
+        open(&mut h);
+        search(&mut h, "bob");
+        assert!(h.query_by_role_and_label(Role::Button, "Bob").is_some());
+        let friends = &mut h.state_mut().friends;
+        friends.act(BOB, crate::friends::Act::Block, "Bob", 1);
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Button, "Bob").is_none());
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        while let Ok(command) = sent.try_recv() {
+            assert!(!matches!(command, Command::OpenDm(person) if person == BOB));
+        }
+        if h.state().switcher.open {
+            h.key_press(Key::Escape);
+            h.run_steps(3);
+        }
 
         // Escape closes; so does Ctrl+K again.
         open(&mut h);

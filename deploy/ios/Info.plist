@@ -39,7 +39,7 @@
 	<key>MinimumOSVersion</key>
 	<string>@MINIMUM@</string>
 	<key>NSCameraUsageDescription</key>
-	<string>RustTalk uses the camera when you turn on video in a call.</string>
+	<string>RustTalk uses the camera when you turn on video in a call or take a photo to send.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>RustTalk uses the microphone so others can hear you in a call.</string>
 	<key>UIBackgroundModes</key>

@@ -2,8 +2,11 @@
 //! click shows their profile card and a right click the one menu with everything
 //! that can be done with them there, so they behave the same everywhere.
 
-use eframe::egui::{CursorIcon, Label, Response, Role, Sense, Ui, WidgetInfo};
+use eframe::egui::{
+    Color32, CursorIcon, Label, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo, ecolor::Hsva,
+};
 use rusttalk_core::presence::Presence;
+use sha2::{Digest, Sha256};
 
 use super::{Dialog, Home, Tab, member_face};
 use crate::{
@@ -19,6 +22,8 @@ use crate::{
 
 /// The owner's role rank on the server; nobody outranks it.
 const OWNER_RANK: i64 = 1000;
+/// How tall the generated banner on top of a profile card is (#782).
+const BANNER_HEIGHT: f32 = 64.0;
 
 /// What was picked on someone's card or in their menu.
 pub enum Pick {
@@ -182,6 +187,13 @@ impl<'a> Person<'a> {
         let member = self.member();
         let name = self.server.member_name(&self.person);
         let presence = member.map_or(Presence::Offline, |m| m.presence);
+        // Their own banner, or the one from their key: no card is empty.
+        let banner = (member.and_then(|m| m.banner))
+            .unwrap_or_else(|| crate::banner::Banner::from_key(&self.person));
+        let size = eframe::egui::vec2(ui.available_width(), BANNER_HEIGHT);
+        let (rect, _) = ui.allocate_exact_size(size, eframe::egui::Sense::hover());
+        crate::banner::paint(ui.painter(), rect, &banner);
+        ui.add_space(ui::SPACE_S);
         ui.horizontal(|ui| {
             member_face(ui, member, &self.person, &name, 56.0, true);
             ui.vertical(|ui| {
@@ -195,6 +207,21 @@ impl<'a> Person<'a> {
                 ui.add(Label::new(ui::caption(status_text(presence))).truncate());
             });
         });
+        ui.add_space(ui::SPACE_S);
+        fingerprint_strip(ui, &self.person);
+        let now = unix_now();
+        if let Some(status) = member.and_then(|m| m.status.as_ref()?.live(now)) {
+            ui.add_space(ui::SPACE_S);
+            super::custom_status::card(ui, status, now);
+        }
+        if let Some(offset) = member.and_then(|m| m.local_time) {
+            ui.add_space(ui::SPACE_S);
+            let mine = crate::profile::device_offset();
+            let line = local_time_line(&name, offset, mine, self.me(), now);
+            ui.label(ui::caption(format!("🕒 {line}")));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(30));
+        }
         let roles: Vec<_> = (dir.roles.iter())
             .filter(|role| member.is_some_and(|m| m.roles.contains(&role.id)))
             .collect();
@@ -213,7 +240,7 @@ impl<'a> Person<'a> {
                 }
             });
         }
-        if let Some(until) = member.and_then(|m| m.timeout(unix_now())) {
+        if let Some(until) = member.and_then(|m| m.timeout(now)) {
             ui.add_space(ui::SPACE_S);
             let text = t!("timeout.card", time = admin::timeout::clock(until));
             ui.label(ui::caption(format!("⏳ {text}")));
@@ -270,6 +297,63 @@ impl<'a> Person<'a> {
     }
 }
 
+const STRIP_SEGMENTS: usize = 16;
+/// How long the strip's tooltip says Copied after a click.
+const COPIED_SECONDS: f64 = 2.0;
+
+/// Colours derived from a person's key, so look-alike profiles differ. The
+/// brightness varies too, for people who can't tell the hues apart.
+fn strip_colors(person: &Id) -> [Color32; STRIP_SEGMENTS] {
+    let digest = Sha256::new()
+        .chain_update(b"rusttalk-fingerprint-strip-v1")
+        .chain_update(person)
+        .finalize();
+    let mut colors = [Color32::TRANSPARENT; STRIP_SEGMENTS];
+    let (pairs, _) = digest.as_chunks::<2>();
+    for (color, [hue, level]) in colors.iter_mut().zip(pairs) {
+        let value = [0.5, 0.72, 0.94][usize::from(level % 3)];
+        *color = Hsva::new(f32::from(*hue) / 256.0, 0.7, value, 1.0).into();
+    }
+    colors
+}
+
+/// A thin strip of `strip_colors` across the card, labelled with the key's
+/// fingerprint for screen readers. A click copies their full person ID.
+fn fingerprint_strip(ui: &mut Ui, person: &Id) {
+    let size = Vec2::new(ui.available_width(), 6.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let colors = strip_colors(person);
+    let width = rect.width() / STRIP_SEGMENTS as f32;
+    let painter = ui.painter();
+    for (i, color) in colors.into_iter().enumerate() {
+        let left = rect.left() + width * i as f32;
+        let segment = Rect::from_x_y_ranges(left..=left + width, rect.y_range());
+        painter.rect_filled(segment, 0, color);
+    }
+    let fingerprint = rusttalk_core::identity::fingerprint(person);
+    let label = t!("person.key_colors", fingerprint = fingerprint);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+    ui::focus_ring(ui, &response, ui::RADIUS_S);
+    let copied_at = response.id.with("copied");
+    let now = ui.input(|input| input.time);
+    if response.clicked() {
+        ui.ctx().copy_text(hex::encode(person));
+        ui.data_mut(|data| data.insert_temp(copied_at, now));
+        ui.ctx().request_repaint_after_secs(COPIED_SECONDS as f32);
+    }
+    let copied = ui
+        .data(|data| data.get_temp::<f64>(copied_at))
+        .is_some_and(|at| now - at < COPIED_SECONDS);
+    let hint = if copied {
+        t!("app.copied")
+    } else {
+        t!("person.key_colors_hint")
+    };
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint);
+}
+
 pub fn status_text(presence: Presence) -> &'static str {
     match presence {
         Presence::Online => t!("status.online"),
@@ -286,31 +370,28 @@ fn voice_channel(server: &Server, person: &Id) -> Option<Id> {
         .map(|(channel, _)| *channel)
 }
 
-/// The card on a left click on `response` (opening where it was clicked with
-/// `at_click`, for big tiles) and the menu on a right click.
-pub fn interact(ui: &Ui, response: &Response, person: &Person, at_click: bool) -> Option<Pick> {
-    let card = profile(ui, response, person, at_click);
+/// The card on a left click on `response` and the menu on a right click.
+pub fn interact(ui: &Ui, response: &Response, person: &Person) -> Option<Pick> {
+    let card = profile(ui, response, person);
     let menu = ui::context_menu_with_id(response, popup_id(response, person), |m| person.menu(m))
         .flatten();
     card.or(menu)
 }
 
-/// The shared profile card without a person context menu, for rows with their own menu.
-pub(super) fn profile(
-    ui: &Ui,
-    response: &Response,
-    person: &Person,
-    at_click: bool,
-) -> Option<Pick> {
+/// The profile card at the pointer, opened by `open` (a menu's Profile item)
+/// instead of a click, which stays free for `response` (a call's tile focuses).
+pub fn card_at_pointer(ui: &Ui, response: &Response, person: &Person, open: bool) -> Option<Pick> {
     let name = person.server.member_name(&person.person);
-    ui::card_popup(
-        ui,
-        popup_id(response, person),
-        response,
-        &name,
-        at_click,
-        |ui| person.card(ui),
-    )
+    let id = popup_id(response, person);
+    ui::card_at_pointer(ui, id, response, &name, open, |ui| person.card(ui)).flatten()
+}
+
+/// The shared profile card without a person context menu, for rows with their own menu.
+pub(super) fn profile(ui: &Ui, response: &Response, person: &Person) -> Option<Pick> {
+    let name = person.server.member_name(&person.person);
+    ui::card_popup(ui, popup_id(response, person), response, &name, |ui| {
+        person.card(ui)
+    })
     .flatten()
 }
 
@@ -364,11 +445,51 @@ pub fn apply(home: &mut Home, index: usize, person: Id, pick: Pick, now: f64) {
     }
 }
 
+/// "3:12 AM for Ann · 9 h ahead of you": the time at their UTC `offset` and how it
+/// compares to `mine`. On your own card just the time.
+fn local_time_line(name: &str, offset: i16, mine: i16, me: bool, now: i64) -> String {
+    let at = chrono::DateTime::from_timestamp(now + i64::from(offset) * 60, 0)
+        .map(|at| crate::i18n::clock_time(at.time()))
+        .unwrap_or_default();
+    if me {
+        return t!("person.local_time_mine", time = at).to_string();
+    }
+    let time = t!("person.local_time", time = at, name = name);
+    let diff = offset - mine;
+    let (hours, minutes) = (diff.unsigned_abs() / 60, diff.unsigned_abs() % 60);
+    let span = match (hours, minutes) {
+        (0, _) => t!("person.minutes", count = minutes).to_string(),
+        (_, 0) => t!("person.hours", count = hours).to_string(),
+        _ => t!("person.hours_minutes", hours = hours, minutes = minutes).to_string(),
+    };
+    let relative = match diff {
+        0 => t!("person.same_time").to_string(),
+        1.. => t!("person.ahead", span = span).to_string(),
+        _ => t!("person.behind", span = span).to_string(),
+    };
+    format!("{time} · {relative}")
+}
+
 #[cfg(test)]
 mod tests {
     use eframe::egui::{Sense, Vec2};
     use egui_kittest::{Harness, kittest::Queryable};
     use rusttalk_core::client::voice::VoiceStatus;
+
+    #[test]
+    fn the_card_says_how_far_ahead_or_behind_their_time_is() {
+        let noon = 12 * 3600;
+        let line = |offset, mine, me| super::local_time_line("Mia", offset, mine, me, noon);
+        let ahead = line(540, 0, false);
+        assert!(
+            ahead.contains("for Mia") && ahead.ends_with("9 h ahead of you"),
+            "{ahead}"
+        );
+        assert!(line(-330, 60, false).ends_with("6 h 30 min behind you"));
+        assert!(line(345, 330, false).ends_with(" 15 min ahead of you"));
+        assert!(line(60, 60, false).ends_with("same time as you"));
+        assert!(line(60, 0, true).ends_with("for you"));
+    }
 
     use super::*;
     use crate::server::{Peer, Perms, Role, Status};
@@ -397,6 +518,9 @@ mod tests {
             presence: Presence::Online,
             hide_offline: false,
             bio: None,
+            status: None,
+            local_time: None,
+            banner: None,
             voice_muted: false,
             timeout_until: None,
         }
@@ -526,7 +650,7 @@ mod tests {
                         for member in &server.dir.members {
                             let row = ui.button(member.display_name());
                             let target = Person::of(home, server, member.person);
-                            if let Some(pick) = interact(ui, &row, &target, false) {
+                            if let Some(pick) = interact(ui, &row, &target) {
                                 picked = Some((member.person, pick));
                             }
                         }
@@ -943,6 +1067,111 @@ mod tests {
         let home = harness.state().as_ref().unwrap();
         assert!(!home.is_blocked(&ANN));
         assert!(!home.voice.audio.mix().person(&ANN).voice.muted);
+    }
+
+    #[test]
+    fn the_strip_is_stable_per_key_and_differs_between_keys() {
+        assert_eq!(strip_colors(&ANN), strip_colors(&ANN));
+        assert_ne!(strip_colors(&ANN), strip_colors(&ME));
+    }
+
+    #[test]
+    fn clicking_their_key_strip_copies_their_person_id() {
+        let (mut harness, _sent, _other) = kick_harness(false);
+        (harness.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Ann")).click();
+        harness.run_steps(4);
+        let fingerprint = rusttalk_core::identity::fingerprint(&ANN);
+        let label = t!("person.key_colors", fingerprint = fingerprint);
+        harness.get_by_label(&label).click();
+        harness.step();
+        let copied = eframe::egui::OutputCommand::CopyText(hex::encode(ANN));
+        assert!(harness.output().platform_output.commands.contains(&copied));
+    }
+
+    /// Two people both called Ann, side by side, saved as screenshots when
+    /// RUSTTALK_PROFILE_SCREENSHOTS names a folder.
+    #[test]
+    fn look_alikes_get_different_strips() {
+        const OTHER_ANN: Id = [8; 32];
+        for dark in [true, false] {
+            let mut fixture = menu(Case {
+                perms: Perms::default(),
+                person: ANN,
+                in_voice: false,
+                in_call: false,
+                ann_roles: &["mod"],
+            });
+            let mut home = fixture.state_mut().take().unwrap();
+            let mut other = member(OTHER_ANN, "Ann");
+            other.roles = vec!["mod".into()];
+            let bio = "Raid lead. Ask me about the boss notes.";
+            other.bio = Some(bio.into());
+            {
+                let mut members = home.servers[0].dir.members.edit();
+                for member in members.iter_mut().filter(|m| m.person == ANN) {
+                    member.bio = Some(bio.into());
+                }
+                members.push(other);
+            }
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(640.0, 390.0))
+                .build_ui_state(
+                    |ui, home: &mut Option<Home>| {
+                        let Some(home) = home else { return };
+                        ui.painter()
+                            .rect_filled(ui.max_rect(), 0, ui::colors(ui).main);
+                        let server = &home.servers[0];
+                        ui.horizontal_top(|ui| {
+                            for person in [ANN, OTHER_ANN] {
+                                let down = eframe::egui::Layout::top_down(eframe::egui::Align::Min);
+                                ui.allocate_ui_with_layout(Vec2::new(340.0, 320.0), down, |ui| {
+                                    ui.set_width(300.0);
+                                    ui::card(ui, |ui| Person::of(home, server, person).card(ui));
+                                });
+                            }
+                        });
+                    },
+                    None,
+                );
+            ui::install(&harness.ctx);
+            let mode = if dark {
+                ui::Mode::Dark
+            } else {
+                ui::Mode::Light
+            };
+            let appearance = ui::Appearance {
+                mode,
+                ..Default::default()
+            };
+            ui::apply(&harness.ctx, appearance);
+            // Fonts come after the first frame.
+            harness.run();
+            *harness.state_mut() = Some(home);
+            harness.run_steps(4);
+            let labels = [ANN, OTHER_ANN].map(|person| {
+                let fingerprint = rusttalk_core::identity::fingerprint(&person);
+                t!("person.key_colors", fingerprint = fingerprint)
+            });
+            assert_ne!(labels[0], labels[1]);
+            for label in &labels {
+                assert!(harness.query_by_label(label).is_some(), "{label}");
+            }
+            if let Ok(folder) = std::env::var("RUSTTALK_PROFILE_SCREENSHOTS") {
+                std::fs::create_dir_all(&folder).unwrap();
+                let theme = if dark { "dark" } else { "light" };
+                let file = format!("{folder}/fingerprint-strip-{theme}.png");
+                harness.render().unwrap().save(file).unwrap();
+                harness.get_by_label(&labels[0]).click();
+                harness.step();
+                // egui hides tooltips after a click until the pointer moves.
+                let strip = harness.get_by_label(&labels[0]).rect();
+                let moved = strip.center() + Vec2::new(30.0, 0.0);
+                harness.hover_at(moved);
+                harness.run_steps(4);
+                let file = format!("{folder}/fingerprint-strip-copied-{theme}.png");
+                harness.render().unwrap().save(file).unwrap();
+            }
+        }
     }
 
     #[test]

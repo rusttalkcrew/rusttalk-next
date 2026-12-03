@@ -213,6 +213,15 @@ pub struct MemberProfile {
     pub display_name_ct: Option<String>,
     pub avatar_hash: Option<String>,
     pub bio_ct: Option<String>,
+    /// A custom status (#774), sealed as [`Metadata::Status`]. Absent from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_ct: Option<String>,
+    /// Their local time as a UTC offset (#779), sealed as [`Metadata::LocalTime`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_time_ct: Option<String>,
+    /// Their generated banner's settings (#782), sealed as [`Metadata::Banner`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_ct: Option<String>,
     pub hide_offline: bool,
     pub avatar_initialized: bool,
     pub voice_muted: bool,
@@ -465,6 +474,12 @@ pub enum Metadata {
     SystemMessages,
     /// Why a moderator timed a member out; the member's person ID is the metadata ID.
     TimeoutReason,
+    /// A member's custom status: a short line and when it clears (#774).
+    Status,
+    /// A member's UTC offset for showing their local time (#779).
+    LocalTime,
+    /// A member's generated banner: style, palette, seed and sliders (#782).
+    Banner,
 }
 
 impl Metadata {

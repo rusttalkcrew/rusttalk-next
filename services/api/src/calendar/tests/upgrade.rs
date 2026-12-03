@@ -110,6 +110,7 @@ async fn upgrade_preserves_only_existing_role_operations() -> anyhow::Result<()>
     let address = listener.local_addr()?;
     let router = crate::routes(app.clone());
     tokio::spawn(async move { axum::serve(listener, router).await });
+    rusttalk_core::pinned_tls::install_crypto_provider();
     let http = reqwest::Client::new();
     let request = |who, method, path: &str| {
         http.request(method, format!("http://{address}/v1/{path}"))

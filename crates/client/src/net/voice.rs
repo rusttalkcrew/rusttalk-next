@@ -967,6 +967,7 @@ pub(super) fn close(ctx: &Ctx, state: &mut State) -> Option<Id> {
 /// old and the new channel. Our other devices still in it come back with that refetch.
 fn left_room(state: &mut State, channel: &Id, me: &Id) {
     if let Some(roster) = state.rooms.get_mut(channel) {
+        state.rooms_touched.insert(*channel);
         roster.people.retain(|person| person != me);
     }
 }
@@ -1231,6 +1232,7 @@ pub(super) async fn room_changed(
     channel: Id,
 ) -> Result<()> {
     let people = client.voice_participants(&channel).await?;
+    state.rooms_touched.insert(channel);
     state.rooms.insert(channel, people);
     send_room(ctx, url, client, state, channel);
     Ok(())
@@ -1922,6 +1924,7 @@ pub(super) async fn voice_stats(ctx: &Ctx, url: &Url, client: &KeyClient<'_>, st
     ctx.send(Update::Stats(url.clone(), stats));
 }
 /// Offer a file to whoever is online in a text channel or DM, shown as a message.
+/// `copy`, a photo's stripped copy, lasts as long as the offer.
 pub(super) async fn offer_chat_file(
     ctx: &Ctx,
     url: &Url,
@@ -1929,14 +1932,19 @@ pub(super) async fn offer_chat_file(
     state: &mut State,
     channel: Id,
     path: PathBuf,
+    copy: Option<std::sync::Arc<crate::files::TempCopy>>,
 ) -> Result<()> {
     let files =
         (state.chat_files.entry(channel)).or_insert_with(|| DataLiveFiles::new(client, channel));
-    let record = match files.offer_live_file(client, &path).await {
+    let hold = || {
+        copy.clone()
+            .map(|copy| Box::new(copy) as rusttalk_core::client::voice::Hold)
+    };
+    let record = match files.offer_live_file_holding(client, &path, hold()).await {
         // The other person re-keyed the DM just now: take the new key and offer once more.
         Err(error) if super::files::conflict(&error) => {
             client.sync().await?;
-            files.offer_live_file(client, &path).await?
+            files.offer_live_file_holding(client, &path, hold()).await?
         }
         offered => offered?,
     };

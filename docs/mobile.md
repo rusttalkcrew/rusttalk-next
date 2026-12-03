@@ -65,10 +65,21 @@ The unsigned IPA, signed and installed with xtool, starts on a real iPhone.
   and the focused field is scrolled to the middle of what is left (the button
   under it shows too). Frames keep coming every 100 ms while a field has focus
   and for a moment after the keyboard moved; the log notes each change (`iOS
-  keyboard`, in points). winit sends Return as the text "\n", which egui-winit
-  drops, so the app replaces winit's view's `insertText:` once with one that
-  notes a Return and then calls winit's: Return reaches egui as Enter, which
-  ends a one-line field (closing the keyboard) and is a new line in a text box.
+  keyboard`, in points). winit's view only takes plain keys (`UIKeyInput`), so
+  it had no suggestions or autocorrect, and kana, pinyin and hangul keyboards
+  typed nothing. While a field has focus, a hidden 1-point `UITextView`
+  (`src/ios/text_view.rs`) is the first responder instead (winit's view passes
+  `becomeFirstResponder` and `resignFirstResponder` on to it), so UIKit does
+  composing, autocorrect, predictions, dictation and paste. It holds the field's
+  text around the cursor and syncs through the same bridge as Android
+  (`src/keyboard.rs`), starting over at the end of each frame whose focus or
+  cursor moved. Recovery words and passwords get no suggestions, secure entry
+  (so third-party keyboards never see them) and no undo history. A paste
+  reaches egui as `Paste`, and Backspace with nothing before the view's caret
+  as Backspace; text typed after a Return waits until egui handled it. The view
+  sits on egui's cursor so the candidate window shows there.
+  Return reaches egui as Enter (the view's delegate turns a typed "\n" into it),
+  which ends a one-line field (closing the keyboard) and is a new line in a text box.
   Tapping outside the field ends the focus and closes the keyboard. Phones never
   give a field focus by themselves (desktops focus a screen's first field), as
   that would open the keyboard again right after a tap closed it.
@@ -235,7 +246,7 @@ messages and reading them again after a restart.
 - The APK was a debug build: debuggable, so anyone with the phone and a USB
   cable could read the app's files (phase 2 changed that).
 - `deploy/ios/build.sh` makes an unsigned IPA. iOS can't be checked from Linux:
-  `ring`, `cxx`, `webrtc-sys` and `coreaudio-sys` compile C, C++ and bindings
+  `ring`, `aws-lc-sys`, `cxx`, `webrtc-sys` and `coreaudio-sys` compile C, C++ and bindings
   against the iOS SDK through `xcrun`. The macOS runner in
   `.github/workflows/mobile.yml` is the real iOS check.
 - Phone-sized windows (narrower than `ui::PHONE_WIDTH`, 600 points) show the
@@ -257,6 +268,7 @@ use yet is allowed to be unused there (`allow(dead_code)` on phones only).
 | Audio (cpal 0.18) | AAudio (`libaaudio.so`, Android 8.0+) | Core Audio | Android uses communication mode during calls; iOS needs its audio session |
 | Key storage (keyring 4) | Android Keystore wraps the identity in private app storage | Data-protection Keychain, file with password as fallback | Both default to system key storage with password fallback |
 | File picker (rfd) | System picker (`MainActivity.pick`, see File picker) | Photos (`PHPickerViewController`) or Files (`UIDocumentPickerViewController`), `src/ios/picker.rs` | Works on both; no save dialog on phones (`files::SAVE_DIALOG`) |
+| Take photo (➕ menu) | The camera app (`ActivityResultContracts.TakePicture`) writes into `cache/camera` through a FileProvider; asks for `CAMERA` first (its own request code) | `UIImagePickerController` on the camera, saved as JPEG (`src/ios/picker.rs`) | Answers like the picker (`files::Files::take_photo`). With Settings → Privacy → Photo details on Remove (`photo_details`), JPEG, PNG and WebP lose location, time and camera details before upload or a live offer (a live file goes as a snapshot the offer owns, removed when it ends). HEIC/HEIF isn't cleaned in the app: both phones turn picked HEIC into JPEG (Android `copyPicked`, iOS `as_jpeg`), and any other HEIC, TIFF, TIFF-based RAW (DNG, CR2, NEF, ARW…) and CR3, a photo over 100 MB or one that can't be read is refused. Even with Keep, iOS camera photos and converted HEIC carry no location |
 | Saving and opening files | **Save to phone** copies the file into Downloads (`MediaStore`, Android 10+; the app's own Download folder before) | **Share…** opens the share sheet | Decrypted into the temp folder, deleted once handed over; "Open in default app" is off (no `open` backend) |
 | Notifications (notify-rust) | Builds, no notification service | Builds, no notification service | Fail and are logged |
 | Call camera | Camera2 session, rotated I420 frames | AVFoundation, oriented BGRA frames | Both feed the existing encrypted LiveKit camera track |
@@ -536,7 +548,8 @@ certificate.
   outbound connection and a privacy decision; it is not planned until then.
   Local notifications while the app runs need neither.
 - **Android permissions:** `INTERNET`, `MODIFY_AUDIO_SETTINGS` for call routing,
-  `RECORD_AUDIO` when joining voice, and `CAMERA` when turning on video.
+  `RECORD_AUDIO` when joining voice, and `CAMERA` when turning on video or
+  taking a photo.
   Cameras are optional. `FOREGROUND_SERVICE` and `FOREGROUND_SERVICE_MICROPHONE`
   keep calls going in the background; `POST_NOTIFICATIONS` (asked at join on
   Android 13+) shows the call notification. Planned: `BLUETOOTH_CONNECT` for

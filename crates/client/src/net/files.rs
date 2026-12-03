@@ -6,7 +6,10 @@ use std::{
     future::Future,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -38,7 +41,8 @@ use rusttalk_core::client::prepare_file;
 use std::time::{Duration, Instant};
 
 /// At most this many downloads run at once per server; the others wait their turn.
-const DOWNLOADS: usize = 4;
+/// Mostly thumbnails: on a slow route a screenful needs several at once.
+const DOWNLOADS: usize = 10;
 
 /// File transfers running in tasks of their own, so this server's chat, presence and
 /// voice go on meanwhile. Only the loop changes these, and what the tasks feed into
@@ -50,6 +54,14 @@ pub(super) struct Jobs {
     fetching: HashMap<task::Id, Download>,
     /// Messages with files uploading, by `lane`, with the ones sent after them.
     lanes: HashMap<Id, Lane>,
+    /// Files being made ready to offer live (`photo_details::live_copy`), by task:
+    /// the channel and the file, to ask again after a reconnect.
+    preparing: HashMap<task::Id, (Id, PathBuf)>,
+    /// Saves, set once the file is being written.
+    writing: HashMap<task::Id, Arc<AtomicBool>>,
+    /// Uploads that finished while the connection was down, still holding their lane;
+    /// `next` hands them back once it is up.
+    parked: VecDeque<(task::Id, Option<Done>)>,
 }
 
 /// A download to ask for again. Not a `Command`: some commands (a screen to share)
@@ -78,6 +90,8 @@ enum Done {
     Uploaded(Box<Upload>),
     /// A file for a channel's shared files, uploaded but not shared yet.
     Stored(Result<Attachment>),
+    /// A file ready to offer live, or the problem to show.
+    Live(Result<crate::photo_details::LiveCopy, String>),
 }
 
 /// The message body with its uploaded files, and what to remove after sending; `None`
@@ -127,6 +141,8 @@ enum Work {
 pub(super) enum Finished {
     Message(Box<Message>),
     Share(Box<Stored>),
+    /// A file to offer live in this channel, or the problem to show.
+    Live(Id, Result<crate::photo_details::LiveCopy, String>),
 }
 
 /// A message whose files finished uploading, or failed to.
@@ -157,6 +173,9 @@ impl Default for Jobs {
             downloads: Arc::new(Semaphore::new(DOWNLOADS)),
             fetching: HashMap::new(),
             lanes: HashMap::new(),
+            preparing: HashMap::new(),
+            writing: HashMap::new(),
+            parked: VecDeque::new(),
         }
     }
 }
@@ -167,13 +186,29 @@ impl Jobs {
         &mut self,
         again: Download,
         work: impl Future<Output = Option<Original>> + Send + 'static,
-    ) {
+    ) -> task::Id {
         let downloads = self.downloads.clone();
         let task = self.tasks.spawn(async move {
             let _turn = downloads.acquire_owned().await;
             Done::Fetched(work.await)
         });
         self.fetching.insert(task.id(), again);
+        task.id()
+    }
+
+    /// A download saved to a file: `work` sets the flag it gets once it writes the
+    /// file, after which it is never asked again (see `stop`).
+    pub(super) fn save<F>(&mut self, again: Download, work: impl FnOnce(Arc<AtomicBool>) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let writing = Arc::new(AtomicBool::new(false));
+        let work = work(writing.clone());
+        let task = self.download(again, async move {
+            work.await;
+            None
+        });
+        self.writing.insert(task, writing);
     }
 
     /// The draft back when it can go now; kept to go after the upload ahead of it in
@@ -249,25 +284,85 @@ impl Jobs {
         );
     }
 
+    /// Make a file ready to offer live off the loop, which goes on meanwhile; `next`
+    /// hands it back to offer.
+    pub(super) fn prepare_live(&mut self, channel: Id, path: PathBuf) {
+        let name = file_name(&path);
+        let original = path.clone();
+        let task = self.tasks.spawn(async move {
+            let live = task::spawn_blocking(move || crate::photo_details::live_copy(path, &name));
+            Done::Live(live.await.unwrap_or_else(|error| Err(error.to_string())))
+        });
+        self.preparing.insert(task.id(), (channel, original));
+    }
+
     pub(super) fn busy(&self) -> bool {
+        !self.tasks.is_empty() || !self.parked.is_empty()
+    }
+
+    /// Whether a transfer is still running, for `next_offline`.
+    pub(super) fn running(&self) -> bool {
         !self.tasks.is_empty()
     }
 
     /// The next finished upload; `None` for a finished download, whose picture
     /// original (if any) goes into `originals` here, on the loop.
     pub(super) async fn next(&mut self, originals: &mut ImageOriginals) -> Option<Finished> {
-        let (task, done) = match self.tasks.join_next_with_id().await? {
+        let (task, done) = match self.parked.pop_front() {
+            Some(parked) => parked,
+            None => self.join().await?,
+        };
+        self.finish(task, done, originals)
+    }
+
+    /// While the connection is down: an upload that failed comes back, as it can't go
+    /// anyway. A finished download is done with; an upload that finished waits for the
+    /// connection, keeping its lane so what was sent after it still waits.
+    pub(super) async fn next_offline(
+        &mut self,
+        originals: &mut ImageOriginals,
+    ) -> Option<Finished> {
+        loop {
+            let (task, done) = self.join().await?;
+            if self.fetching.contains_key(&task) || !uploaded(&done) {
+                if let Some(finished) = self.finish(task, done, originals) {
+                    return Some(finished);
+                }
+            } else {
+                self.parked.push_back((task, done));
+            }
+        }
+    }
+
+    async fn join(&mut self) -> Option<(task::Id, Option<Done>)> {
+        Some(match self.tasks.join_next_with_id().await? {
             Ok((task, done)) => (task, Some(done)),
             Err(error) => {
                 tracing::error!(%error, "a file transfer stopped");
                 (error.id(), None)
             }
-        };
+        })
+    }
+
+    fn finish(
+        &mut self,
+        task: task::Id,
+        done: Option<Done>,
+        originals: &mut ImageOriginals,
+    ) -> Option<Finished> {
         if self.fetching.remove(&task).is_some() {
+            self.writing.remove(&task);
             if let Some(Done::Fetched(Some(original))) = done {
                 originals.remember(original);
             }
             return None;
+        }
+        if let Some((channel, path)) = self.preparing.remove(&task) {
+            let live = match done {
+                Some(Done::Live(live)) => live,
+                _ => Err(t!("files.open_failed", name = file_name(&path))),
+            };
+            return Some(Finished::Live(channel, live));
         }
         let lane = (self.lanes.iter())
             .find(|(_, lane)| lane.task == task)
@@ -301,13 +396,45 @@ impl Jobs {
     }
 
     /// Stop every transfer, with the commands to ask for them again: each upload still
-    /// running first, then the ones that waited for it.
+    /// running first, then the ones that waited for it. Uploads that already finished
+    /// are kept, with their lanes, to go over the next connection: asking for them again
+    /// would store their files twice.
     pub(super) fn stop(&mut self) -> Vec<Command> {
+        // A download that finished is done with, even when nobody took its result yet:
+        // saving it again could overwrite changes made to the saved file since.
+        while let Some(done) = self.tasks.try_join_next_with_id() {
+            let (task, done) = match done {
+                Ok((task, done)) => (task, Some(done)),
+                Err(error) => (error.id(), None),
+            };
+            // A failed upload is asked again, as one still running is.
+            if self.fetching.remove(&task).is_none() && uploaded(&done) {
+                self.parked.push_back((task, done));
+            }
+        }
         // Dropping the old set aborts its tasks.
         let Self {
-            fetching, lanes, ..
+            fetching,
+            lanes,
+            preparing,
+            writing,
+            parked,
+            ..
         } = std::mem::take(self);
-        let mut again: Vec<Command> = fetching.into_values().map(Command::from).collect();
+        let (kept, lanes): (HashMap<_, _>, HashMap<_, _>) = (lanes.into_iter())
+            .partition(|(_, lane)| parked.iter().any(|(task, _)| *task == lane.task));
+        // A live file made ready meanwhile waits for the connection too.
+        let (ready, preparing): (HashMap<_, _>, HashMap<_, _>) = (preparing.into_iter())
+            .partition(|(task, _)| parked.iter().any(|(parked, _)| parked == task));
+        (self.lanes, self.parked, self.preparing) = (kept, parked, ready);
+        // A save whose file is being written has a single owner: that write.
+        let mut again: Vec<Command> = (fetching.into_iter())
+            .filter(|(task, _)| !writing.get(task).is_some_and(|w| w.load(Ordering::Relaxed)))
+            .map(|(_, download)| Command::from(download))
+            .collect();
+        again.extend(
+            (preparing.into_values()).map(|(channel, path)| Command::SendLive(channel, path)),
+        );
         for (lane, Lane { work, waiting, .. }) in lanes {
             again.push(match work {
                 Work::Message {
@@ -324,6 +451,17 @@ impl Jobs {
             again.extend(waiting.into_iter().map(Command::from));
         }
         again
+    }
+}
+
+/// Whether a task's upload finished, to go over the next connection.
+fn uploaded(done: &Option<Done>) -> bool {
+    match done {
+        Some(Done::Uploaded(upload)) => upload.1.is_some(),
+        Some(Done::Stored(file)) => file.is_ok(),
+        // A live file made ready: offered once connected, not copied again.
+        Some(Done::Live(live)) => live.is_ok(),
+        _ => false,
     }
 }
 
@@ -411,10 +549,21 @@ pub(super) async fn post(
     client: &mut KeyClient<'_>,
     state: &mut State,
     (channel, id, page, forum_post): Target,
-    dm: bool,
+    // The person a DM is with.
+    peer: Option<Id>,
     mut body: MessageBody,
     (kept, mut leftover): (usize, Vec<Attachment>),
 ) -> Result<bool> {
+    // Its files may have uploaded over an earlier connection, which saw this DM as
+    // private: this one must too, or the message (and its files' keys) stays here.
+    if let Some(peer) = peer
+        && !super::dm_ready(ctx, url, client, state, &channel, &peer).await
+    {
+        let files = client.file_client();
+        discard(&files, &body.attachments[kept..]).await;
+        at_most(CLEANUP, discard(&files, &leftover)).await;
+        return Ok(false);
+    }
     let mut pacing = Pacing::default();
     let mut posted = loop {
         let posted = post_once(client, &channel, id, page, &body).await;
@@ -430,8 +579,14 @@ pub(super) async fn post(
     }
     // The other person re-keyed the DM just now: take the new key and send once more,
     // whatever this was (text, sticker, file or friend message).
-    if dm && posted.as_ref().is_err_and(conflict) {
+    if let Some(peer) = peer
+        && posted.as_ref().is_err_and(conflict)
+    {
         posted = match client.sync().await {
+            // The new key must be the pair's alone, as for the first try.
+            Ok(()) if !client.dm_private(&channel, &peer) => {
+                Err(anyhow::anyhow!("this DM's key may be held by someone else"))
+            }
             Ok(()) => post_once(client, &channel, id, page, &body).await,
             Err(error) => Err(error),
         };
@@ -634,7 +789,10 @@ pub(super) async fn delete(
 ) -> Result<()> {
     match client.delete_message(&channel, &id).await {
         // Already gone there counts as deleted, so a DM delete can finish.
-        Err(error) if !gone(&error) => return Err(error),
+        Err(error) if !gone(&error) => {
+            ctx.send(Update::NotDeleted(url.clone(), channel, id));
+            return Err(error);
+        }
         _ => state.deleted(ctx, url, channel, id),
     }
     for file in files {
@@ -819,22 +977,35 @@ fn still(image: image::DynamicImage) -> (egui::ColorImage, u32) {
     )
 }
 
-/// Download a file and save it here.
-pub(super) async fn save(ctx: &Ctx, client: &FileClient, file: BlobRef, path: PathBuf) {
+/// Download a file and save it here; `writing` is set once the file is written.
+pub(super) async fn save(
+    ctx: &Ctx,
+    client: &FileClient,
+    file: BlobRef,
+    path: PathBuf,
+    writing: Arc<AtomicBool>,
+) {
     let id = file.id;
-    let saved = async {
-        let shown = ctx.clone();
-        let progress = Arc::new(move |done: u64, total: u64| {
-            shown.send(Update::SaveProgress(id, done as f32 / total.max(1) as f32));
-        });
-        let bytes = client.download_file(&file, Some(progress)).await?;
-        tokio::task::spawn_blocking(move || save_file(&path, &bytes)).await?
-    };
-    let saved = saved.await.map_err(|error| {
+    let failed = |error: anyhow::Error| {
         tracing::warn!(error = %format_args!("{error:#}"), "saving a file failed");
         gone(&error)
+    };
+    let shown = ctx.clone();
+    let progress = Arc::new(move |done: u64, total: u64| {
+        shown.send(Update::SaveProgress(id, done as f32 / total.max(1) as f32));
     });
-    ctx.send(Update::Saved(id, saved));
+    let bytes = match client.download_file(&file, Some(progress)).await {
+        Ok(bytes) => bytes,
+        Err(error) => return ctx.send(Update::Saved(id, Err(failed(error)))),
+    };
+    // The write owns the file from here and says how it went, also when this task is
+    // stopped meanwhile.
+    writing.store(true, Ordering::Relaxed);
+    let ctx = ctx.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        ctx.send(Update::Saved(id, save_file(&path, &bytes).map_err(failed)));
+    })
+    .await;
 }
 
 /// The largest file that still fits the server's 32 MiB blob limit with its
@@ -867,7 +1038,8 @@ async fn upload(
     Ok(())
 }
 
-/// A file to upload, refusing one bigger than the server's blob limit.
+/// A file to upload, refusing one bigger than the server's blob limit; photos lose
+/// their details (see `photo_details`).
 async fn read(path: PathBuf) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         let file = fs::File::open(&path)?;
@@ -880,7 +1052,8 @@ async fn read(path: PathBuf) -> Result<Vec<u8>> {
         if bytes.len() as u64 > MAX_FILE {
             return Err(StoredFileTooLarge(bytes.len() as u64, file_name(&path)).into());
         }
-        Ok(bytes)
+        // Before encryption: photo details come off here, unless they are kept.
+        Ok(crate::photo_details::prepare(bytes, &file_name(&path))?)
     })
     .await?
 }
@@ -1089,9 +1262,12 @@ impl std::fmt::Display for StoredFileTooLarge {
 
 impl std::error::Error for StoredFileTooLarge {}
 
-fn upload_problem(error: &anyhow::Error) -> String {
+pub(super) fn upload_problem(error: &anyhow::Error) -> String {
     if let Some(StoredFileTooLarge(size, name)) = error.downcast_ref::<StoredFileTooLarge>() {
         return crate::files::too_big(name, *size);
+    }
+    if let Some(unremovable) = error.downcast_ref::<crate::photo_details::Unremovable>() {
+        return unremovable.to_string();
     }
     if error.downcast_ref::<MessageError>() == Some(&MessageError::ServerUpdateRequired) {
         return t!("net.rotation_update").into();
@@ -1232,7 +1408,7 @@ mod tests {
     fn message(finished: Finished) -> Message {
         match finished {
             Finished::Message(message) => *message,
-            Finished::Share(_) => panic!("a share came back"),
+            Finished::Share(_) | Finished::Live(..) => panic!("not a message came back"),
         }
     }
 
@@ -1254,6 +1430,42 @@ mod tests {
 
     /// A message sent while files are being shared to its channel waits for them, so
     /// it doesn't take over their progress; a share waits for a message's files too.
+    /// Live files are made ready off the loop and handed back; a reconnect asks
+    /// for the ones still being made ready again.
+    #[tokio::test]
+    async fn live_files_are_made_ready_off_the_loop() {
+        // Kept details would offer even a missing file as it is.
+        let _keep = crate::photo_details::KEEP_TEST.lock().await;
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("notes.txt");
+        std::fs::write(&path, b"notes").unwrap();
+        let mut jobs = Jobs::default();
+        jobs.prepare_live([5; 32], path.clone());
+        let mut originals = ImageOriginals::default();
+        let Some(Finished::Live(channel, Ok(live))) = jobs.next(&mut originals).await else {
+            panic!("the live file wasn't handed back");
+        };
+        assert_eq!(channel, [5; 32]);
+        assert_eq!(std::fs::read(&live.path).unwrap(), b"notes");
+        assert!(!jobs.busy());
+        // One that can't be made ready (yet) is asked for again; one made ready
+        // waits for the connection with the parked uploads.
+        let gone = data.path().join("gone.txt");
+        jobs.prepare_live([6; 32], gone.clone());
+        let again = jobs.stop();
+        assert!(
+            matches!(again.as_slice(), [Command::SendLive(channel, again)] if *channel == [6; 32] && *again == gone)
+        );
+        jobs.prepare_live([7; 32], path.clone());
+        // Made ready while the connection is down: it waits, kept through a stop.
+        assert!(jobs.next_offline(&mut originals).await.is_none());
+        assert!(jobs.stop().is_empty(), "not copied again");
+        let Some(Finished::Live(channel, Ok(_))) = jobs.next(&mut originals).await else {
+            panic!("the ready live file wasn't handed back once connected");
+        };
+        assert_eq!(channel, [7; 32]);
+    }
+
     #[tokio::test]
     async fn a_share_and_chat_uploads_in_one_channel_go_in_order() {
         let mut jobs = Jobs::default();
@@ -1304,6 +1516,160 @@ mod tests {
         done.send(()).unwrap();
         let finished = message(jobs.next(&mut originals).await.unwrap());
         assert_eq!(texts(&waiting(finished.waiting)), ["d"]);
+    }
+
+    /// A dropped event stream leaves an upload running, and the next connection picks up
+    /// what it finished. Only a new route stops it, to be asked again.
+    #[tokio::test]
+    async fn an_upload_outlives_a_dropped_connection() {
+        use super::super::{End, stops_transfers};
+        let mut jobs = Jobs::default();
+        let mut originals = ImageOriginals::default();
+        let picture = draft(3, "picture");
+        let (done, uploaded) = tokio::sync::oneshot::channel::<()>();
+        jobs.upload(
+            picture.clone(),
+            Queued::default(),
+            target(&picture),
+            async {
+                uploaded.await.unwrap();
+                (MessageBody::default(), Some(Vec::new()))
+            },
+        );
+        for end in [End::Error, End::Closed(None)] {
+            assert!(!stops_transfers(&end));
+        }
+        done.send(()).unwrap();
+        let finished = message(jobs.next(&mut originals).await.expect("the upload is back"));
+        assert!(finished.upload.is_some(), "it finished");
+
+        jobs.upload(
+            picture.clone(),
+            Queued::default(),
+            target(&picture),
+            std::future::pending(),
+        );
+        assert!(stops_transfers(&End::RouteChanged));
+        assert_eq!(texts(&jobs.stop()), ["picture"]);
+    }
+
+    /// A save that finished while the connection was down isn't asked again when the
+    /// route changes: that could overwrite the saved file changed since.
+    #[tokio::test]
+    async fn a_finished_download_is_not_asked_again() {
+        let mut jobs = Jobs::default();
+        let file = BlobRef::for_tests([1; 32]);
+        jobs.download(Download::Save(file, PathBuf::from("saved")), async { None });
+        // Let it finish, without taking its result.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(jobs.stop().is_empty());
+    }
+
+    /// A save that started writing its file is never asked again: the write goes on
+    /// after its task stops. One that hasn't is.
+    #[tokio::test]
+    async fn a_save_that_is_writing_is_not_asked_again() {
+        let mut jobs = Jobs::default();
+        let file = |id| Download::Save(BlobRef::for_tests([id; 32]), PathBuf::from("saved"));
+        jobs.save(file(1), |writing| async move {
+            writing.store(true, Ordering::Relaxed);
+            std::future::pending::<()>().await;
+        });
+        jobs.save(file(2), |_| std::future::pending());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let again = jobs.stop();
+        assert_eq!(again.len(), 1);
+        assert!(matches!(&again[0], Command::Save(file, _) if file.id == [2; 32]));
+    }
+
+    /// An upload that finished before a route change goes over the next connection,
+    /// with its lane, instead of uploading its files again.
+    #[tokio::test]
+    async fn a_finished_upload_outlives_a_route_change() {
+        let mut jobs = Jobs::default();
+        let picture = draft(5, "picture");
+        jobs.upload(
+            picture.clone(),
+            Queued::default(),
+            target(&picture),
+            async { (MessageBody::default(), Some(Vec::new())) },
+        );
+        assert!(jobs.wait(draft(5, "after")).is_none());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(jobs.stop().is_empty(), "nothing to upload again");
+        assert!(jobs.wait(draft(5, "later")).is_none(), "its lane is held");
+        let finished = message(jobs.next(&mut ImageOriginals::default()).await.unwrap());
+        assert!(finished.upload.is_some());
+        assert_eq!(texts(&waiting(finished.waiting)), ["after", "later"]);
+
+        // One that failed is asked again, as if still running.
+        jobs.upload(
+            picture.clone(),
+            Queued::default(),
+            target(&picture),
+            async { (MessageBody::default(), None) },
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(texts(&jobs.stop()), ["picture"]);
+        assert!(!jobs.busy());
+    }
+
+    /// A shared file that failed to upload while the connection is down comes back at
+    /// once, freeing its channel.
+    #[tokio::test]
+    async fn offline_hands_back_a_failed_share() {
+        let mut jobs = Jobs::default();
+        let start = (PathBuf::from("a"), VecDeque::new());
+        jobs.store([6; 32], start, VecDeque::new(), async {
+            Err(anyhow::anyhow!("stalled"))
+        });
+        let back = jobs.next_offline(&mut ImageOriginals::default()).await;
+        assert!(
+            matches!(back, Some(Finished::Share(stored)) if matches!(stored.file, Some(Err(_))))
+        );
+        assert!(!jobs.busy());
+    }
+
+    /// While the connection is down, a failed upload comes back at once with what
+    /// waited behind it; a finished one waits for the connection, keeping its lane.
+    #[tokio::test]
+    async fn offline_hands_back_failed_uploads_and_keeps_finished_ones() {
+        let mut jobs = Jobs::default();
+        let mut originals = ImageOriginals::default();
+        let (good, bad) = (draft(1, "good"), draft(2, "bad"));
+        jobs.upload(good.clone(), Queued::default(), target(&good), async {
+            (MessageBody::default(), Some(Vec::new()))
+        });
+        let (fail, failed) = tokio::sync::oneshot::channel::<()>();
+        jobs.upload(bad.clone(), Queued::default(), target(&bad), async {
+            failed.await.unwrap();
+            (MessageBody::default(), None)
+        });
+        assert!(jobs.wait(draft(2, "after bad")).is_none());
+        // The good upload finishes first and is kept.
+        // Let it finish, without taking its result.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let first = jobs.next_offline(&mut originals);
+        let waited = tokio::time::timeout(Duration::from_millis(50), first).await;
+        assert!(waited.is_err(), "nothing failed yet");
+        fail.send(()).unwrap();
+        let back = jobs
+            .next_offline(&mut originals)
+            .await
+            .expect("the failed upload");
+        let back = message(back);
+        assert_eq!(back.draft.text, "bad");
+        assert_eq!(texts(&waiting(back.waiting)), ["after bad"]);
+        assert!(!jobs.running() && jobs.busy(), "the good one is kept");
+        assert!(
+            jobs.wait(draft(1, "after good")).is_none(),
+            "its lane is held"
+        );
+        let kept = message(jobs.next(&mut originals).await.expect("the good upload"));
+        assert_eq!(kept.draft.text, "good");
+        assert!(kept.upload.is_some());
+        assert_eq!(texts(&waiting(kept.waiting)), ["after good"]);
+        assert!(!jobs.busy());
     }
 
     /// A share stopped by a dropped connection comes back as one to ask for again,
@@ -1630,6 +1996,10 @@ mod tests {
             )),
             "Too many uploads right now. Try again in a moment."
         );
+        // A photo whose details couldn't be removed names itself and the way out.
+        let photo = anyhow::Error::from(crate::photo_details::Unremovable("IMG_1.HEIC".into()));
+        assert!(upload_problem(&photo).contains("IMG_1.HEIC"));
+        assert!(upload_problem(&photo).contains("Keep"));
         // Still asked to slow down after waiting a few times, such as when sharing files.
         let limited = anyhow::Error::from(RateLimited(Duration::from_secs(1)));
         assert_eq!(

@@ -55,7 +55,7 @@ use crate::{
 
 use super::KeyClient;
 pub use control_offer::ControlOffer;
-pub use live_file::{DataLiveFiles, LiveDownload, LiveFileEvent};
+pub use live_file::{DataLiveFiles, Hold, LiveDownload, LiveFileEvent};
 pub use screen::{NativeVideoSource, NativeVideoStream, RemoteVideo, RemoteVideoTrack};
 pub use stats::{CallTraffic, TrackStats, Traffic, VideoDetail, VideoFormat, VoiceStats};
 
@@ -365,18 +365,24 @@ impl KeyClient<'_> {
 
     /// Fetch who is currently in a voice channel.
     pub async fn voice_participants(&self, channel: &[u8; 32]) -> Result<VoiceRoster> {
-        let roster: Roster = self
-            .request(
-                Method::GET,
-                &format!("/v1/voice/{}/participants", encode(channel)),
-            )
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        VoiceRoster::decode(&roster.people, roster.unknown)
+        roster(self.request(Method::GET, &participants_path(channel))).await
     }
+}
+
+impl super::FileClient {
+    /// `KeyClient::voice_participants`, for a task of its own.
+    pub async fn voice_participants(&self, channel: &[u8; 32]) -> Result<VoiceRoster> {
+        roster(self.request(Method::GET, &participants_path(channel))).await
+    }
+}
+
+fn participants_path(channel: &[u8; 32]) -> String {
+    format!("/v1/voice/{}/participants", encode(channel))
+}
+
+async fn roster(request: reqwest::RequestBuilder) -> Result<VoiceRoster> {
+    let roster: Roster = request.send().await?.error_for_status()?.json().await?;
+    VoiceRoster::decode(&roster.people, roster.unknown)
 }
 
 // Every slot holds the current key. Frames stamped with a retired epoch's slot then fail

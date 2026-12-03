@@ -159,10 +159,42 @@ pub enum Status {
     /// The first connection attempt has not finished.
     Connecting,
     Online,
+    /// The connection dropped a moment ago; trying again before showing it as offline.
+    Reconnecting,
     /// Retrying in the background.
     Offline,
     /// The task stopped and will not retry.
     Stopped(String),
+}
+
+impl Chat {
+    /// Show `server`'s upload here, or none from it. A DM going to several servers shows
+    /// the slowest copy, so the bar doesn't drop back when the fastest is done.
+    pub fn upload(&mut self, server: &Url, what: Option<(String, f32)>) {
+        match (what, self.uploads.remove(server)) {
+            // The same upload asked again after a route change: its bar waits where it
+            // was rather than dropping back.
+            (Some((file, done)), Some((shown, before))) if file == shown => {
+                self.uploads
+                    .insert(server.clone(), (file, done.max(before)));
+            }
+            (Some(what), _) => {
+                self.uploads.insert(server.clone(), what);
+            }
+            (None, _) => {}
+        }
+        self.uploading = (self.uploads.values())
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .cloned();
+    }
+}
+
+impl Status {
+    /// Whether messages can be written for this server: it is online, or reconnecting
+    /// and keeps them until it is back.
+    pub fn takes_messages(&self) -> bool {
+        matches!(self, Status::Online | Status::Reconnecting)
+    }
 }
 
 impl Server {
@@ -199,13 +231,27 @@ impl Server {
     }
 
     pub fn send(&self, command: Command) {
-        if let Some(view) = &self.view_as
+        self.sends(command);
+    }
+
+    /// `send`, returning whether it went: a role preview refuses most commands.
+    pub fn sends(&self, command: Command) -> bool {
+        Self::sends_in_parts(self.view_as.as_ref(), &self.commands, command)
+    }
+
+    /// `sends`, for a server whose chats are borrowed meanwhile.
+    pub fn sends_in_parts(
+        view_as: Option<&crate::home::view_as::ViewAs>,
+        commands: &UnboundedSender<Command>,
+        command: Command,
+    ) -> bool {
+        if let Some(view) = view_as
             && !crate::home::view_as::allowed(&command)
         {
             view.refuse();
-            return;
+            return false;
         }
-        Self::send_to(&self.commands, command);
+        Self::send_to(commands, command)
     }
 
     pub fn send_to(commands: &UnboundedSender<Command>, mut command: Command) -> bool {
@@ -291,6 +337,12 @@ pub struct Directory {
     pub timeout_reason: Option<String>,
     /// The server stores bios (older servers drop them).
     pub bios: bool,
+    /// The server stores custom statuses (#774).
+    pub statuses: bool,
+    /// The server stores local times (#779).
+    pub local_times: bool,
+    /// The server stores banners (#782).
+    pub banners: bool,
     /// This person has a name here this device can't read yet (no key for its
     /// epoch), so it must not be taken for having no name.
     pub my_name_hidden: bool,
@@ -686,6 +738,12 @@ pub struct Member {
     pub hide_offline: bool,
     /// Their profile bio as they typed it, `:shortcodes:` included.
     pub bio: Option<String>,
+    /// Their custom status as sent; check [`crate::profile::CustomStatus::live`] before showing it.
+    pub status: Option<crate::profile::CustomStatus>,
+    /// Their UTC offset in minutes, if they show their local time (#779).
+    pub local_time: Option<i16>,
+    /// Their generated banner; `None` draws the default from their key (#782).
+    pub banner: Option<crate::banner::Banner>,
     /// A moderator muted them in every voice channel.
     pub voice_muted: bool,
     /// While a moderator has them in a timeout: when it ends, in unix seconds.
@@ -935,6 +993,23 @@ pub struct Msg {
     pub copy_files: Vec<(Url, Vec<Attachment>)>,
 }
 
+impl Msg {
+    /// A message shown in the chat, which moves its DM up the list: not an edit, poke,
+    /// voice request, poll vote, notice or one that can't be read. `net::latest` checks
+    /// the same at startup.
+    pub fn moves_dm(&self) -> bool {
+        self.edit_of.is_none()
+            && !matches!(
+                self.body,
+                Body::Poke(_)
+                    | Body::VoiceRequest(_)
+                    | Body::PollPart(_)
+                    | Body::Notice { .. }
+                    | Body::Unreadable
+            )
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub enum Body {
     Text(String),
@@ -1019,6 +1094,33 @@ impl Outgoing {
     }
 }
 
+/// One of my edits on its way: its ID, the original's author and ID, its text, and
+/// how many servers have yet to answer (a DM edit goes to each copy).
+struct SentEdit {
+    id: Id,
+    person: Id,
+    original: Id,
+    text: String,
+    revision: u64,
+    left: usize,
+}
+
+/// A pending edit's rank, as `rank` gives its record once confirmed.
+fn edit_rank(sent: &SentEdit) -> Rank {
+    (
+        true,
+        i64::try_from(sent.revision).unwrap_or(i64::MAX),
+        sent.id,
+    )
+}
+
+/// One of my votes or reactions on its way, as its record, and how many servers have
+/// yet to answer.
+struct Voting {
+    msg: Msg,
+    left: usize,
+}
+
 /// One channel's loaded history, oldest first, plus the composer state.
 #[derive(Default)]
 pub struct Chat {
@@ -1037,6 +1139,13 @@ pub struct Chat {
     polls: HashMap<Id, PollEvents>,
     /// Reactions by the first half of their message's ID; they travel as votes.
     reactions: HashMap<[u8; 16], Vec<Reaction>>,
+    /// My votes and reactions counted before the server confirmed them.
+    voting: Vec<Voting>,
+    /// My edits shown before the server confirmed them, oldest first.
+    sent_edits: Vec<SentEdit>,
+    /// IDs of messages hidden while their delete is on its way. Only the IDs: what
+    /// shows again if it fails is whatever history holds by then.
+    deleting: Vec<Id>,
     /// When slow mode lets this person send here again, in egui time.
     pub slow_until: Option<f64>,
     /// The poll being written in place of the composer.
@@ -1063,6 +1172,8 @@ pub struct Chat {
     pub foreign: Vec<CustomEmoji>,
     /// What is uploading now and how far (0 to 1), shown above the composer.
     pub uploading: Option<(String, f32)>,
+    /// Each server's upload here: a DM's copies upload one per shared server.
+    pub uploads: HashMap<Url, (String, f32)>,
     /// The server asked to slow down and a message here waits to go again.
     pub slow_down: bool,
     /// The channel's shared files, newest first; `None` until loaded.
@@ -1103,11 +1214,17 @@ impl Chat {
         self.reactions.clear();
         self.at_start = false;
         self.oldest = None;
+        // Votes on their way still count; a page with their records settles them.
+        let voting: Vec<Msg> = self.voting.iter().map(|v| v.msg.clone()).collect();
+        self.merge_all(voting, false);
     }
 
-    /// Show a new message of mine at once. Edits, polls, pokes, friend and voice
+    /// Show a new message or edit of mine at once. Polls, pokes, friend and voice
     /// requests and forum posts have their own ways of showing they're on the way.
     pub fn outgoing(&mut self, person: Id, draft: &crate::net::Draft) {
+        if let Some(original) = draft.edit_of {
+            self.edit_now(person, original, draft);
+        }
         let plain = draft.edit_of.is_none()
             && !draft.forum_post
             && !draft.poke
@@ -1123,9 +1240,166 @@ impl Chat {
         }
     }
 
+    /// An edit shows its new text at once, until the server's record of it arrives.
+    fn edit_now(&mut self, person: Id, original: Id, draft: &crate::net::Draft) {
+        self.sent_edits.push(SentEdit {
+            id: draft.id,
+            person,
+            original,
+            text: draft.text.clone(),
+            revision: draft.revision,
+            left: 1,
+        });
+    }
+
+    /// The text of my newest edit of this message still on its way, shown in place
+    /// of what the server has.
+    /// One that a newer confirmed edit outranks no longer shows.
+    pub fn edit_sending(&self, msg: &Msg) -> Option<&str> {
+        let newest = (self.sent_edits.iter())
+            .filter(|sent| sent.original == msg.id && sent.person == msg.person)
+            .max_by_key(|sent| edit_rank(sent))?;
+        let confirmed = self.edited.get(&(msg.person, msg.id));
+        confirmed
+            .is_none_or(|shown| *shown < edit_rank(newest))
+            .then_some(newest.text.as_str())
+    }
+
+    /// Mark a send a role preview refused: a vote or edit goes back, a message shows
+    /// "Not sent".
+    pub fn refused(&mut self, person: Id, id: &Id) {
+        self.unvote(person, id);
+        self.unedit(id);
+        if let Some(out) = self.outbox.iter_mut().find(|out| out.draft.id == *id) {
+            out.failed = true;
+        }
+    }
+
+    /// A send that went to `servers` servers (a DM's copies): it is taken back only
+    /// once all of them failed.
+    pub fn sending_to(&mut self, id: &Id, servers: usize) {
+        for voting in &mut self.voting {
+            if voting.msg.id == *id {
+                voting.left = servers;
+            }
+        }
+        for sent in &mut self.sent_edits {
+            if sent.id == *id {
+                sent.left = servers;
+            }
+        }
+    }
+
+    /// An edit that failed on a server: once none is left, show what the server has.
+    /// Returns whether another server may still take it.
+    pub fn unedit(&mut self, id: &Id) -> bool {
+        let Some(at) = self.sent_edits.iter().position(|sent| sent.id == *id) else {
+            return false;
+        };
+        let sent = &mut self.sent_edits[at];
+        sent.left = sent.left.saturating_sub(1);
+        let left = sent.left > 0;
+        if !left {
+            self.sent_edits.remove(at);
+        }
+        left
+    }
+
+    /// Count my vote or reaction at once, as if its record had come: the server's
+    /// record (with the same ID) settles it, or `unvote` takes it back. Its clock goes
+    /// above my last vote there, so a quick second click counts as the later one.
+    pub fn vote(&mut self, person: Id, draft: &mut crate::net::Draft, now: i64) {
+        let Some(PollPart::Vote { poll, sent, .. }) = draft.poll.as_deref_mut() else {
+            return;
+        };
+        let last = (self.polls.get(poll).into_iter())
+            .flat_map(|events| &events.ballots)
+            .filter(|ballot| ballot.person == person)
+            .map(|ballot| ballot.sent)
+            .max();
+        if let Some(last) = last {
+            *sent = (*sent).max(last.saturating_add(1));
+        }
+        let msg = Msg {
+            backfilled: false,
+            id: draft.id,
+            person,
+            at: now,
+            reply_to: None,
+            quoted_author: None,
+            edit_of: None,
+            body: Body::PollPart(draft.poll.as_deref().expect("a vote").clone()),
+            files: Vec::new(),
+            live: None,
+            sticker: None,
+            replicas: Vec::new(),
+            copy_files: Vec::new(),
+        };
+        self.voting.push(Voting {
+            msg: msg.clone(),
+            left: 1,
+        });
+        self.merge_all(vec![msg], false);
+    }
+
+    /// A vote or reaction that failed on a server: once none is left, it no longer
+    /// counts.
+    pub fn unvote(&mut self, person: Id, id: &Id) {
+        let Some(at) = (self.voting.iter()).position(|v| v.msg.id == *id && v.msg.person == person)
+        else {
+            return;
+        };
+        let voting = &mut self.voting[at];
+        voting.left = voting.left.saturating_sub(1);
+        if voting.left > 0 {
+            return;
+        }
+        self.voting.swap_remove(at);
+        for events in self.polls.values_mut() {
+            events.seen.retain(|seen| *seen != (person, *id));
+            (events.ballots).retain(|ballot| !(ballot.id == *id && ballot.person == person));
+        }
+        for reactions in self.reactions.values_mut() {
+            reactions.retain(|reaction| !(reaction.id == *id && reaction.person == person));
+        }
+    }
+
+    /// Hide a message of mine (or one I moderate) while its delete is on its way;
+    /// `undelete` shows it again if that fails.
+    pub fn hide(&mut self, id: &Id) {
+        if !self.deleting.contains(id) {
+            self.deleting.push(*id);
+        }
+    }
+
+    /// Whether this message is hidden while its delete is on its way.
+    pub fn deleting(&self, id: &Id) -> bool {
+        self.deleting.contains(id)
+    }
+
+    /// A delete that failed: show the message again, as history has it now.
+    pub fn undelete(&mut self, id: &Id) {
+        self.deleting.retain(|gone| gone != id);
+    }
+
     /// Sending failed: mark it, keeping what was made for it (a link preview) for a
     /// retry. Returns the draft when it wasn't shown here.
     pub fn unsent(&mut self, draft: crate::net::Draft) -> Option<crate::net::Draft> {
+        // An edit comes back only when no server took it nor may still take it.
+        // Nor when a newer edit of mine was confirmed or is on its way: sent again, it
+        // would overwrite that one.
+        if let Some(original) = draft.edit_of {
+            let taken = (self.revisions.get(&original)).is_some_and(|ids| ids.contains(&draft.id));
+            let failed = (self.sent_edits.iter()).find(|sent| sent.id == draft.id);
+            let outranked = failed.is_some_and(|failed| {
+                let key = (failed.person, original);
+                let rank = edit_rank(failed);
+                self.edited.get(&key).is_some_and(|shown| *shown > rank)
+                    || (self.sent_edits.iter())
+                        .any(|sent| (sent.person, sent.original) == key && edit_rank(sent) > rank)
+            });
+            return (!self.unedit(&draft.id) && !taken && !outranked).then_some(draft);
+        }
         let Some(out) = (self.outbox.iter_mut()).find(|out| out.draft.id == draft.id) else {
             return Some(draft);
         };
@@ -1210,6 +1484,23 @@ impl Chat {
             let events = self.polls.entry(poll).or_default();
             // DM copies from several servers count once.
             if events.seen.contains(&(msg.person, msg.id)) {
+                // The server's record of my vote counted while sending: its time wins.
+                let confirmed = |v: &Voting| v.msg.id == msg.id && v.msg.person == msg.person;
+                if let Some(at) = self.voting.iter().position(confirmed) {
+                    self.voting.swap_remove(at);
+                    let mine = |id: Id, person: Id| id == msg.id && person == msg.person;
+                    for ballot in &mut events.ballots {
+                        if mine(ballot.id, ballot.person) {
+                            ballot.at = msg.at;
+                        }
+                    }
+                    let shown = reaction.and_then(|(target, _)| self.reactions.get_mut(&target));
+                    for reaction in shown.into_iter().flatten() {
+                        if mine(reaction.id, reaction.person) {
+                            reaction.at = msg.at;
+                        }
+                    }
+                }
                 continue;
             }
             events.seen.push((msg.person, msg.id));
@@ -1293,6 +1584,8 @@ impl Chat {
         });
         for edit in edits {
             let key = (edit.person, edit.edit_of.expect("partitioned on edit_of"));
+            // My edit shown while sending is in; a newer one on its way still shows.
+            self.sent_edits.retain(|sent| sent.id != edit.id);
             let seen = self.revisions.entry(key.1).or_default();
             if !seen.contains(&edit.id) {
                 seen.push(edit.id);
@@ -1323,10 +1616,18 @@ impl Chat {
 
     /// The revision for this person's next edit of a message: their clock in
     /// milliseconds, but always above the edit shown now.
+    /// Also above my edits of it still on their way.
     pub fn next_revision(&self, person: Id, original: Id, now_ms: u64) -> u64 {
-        match self.edited.get(&(person, original)) {
-            Some((true, shown, _)) => now_ms.max((*shown as u64).saturating_add(1)),
-            _ => now_ms,
+        let shown = match self.edited.get(&(person, original)) {
+            Some((true, shown, _)) => Some(*shown as u64),
+            _ => None,
+        };
+        let sending = (self.sent_edits.iter())
+            .filter(|sent| sent.person == person && sent.original == original)
+            .map(|sent| sent.revision);
+        match sending.chain(shown).max() {
+            Some(last) => now_ms.max(last.saturating_add(1)),
+            None => now_ms,
         }
     }
 
@@ -1414,6 +1715,7 @@ impl Chat {
     pub fn remove(&mut self, id: &Id) {
         self.by_id_len = None;
         self.messages.retain(|msg| msg.id != *id);
+        self.deleting.retain(|gone| gone != id);
         self.pending_edits.retain(|(_, original), _| original != id);
         self.edited.retain(|(_, original), _| original != id);
         self.revisions.remove(id);
@@ -1524,6 +1826,9 @@ mod tests {
             presence,
             hide_offline,
             bio: None,
+            status: None,
+            local_time: None,
+            banner: None,
             voice_muted: false,
             timeout_until: None,
         };
@@ -1891,6 +2196,9 @@ mod tests {
             presence: Presence::Online,
             hide_offline: false,
             bio: None,
+            status: None,
+            local_time: None,
+            banner: None,
             voice_muted: false,
             timeout_until: None,
         }

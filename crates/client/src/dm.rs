@@ -287,6 +287,15 @@ impl Thread {
         }
     }
 
+    /// The newest record from one server shown in the chat (see `Msg::moves_dm`).
+    pub fn newest_shown(&self, server: &Url) -> Option<(i64, Id)> {
+        let (_, records) = self.recent.iter().find(|(at, _)| at == server)?;
+        (records.iter())
+            .filter(|msg| msg.moves_dm())
+            .max_by_key(|msg| msg.at)
+            .map(|msg| (msg.at, msg.id))
+    }
+
     pub fn deleted(&mut self, me: &Id, id: &Id) {
         for (_, records) in &mut self.recent {
             records.retain(|msg| msg.person != *me || (msg.id != *id && msg.edit_of != Some(*id)));
@@ -342,6 +351,7 @@ impl Thread {
 
     /// Drop copies belonging to a removed server or an obsolete session.
     pub fn forget(&mut self, server: &Url) {
+        self.chat.upload(server, None);
         self.pages.retain(|(at, _), _| at != server);
         if let Some(at) = self.recent.iter().position(|(at, _)| at == server) {
             self.recent.remove(at);

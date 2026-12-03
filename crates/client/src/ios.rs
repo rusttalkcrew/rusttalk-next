@@ -12,36 +12,34 @@
 //! The on-screen keyboard covers the bottom of the safe area: its overlap becomes
 //! egui's bottom safe-area inset, and `frame` draws the app above it, as Android
 //! does with its insets. The strips outside the safe area show the theme's
-//! background, and the keyboard's Return reaches egui as Enter. While the recovery
-//! words show, the app switcher's snapshot shows that background instead.
+//! background. The keyboard types into a hidden text view (`text_view`). While the
+//! recovery words show, the app switcher's snapshot shows that background instead.
 
 pub mod callkit;
 pub mod picker;
+mod text_view;
 pub mod voice;
 
-pub use picker::{Pick, pick};
+pub use picker::{Pick, pick, take_photo};
+pub use text_view::show_keyboard;
 
 use std::{
     cell::{Cell, RefCell},
     path::Path,
     ptr::NonNull,
-    sync::{
-        Once, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Once,
     time::{Duration, Instant},
 };
 
 use block2::{Block, RcBlock};
 use eframe::egui::{
-    self, Color32, Context, Event, Key, Modifiers, Pos2, RawInput, Rect, SafeAreaInsets, Ui,
-    UiBuilder, Vec2, accesskit::Affine, epaint::MarginF32,
+    self, Color32, Context, Event, Pos2, RawInput, Rect, SafeAreaInsets, Ui, UiBuilder, Vec2,
+    accesskit::Affine, epaint::MarginF32,
 };
 use objc2::{
     MainThreadMarker, MainThreadOnly as _, msg_send,
     rc::{Allocated, Retained},
-    runtime::{AnyClass, AnyObject, Bool, Imp, NSObjectProtocol, Sel},
-    sel,
+    runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol},
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -72,10 +70,6 @@ thread_local! {
     /// What covers the window while the app is inactive and `SECURE`.
     static COVER: RefCell<Option<Retained<UIView>>> = const { RefCell::new(None) };
 }
-
-/// The keyboard's Return was typed (see `watch_return`).
-static RETURN: AtomicBool = AtomicBool::new(false);
-static INSERT_TEXT: OnceLock<Imp> = OnceLock::new();
 
 /// Call from `raw_input_hook` every frame, before egui sees the input.
 pub fn input(ctx: &Context, raw_input: &mut RawInput) {
@@ -120,18 +114,7 @@ pub fn input(ctx: &Context, raw_input: &mut RawInput) {
         bottom: covered,
         ..MarginF32::ZERO
     }));
-    watch_return();
-    if RETURN.swap(false, Ordering::Relaxed) {
-        for pressed in [true, false] {
-            raw_input.events.push(Event::Key {
-                key: Key::Enter,
-                physical_key: None,
-                pressed,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            });
-        }
-    }
+    text_view::input(ctx, &mut raw_input.events);
     for event in &mut raw_input.events {
         match event {
             Event::PointerMoved(pos)
@@ -155,17 +138,6 @@ pub fn accessibility(ctx: &Context) {
     ctx.accesskit_node_builder(egui::accesskit_root_id(), |root| {
         root.set_transform(transform)
     });
-}
-
-/// Bring the keyboard back for a tap on the focused field, if it was put away:
-/// winit's view takes text input while it is the first responder.
-pub fn show_keyboard() {
-    let Some(view) = key_window().and_then(|window| root_view(&window)) else {
-        return;
-    };
-    if !view.isFirstResponder() {
-        let _ = view.becomeFirstResponder();
-    }
 }
 
 /// How far the docked keyboard reaches into `safe`, in UIKit points (0 without it).
@@ -217,6 +189,7 @@ pub fn frame(ui: &mut Ui, window: Option<&winit::window::Window>, add: impl FnOn
         ui.set_clip_rect(free);
         add(ui);
     });
+    text_view::frame_end(&ctx, OFFSET.get());
 }
 
 /// The window's and winit's view's background: what shows around the Metal layer.
@@ -286,43 +259,6 @@ fn cover(on: bool) {
         window.addSubview(&view);
         *cover = Some(view);
     });
-}
-
-/// winit turns the keyboard's Return into the text "\n", which egui-winit drops as
-/// a control character, so Return did nothing. Once, winit's view gets an
-/// `insertText:` that notes a Return (for `input`, which sends Enter) before
-/// winit's own runs.
-fn watch_return() {
-    if INSERT_TEXT.get().is_some() {
-        return;
-    }
-    let Some(method) =
-        AnyClass::get(c"WinitUIView").and_then(|class| class.instance_method(sel!(insertText:)))
-    else {
-        return;
-    };
-    let ours: InsertText = insert_text;
-    // SAFETY: the same signature as winit's method (`-insertText:` takes an
-    // NSString), on the main thread; winit's stays in `INSERT_TEXT` and is called.
-    let winits = unsafe { method.set_implementation(std::mem::transmute::<InsertText, Imp>(ours)) };
-    let _ = INSERT_TEXT.set(winits);
-}
-
-type InsertText = extern "C-unwind" fn(*mut AnyObject, Sel, *const NSString);
-
-extern "C-unwind" fn insert_text(this: *mut AnyObject, cmd: Sel, text: *const NSString) {
-    // SAFETY: UIKit passes the typed text, an NSString, or nil.
-    if let Some(text) = unsafe { text.as_ref() }
-        && text.length() == 1
-        && text.to_string() == "\n"
-    {
-        RETURN.store(true, Ordering::Relaxed);
-    }
-    if let Some(winits) = INSERT_TEXT.get() {
-        // SAFETY: winit's implementation of this method, with its own arguments.
-        let winits = unsafe { std::mem::transmute::<Imp, InsertText>(*winits) };
-        winits(this, cmd, text);
-    }
 }
 
 /// Open the share sheet (Save to Files, AirDrop, other apps) for a decrypted file.

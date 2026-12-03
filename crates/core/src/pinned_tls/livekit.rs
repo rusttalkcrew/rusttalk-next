@@ -38,6 +38,7 @@ pub fn register(
     server: &Url,
     pin: Option<Fingerprint>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    super::install_crypto_provider();
     let origin = origin(server, "wss").ok_or("invalid pinned LiveKit signaling origin")?;
     let mut origins = TRANSPORT
         .origins
@@ -301,7 +302,7 @@ mod tests {
     fn each_origin_uses_only_its_own_certificate() {
         use crate::pinned_tls::fingerprint;
         use rustls::{
-            ClientConnection, ServerConfig, ServerConnection, crypto::ring,
+            ClientConnection, ServerConfig, ServerConnection, crypto::aws_lc_rs,
             pki_types::PrivatePkcs8KeyDer,
         };
 
@@ -310,15 +311,16 @@ mod tests {
             let pin = fingerprint(cert.cert.der());
             let url = Url::parse(&format!("wss://127.0.0.1:{port}")).unwrap();
             register(&url, Some(pin)).unwrap();
-            let server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![cert.cert.der().clone()],
-                    PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-                )
-                .unwrap();
+            let server =
+                ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![cert.cert.der().clone()],
+                        PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+                    )
+                    .unwrap();
             (url, pin, Arc::new(server))
         });
         for (i, (url, _, _)) in certs.iter().enumerate() {

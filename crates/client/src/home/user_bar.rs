@@ -6,10 +6,12 @@ use eframe::egui::{
 };
 use rusttalk_core::presence::{Presence, Status as Choice};
 
-use super::{Directory, Home, Tab, View, face_speaking, presence_color};
+use super::{Directory, Home, Tab, View, custom_status, face_speaking, presence_color};
 use crate::{
     call::call_server,
     net::Command,
+    notify::unix_now,
+    profile::CustomStatus,
     ui::{self, ICON_BUTTON, Item, Look, Palette},
 };
 
@@ -60,6 +62,8 @@ fn deafen_tip(deafened: bool) -> &'static str {
 pub(super) fn show(ui: &mut Ui, home: &mut Home, update_available: bool, short: bool) {
     let status = home.status.unwrap_or(Choice::Online);
     let mut picked = None;
+    let custom = my_custom_status(home);
+    let mut edit = None;
     ui::right_row(ui, BAR_HEIGHT, |ui| {
         ui.spacing_mut().item_spacing.x = ui::SPACE_XS;
         let gear = settings_button(ui, update_available);
@@ -79,19 +83,62 @@ pub(super) fn show(ui: &mut Ui, home: &mut Home, update_available: bool, short: 
             sound_buttons(ui, home);
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let me = identity(ui, home, home.shown_status(), short);
-            ui::menu_wide(&me, |m| picked = status_picker(m, status));
+            let me = identity(ui, home, home.shown_status(), custom.as_ref(), short);
+            let set = custom.is_some();
+            ui::menu_wide(&me, |m| {
+                picked = status_picker(m, status);
+                edit = custom_items(m, set);
+            });
         });
     });
     if let Some(choice) = picked {
         home.set_status(choice);
     }
+    match edit {
+        Some(Custom::Edit) => custom_status::open(home),
+        Some(Custom::Clear) => home.set_custom_status(Default::default()),
+        None => {}
+    }
+}
+
+/// My custom status, while it shows.
+fn my_custom_status(home: &Home) -> Option<CustomStatus> {
+    let status = home.voice.audio.snapshot().custom_status.clone();
+    status.live(unix_now()).cloned()
+}
+
+enum Custom {
+    Edit,
+    Clear,
+}
+
+/// Under the statuses: set or edit the custom status, and clear it while set.
+fn custom_items(m: &mut ui::Menu, set: bool) -> Option<Custom> {
+    m.separator();
+    let mut picked = None;
+    let label = match set {
+        true => t!("custom_status.edit"),
+        false => t!("custom_status.set"),
+    };
+    if m.item("💬", label).clicked() {
+        picked = Some(Custom::Edit);
+    }
+    if set && m.item("✖", t!("custom_status.clear")).clicked() {
+        picked = Some(Custom::Clear);
+    }
+    picked
 }
 
 /// Picture with the status dot, name on the open server and the status under it.
 /// In a `short` sidebar the voice panel has no pictures, so the picture here lights up
 /// while you talk.
-fn identity(ui: &mut Ui, home: &Home, status: Choice, short: bool) -> eframe::egui::Response {
+fn identity(
+    ui: &mut Ui,
+    home: &Home,
+    status: Choice,
+    custom: Option<&CustomStatus>,
+    short: bool,
+) -> eframe::egui::Response {
     let me = home.identity.certificate.person_id();
     let open = match home.view {
         View::Server(index) => home.servers.get(index),
@@ -109,6 +156,8 @@ fn identity(ui: &mut Ui, home: &Home, status: Choice, short: bool) -> eframe::eg
     let c = ui::colors(ui);
     let color = status_color(c, status);
     let (label, _) = status_text(status);
+    // My custom status in place of the presence, which the dot already shows.
+    let caption = custom.map_or_else(|| label.to_owned(), custom_status::line);
     ui::row_button(
         ui,
         BAR_HEIGHT,
@@ -120,7 +169,11 @@ fn identity(ui: &mut Ui, home: &Home, status: Choice, short: bool) -> eframe::eg
             let avatar = face_speaking(ui, dir, me, &name, AVATAR_SIZE, false, speaking);
             ui::presence_dot(ui, avatar.rect, 5.0, color, c.side, status == Choice::Dnd);
             let width = ui.available_width().max(0.0);
-            let [name, status] = [ui::bold(&name), ui::caption(label)].map(|text| {
+            let [name, status] = [
+                ui::bold(&name),
+                ui::caption(caption).family(crate::emoji::family(false)),
+            ]
+            .map(|text| {
                 WidgetText::from(text).into_galley(
                     ui,
                     Some(TextWrapMode::Truncate),

@@ -2,7 +2,7 @@ use std::{
     io::{self, Cursor},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -54,8 +54,8 @@ pub struct UploadRejected {
 }
 const THUMBNAIL_EDGE: u32 = 320;
 
-/// The server and session a file transfer needs, owned, so a transfer can run in a task
-/// of its own while the event loop goes on.
+/// The server and session a file transfer or other loading needs, owned, so it can run
+/// in a task of its own while the event loop goes on.
 #[derive(Clone)]
 pub struct FileClient {
     server: Server,
@@ -67,8 +67,19 @@ impl FileClient {
         Self { server, token }
     }
 
-    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+    pub(super) fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         self.server.request(method, path).bearer_auth(&self.token)
+    }
+
+    /// GET `path` and read its JSON reply.
+    pub async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        Ok(self
+            .request(Method::GET, path)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 
     /// Encrypt and upload a file and, for PNG/JPEG, an independently encrypted PNG thumbnail.
@@ -123,6 +134,8 @@ impl FileClient {
             id: String,
         }
         let ciphertext: Arc<[u8]> = seal(reference, bytes)?.into();
+        // A retry sends the body again from the start; it shows as a pause, not a drop.
+        let progress = progress.map(high_water);
         #[derive(Deserialize)]
         struct Problem {
             error: String,
@@ -240,6 +253,16 @@ impl FileClient {
             .error_for_status()?;
         Ok(())
     }
+}
+
+/// Pass on only progress beyond the most reported so far.
+fn high_water(progress: Progress) -> Progress {
+    let most = AtomicU64::new(0);
+    Arc::new(move |done, total| {
+        if most.fetch_max(done, Ordering::Relaxed) < done {
+            progress(done, total);
+        }
+    })
 }
 
 /// The same transfers on the event loop's own client.
@@ -803,6 +826,59 @@ mod tests {
         header[sof + 5..sof + 9].copy_from_slice(&[0x20, 0x08, 0x20, 0x08]);
         assert!(decode_jpeg(header, THUMBNAIL_EDGE).is_err());
         assert!(make_thumbnail(header).is_none());
+        Ok(())
+    }
+
+    /// A server that answers the first upload "slow down" only after taking the whole
+    /// body, then takes the upload sent again.
+    #[tokio::test]
+    async fn progress_never_goes_back_when_an_upload_is_sent_again() -> Result<()> {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let reference = blob_ref(4 * UPLOAD_PIECE)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = format!("http://{}/", listener.local_addr()?).parse()?;
+        let id = encode(&reference.id);
+        let server = tokio::spawn(async move {
+            for reply in [
+                "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                format!(
+                    "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{{\"id\":\"{id}\"}}",
+                    id.len() + 9
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await?;
+                let (mut request, mut buf) = (Vec::new(), [0; 16 * 1024]);
+                // The body is chunked; its last chunk is empty.
+                while !request.ends_with(b"\r\n0\r\n\r\n") {
+                    let n = socket.read(&mut buf).await?;
+                    ensure!(n > 0, "upload ended early");
+                    request.extend_from_slice(&buf[..n]);
+                }
+                socket.write_all(reply.as_bytes()).await?;
+                socket.shutdown().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let profile = tempfile::tempdir()?;
+        let files = FileClient::new(
+            Server::for_test(2, profile.path()).at(address, [1; 32]),
+            String::new(),
+        );
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let progress: Progress = {
+            let shown = shown.clone();
+            Arc::new(move |done, total| shown.lock().unwrap().push((done, total)))
+        };
+        let bytes = vec![7; 4 * UPLOAD_PIECE];
+        files
+            .upload_blob(&[2; 32], &reference, &bytes, Some(progress))
+            .await?;
+        server.await??;
+        let shown = shown.lock().unwrap().clone();
+        let total = reference.ciphertext_len()? as u64;
+        assert!(shown.windows(2).all(|w| w[0].0 < w[1].0), "{shown:?}");
+        assert_eq!(shown.last(), Some(&(total, total)));
         Ok(())
     }
 }

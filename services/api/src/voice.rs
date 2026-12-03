@@ -98,6 +98,7 @@ impl Drop for Done<'_> {
 
 impl LiveKit {
     pub fn from_env() -> anyhow::Result<Option<Self>> {
+        rusttalk_core::pinned_tls::install_crypto_provider();
         if env::var_os("LIVEKIT_API_KEY").is_none() && env::var_os("LIVEKIT_API_SECRET").is_none() {
             return Ok(None);
         }
@@ -833,6 +834,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_voice_tokens_allow_updating_own_metadata() -> anyhow::Result<()> {
+        rusttalk_core::pinned_tls::install_crypto_provider();
         let dir = tempfile::tempdir()?;
         let db = crate::store::open(dir.path()).await?;
         let api_key = "test-key";
@@ -952,6 +954,7 @@ mod tests {
     }
 
     fn livekit() -> LiveKit {
+        rusttalk_core::pinned_tls::install_crypto_provider();
         let secret = "test-secret-with-at-least-32-characters";
         LiveKit {
             api_key: "test-key".into(),

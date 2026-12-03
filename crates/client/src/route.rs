@@ -183,6 +183,7 @@ pub fn init_blocking(data: &Path, service: &str) -> Result<()> {
 pub fn configure_blocking_reqwest(
     builder: reqwest::blocking::ClientBuilder,
 ) -> Result<reqwest::blocking::ClientBuilder, RouteError> {
+    rusttalk_core::pinned_tls::install_crypto_provider();
     let builder = builder.no_proxy();
     match route::http_proxy()? {
         None => Ok(builder),
@@ -201,6 +202,7 @@ pub fn configure_blocking_reqwest_resolved(
     host: &str,
     addrs: Vec<std::net::SocketAddr>,
 ) -> Result<reqwest::blocking::ClientBuilder, RouteError> {
+    rusttalk_core::pinned_tls::install_crypto_provider();
     let resolver = std::sync::Arc::new(route::PinnedDnsResolver::new(host, addrs));
     let builder = builder.no_proxy().dns_resolver(resolver);
     match route::http_proxy_for_resolved()? {

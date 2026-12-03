@@ -4,7 +4,8 @@
 //! what was picked, so it needs no photo library permission. Files opens
 //! `UIDocumentPickerViewController` with copies (`asCopy`), so no security-scoped
 //! access is needed. Each picked file is copied into its own temporary folder under
-//! its own name (`files::keep_picked`). Never log file names here.
+//! its own name (`files::keep_picked`). Take photo opens `UIImagePickerController`
+//! on the camera and saves the photo as JPEG. Never log file names here.
 
 use std::{
     cell::OnceCell,
@@ -19,7 +20,7 @@ use objc2::{
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol},
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSError, NSItemProvider, NSOperationQueue, NSString, NSURL};
 use objc2_ui_kit::UIViewController;
 
@@ -28,6 +29,11 @@ use objc2_ui_kit::UIViewController;
 unsafe extern "C" {}
 #[link(name = "UniformTypeIdentifiers", kind = "framework")]
 unsafe extern "C" {}
+
+// UIKit, linked by objc2-ui-kit: a UIImage as JPEG, an autoreleased NSData or nil.
+unsafe extern "C" {
+    fn UIImageJPEGRepresentation(image: &AnyObject, quality: CGFloat) -> *mut AnyObject;
+}
 
 /// What a pick may choose.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,25 +53,35 @@ static PENDING: Mutex<Option<(mpsc::Sender<Vec<PathBuf>>, Pick)>> = Mutex::new(N
 /// Asks for files and waits for them: empty when cancelled or when no picker
 /// opened. Call off the main thread, where the pickers show.
 pub fn pick(what: Pick, many: bool) -> Vec<PathBuf> {
-    let (sender, answer) = mpsc::channel();
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((sender, what));
     let labels = [
         t!("files.from_photos"),
         t!("files.from_files"),
         t!("common.cancel"),
     ];
+    ask(what, move |mtm| match what {
+        Pick::Zip => documents(mtm, what, many),
+        Pick::Pictures | Pick::Any => choose(mtm, what, many, labels),
+    })
+}
+
+/// Takes a photo with the camera and waits for it, like `pick`: empty when
+/// cancelled or when there is no camera.
+pub fn take_photo() -> Vec<PathBuf> {
+    ask(Pick::Pictures, camera)
+}
+
+/// Opens a picker with `open` on the main thread and waits for its answer.
+fn ask(what: Pick, open: impl Fn(MainThreadMarker) -> bool + 'static) -> Vec<PathBuf> {
+    let (sender, answer) = mpsc::channel();
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((sender, what));
     let show = RcBlock::new(move || {
-        let opened = MainThreadMarker::new().is_some_and(|mtm| match what {
-            Pick::Zip => documents(mtm, what, many),
-            Pick::Pictures | Pick::Any => choose(mtm, what, many, labels),
-        });
-        if !opened {
+        if !MainThreadMarker::new().is_some_and(&open) {
             tracing::warn!("the file picker didn't open");
             finish(Vec::new());
         }
     });
     // SAFETY: the main queue runs the block on the main thread; it holds only Copy
-    // values, so it may move there.
+    // values and functions, so it may move there.
     unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&show) };
     answer.recv().unwrap_or_default()
 }
@@ -92,11 +108,7 @@ define_class!(
     impl Delegate {
         #[unsafe(method(picker:didFinishPicking:))]
         fn photos_picked(&self, picker: &AnyObject, results: &NSArray<AnyObject>) {
-            let done: Option<&Block<dyn Fn()>> = None;
-            // SAFETY: PHPickerViewController leaves dismissing itself to its delegate.
-            unsafe {
-                let _: () = msg_send![picker, dismissViewControllerAnimated: true, completion: done];
-            }
+            dismiss(picker);
             let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
             let what = pending.as_ref().map_or(Pick::Any, |(_, what)| *what);
             drop(pending);
@@ -117,8 +129,36 @@ define_class!(
         fn documents_cancelled(&self, _picker: &AnyObject) {
             finish(Vec::new());
         }
+
+        #[unsafe(method(imagePickerController:didFinishPickingMediaWithInfo:))]
+        fn photo_taken(&self, picker: &AnyObject, info: &AnyObject) {
+            dismiss(picker);
+            let key = NSString::from_str("UIImagePickerControllerOriginalImage");
+            // SAFETY: `info` is an NSDictionary; the original image is a UIImage.
+            let image: Option<Retained<AnyObject>> = unsafe { msg_send![info, objectForKey: &*key] };
+            let bytes = image.and_then(|image| jpeg(&image));
+            // Written off the main thread, as photos are a few megabytes.
+            std::thread::spawn(move || {
+                finish(bytes.and_then(save_photo).into_iter().collect());
+            });
+        }
+
+        #[unsafe(method(imagePickerControllerDidCancel:))]
+        fn photo_cancelled(&self, picker: &AnyObject) {
+            dismiss(picker);
+            finish(Vec::new());
+        }
     }
 );
+
+/// PHPickerViewController and the camera leave dismissing themselves to their delegate.
+fn dismiss(picker: &AnyObject) {
+    let done: Option<&Block<dyn Fn()>> = None;
+    // SAFETY: a presented view controller's documented method, on the main thread.
+    unsafe {
+        let _: () = msg_send![picker, dismissViewControllerAnimated: true, completion: done];
+    }
+}
 
 /// The pickers hold their delegate weakly: this one lives as long as the app.
 fn delegate(mtm: MainThreadMarker) -> Retained<Delegate> {
@@ -262,6 +302,54 @@ fn documents(mtm: MainThreadMarker, what: Pick, many: bool) -> bool {
     }
 }
 
+/// The camera, if this device has one.
+fn camera(mtm: MainThreadMarker) -> bool {
+    let Some(pickers) = AnyClass::get(c"UIImagePickerController") else {
+        return false;
+    };
+    // 1 is UIImagePickerControllerSourceTypeCamera.
+    let source = 1isize;
+    // SAFETY: UIKit's documented class method, initializer and properties, on the
+    // main thread, with the argument types they take.
+    unsafe {
+        let available: bool = msg_send![pickers, isSourceTypeAvailable: source];
+        if !available {
+            return false;
+        }
+        let picker: Allocated<AnyObject> = msg_send![pickers, alloc];
+        let picker: Option<Retained<AnyObject>> = msg_send![picker, init];
+        let Some(picker) = picker else { return false };
+        let _: () = msg_send![&*picker, setSourceType: source];
+        let _: () = msg_send![&*picker, setDelegate: &*delegate(mtm)];
+        let _: () = msg_send![&*picker, setModalInPresentation: true];
+        present(&picker)
+    }
+}
+
+/// A taken (or HEIC) photo as JPEG, keeping its orientation in EXIF; call inside an
+/// autorelease pool. Only the image is
+/// saved, so even with Keep (`photo_details`) it carries no location or camera.
+fn jpeg(image: &AnyObject) -> Option<Vec<u8>> {
+    // SAFETY: `image` is a UIImage. The NSData is autoreleased in this pool, so its
+    // bytes are copied before returning.
+    unsafe {
+        let data = UIImageJPEGRepresentation(image, 0.9).as_ref()?;
+        let length: usize = msg_send![data, length];
+        let bytes: *const std::ffi::c_void = msg_send![data, bytes];
+        if bytes.is_null() || length == 0 {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(bytes.cast::<u8>(), length).to_vec())
+    }
+}
+
+/// Saves a taken photo in a temporary folder of its own, like a picked one.
+fn save_photo(bytes: Vec<u8>) -> Option<PathBuf> {
+    crate::files::keep_bytes("photo.jpg", &bytes)
+        .inspect_err(|error| tracing::warn!(%error, "saving a taken photo failed"))
+        .ok()
+}
+
 /// Shows `controller` over whatever shows now; false if nothing can present it.
 fn present(controller: &AnyObject) -> bool {
     let Some(mut top) = super::key_window().and_then(|window| window.rootViewController()) else {
@@ -382,7 +470,40 @@ fn keep(from: &Path, name: Option<&str>, ours: bool) -> Option<PathBuf> {
     if ours && let Err(error) = fs::remove_file(from) {
         tracing::warn!(%error, "removing the picker's copy failed");
     }
-    kept
+    kept.map(as_jpeg)
+}
+
+/// HEIC and HEIF become JPEG, as on Android: the app can neither show them nor
+/// remove their details (`photo_details`). Drawn from the picture alone, so the
+/// JPEG keeps its orientation but none of the photo's details. Left as it is when
+/// that fails; with Remove it is then refused.
+fn as_jpeg(kept: PathBuf) -> PathBuf {
+    if !crate::photo_details::may_be_heif(&kept) {
+        return kept;
+    }
+    let bytes = objc2::rc::autoreleasepool(|_| -> Option<Vec<u8>> {
+        let images = AnyClass::get(c"UIImage")?;
+        let path = NSString::from_str(kept.to_str()?);
+        // SAFETY: UIImage's documented class method, with the argument type it
+        // takes; UIImage may be made off the main thread.
+        let image: Option<Retained<AnyObject>> =
+            unsafe { msg_send![images, imageWithContentsOfFile: &*path] };
+        let image = image?;
+        jpeg(&image)
+    });
+    let Some(bytes) = bytes else {
+        tracing::warn!("turning a HEIC photo into JPEG failed");
+        return kept;
+    };
+    let converted = kept.with_extension("jpg");
+    if let Err(error) = fs::write(&converted, bytes) {
+        tracing::warn!(%error, "saving a HEIC photo as JPEG failed");
+        return kept;
+    }
+    if converted != kept {
+        let _ = fs::remove_file(&kept);
+    }
+    converted
 }
 
 fn file_path(url: &NSURL) -> Option<PathBuf> {

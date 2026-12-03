@@ -129,3 +129,119 @@ fn sent_message_shows_at_once_then_fails_retries_and_is_confirmed_once() {
         }
     }
 }
+
+/// A server reconnecting a moment keeps what is written: the composer still sends.
+#[test]
+fn a_reconnecting_server_still_takes_messages() {
+    let (mut h, mut commands) = files_harness(true);
+    h.ctx.data_mut(|d| d.insert_temp(files_id(PROJECTS), false));
+    let ctx = h.ctx.clone();
+    let home = h.state_mut().as_mut().unwrap();
+    let address = home.servers[0].address.clone();
+    home.apply(&ctx, Update::Status(address, Status::Reconnecting), 0.);
+    let chat = home.servers[0].chats.get_mut(&PROJECTS).unwrap();
+    chat.draft = "Still here".into();
+    h.run_steps(3);
+    h.get_by_label(t!("home.send")).click_accesskit();
+    h.run_steps(3);
+    let sent = std::iter::from_fn(|| commands.try_recv().ok())
+        .any(|command| matches!(command, Command::Send(draft) if draft.text == "Still here"));
+    assert!(sent, "it went to the server to keep");
+}
+
+/// An upload asked again after a route change holds its bar instead of dropping to 0.
+#[test]
+fn an_upload_asked_again_keeps_its_progress() {
+    let (mut h, _commands) = files_harness(true);
+    let ctx = h.ctx.clone();
+    let home = h.state_mut().as_mut().unwrap();
+    let address = home.servers[0].address.clone();
+    let mut shown = |what: Option<(&str, f32)>| {
+        let what = what.map(|(file, done)| (file.to_string(), done));
+        home.apply(&ctx, Update::Uploading(address.clone(), PROJECTS, what), 0.);
+        home.servers[0].chats[&PROJECTS].uploading.clone()
+    };
+    assert_eq!(shown(Some(("a.png", 0.6))), Some(("a.png".into(), 0.6)));
+    assert_eq!(shown(Some(("a.png", 0.0))), Some(("a.png".into(), 0.6)));
+    assert_eq!(shown(Some(("a.png", 0.7))), Some(("a.png".into(), 0.7)));
+    assert_eq!(shown(None), None);
+    // A new upload starts from its own beginning.
+    assert_eq!(shown(Some(("a.png", 0.1))), Some(("a.png".into(), 0.1)));
+    assert_eq!(shown(Some(("b.png", 0.0))), Some(("b.png".into(), 0.0)));
+}
+
+/// A DM uploads once per shared server into one bar: it shows the slowest copy, so it
+/// doesn't drop back when the fastest is done.
+#[test]
+fn a_dm_upload_shows_its_slowest_copy() {
+    let (mut h, _commands) = files_harness(true);
+    let ctx = h.ctx.clone();
+    let home = h.state_mut().as_mut().unwrap();
+    let known = KnownServer {
+        address: "https://second.example.org/".parse().unwrap(),
+        server_id: [3; 32],
+        tls_fingerprint: None,
+    };
+    let (commands, _sent) = tokio::sync::mpsc::unbounded_channel();
+    home.servers.push(new_server(known, "Second", commands));
+    let copies = [([8; 32], 0), ([9; 32], 1)];
+    for (channel, index) in copies {
+        let dm = crate::server::Dm { channel, peer: ANN };
+        home.servers[index].dir.dms.push(dm);
+    }
+    let addresses: Vec<_> = (home.servers.iter()).map(|s| s.address.clone()).collect();
+    let mut shown = |index: usize, done: Option<f32>| {
+        let what = done.map(|done| ("a.png".to_string(), done));
+        let channel = copies[index].0;
+        home.apply(
+            &ctx,
+            Update::Uploading(addresses[index].clone(), channel, what),
+            0.,
+        );
+        home.threads[&ANN]
+            .chat
+            .uploading
+            .as_ref()
+            .map(|(_, done)| *done)
+    };
+    assert_eq!(shown(0, Some(0.0)), Some(0.0));
+    assert_eq!(shown(1, Some(0.0)), Some(0.0));
+    assert_eq!(shown(0, Some(1.0)), Some(0.0));
+    assert_eq!(shown(1, Some(0.3)), Some(0.3));
+    assert_eq!(shown(0, None), Some(0.3), "the fast copy is done");
+    assert_eq!(shown(1, Some(0.5)), Some(0.5));
+    assert_eq!(shown(1, None), None);
+
+    // A server left, or a draft that didn't go, shows no upload any more.
+    assert_eq!(shown(0, Some(0.2)), Some(0.2));
+    assert_eq!(shown(1, Some(0.4)), Some(0.2));
+    home.threads.get_mut(&ANN).unwrap().forget(&addresses[0]);
+    let thread = &home.threads[&ANN];
+    assert_eq!(
+        thread.chat.uploading.as_ref().map(|(_, done)| *done),
+        Some(0.4)
+    );
+    let draft = crate::net::Draft {
+        forum_post: false,
+        id: [0; 32],
+        channel: copies[1].0,
+        peer: Some(ANN),
+        text: String::new(),
+        reply_to: None,
+        edit_of: None,
+        revision: 0,
+        files: vec![std::path::PathBuf::from("a.png")],
+        sensitive: false,
+        keep: Vec::new(),
+        sticker: None,
+        friend: None,
+        poke: false,
+        poll: None,
+        voice_request: None,
+        preview: None,
+        inline: Vec::new(),
+        queued: Default::default(),
+    };
+    home.apply(&ctx, Update::Unsent(addresses[1].clone(), draft), 0.);
+    assert!(home.threads[&ANN].chat.uploading.is_none());
+}

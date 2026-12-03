@@ -33,7 +33,7 @@ use crate::{
 /// Voice and video preferences, dismissed official servers, the appearance and language,
 /// and the profile name and bio, that follow the person to their other devices.
 /// The microphone, speakers and camera differ per computer and stay in `voice.json` only.
-const SYNCED: [&str; 22] = [
+const SYNCED: [&str; 26] = [
     "push_to_talk",
     "key",
     "threshold",
@@ -54,8 +54,12 @@ const SYNCED: [&str; 22] = [
     "allow_dms",
     "display_name",
     "bio",
+    "custom_status",
+    "local_time",
+    "banner",
     "name_overrides",
     "server_order",
+    "server_folders",
 ];
 
 pub struct DeviceSync {

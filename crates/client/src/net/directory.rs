@@ -10,7 +10,7 @@ use eframe::egui::ColorImage;
 use reqwest::{Method, StatusCode};
 use rusttalk_core::{
     auth::{decode, encode},
-    client::{Catalog, Channel as WireChannel, KeyClient, decode_profile_first_frame},
+    client::{Catalog, Channel as WireChannel, FileClient, KeyClient, decode_profile_first_frame},
     identity::fingerprint,
     keys::{MemberProfile, Metadata, Part},
     presence::{Presence, Status},
@@ -195,6 +195,14 @@ pub(super) struct Sources {
     emoji: Value,
 }
 
+impl Sources {
+    pub(super) fn discard_channels(&mut self, ids: &HashSet<Id>) {
+        self.catalog
+            .channels
+            .retain(|channel| !ids.contains(&channel.id));
+    }
+}
+
 /// Who this app shows as the owner and as holding `review_reports`, from the last member
 /// list and roles: the only people a report may go to (see `KeyClient::report`). `None`
 /// before any directory loaded.
@@ -239,8 +247,17 @@ pub(super) async fn directory(
     state: &mut State,
 ) -> Result<()> {
     // The parts don't depend on each other, so they cost one round trip instead of seven.
+    // The manager-only parts come along when the last load said this person may see them.
+    let (manager, locker) = match (&state.raw, &state.last) {
+        (Some(raw), _) => (
+            manages_channels(&raw.me, &raw.roles),
+            holds(&raw.me, &raw.roles, "lock_down"),
+        ),
+        (None, Some(dir)) => (dir.perms.manage_channels, dir.perms.lock_down),
+        (None, None) => (false, false),
+    };
     let shared = &*client;
-    let (catalog, members, me, roles, space, emoji, calendar) = tokio::join!(
+    let (catalog, members, me, roles, space, emoji, calendar, (categories, locked)) = tokio::join!(
         shared.catalog(),
         get(shared, "/v1/members"),
         get(shared, "/v1/me"),
@@ -248,14 +265,39 @@ pub(super) async fn directory(
         get(shared, "/v1/space"),
         emoji_list(shared),
         super::calendar::load(shared),
+        async {
+            tokio::join!(
+                async {
+                    match manager {
+                        true => Some(managed_categories(shared).await),
+                        false => None,
+                    }
+                },
+                async {
+                    match locker {
+                        true => Some(fetch_lockdown(shared).await),
+                        false => None,
+                    }
+                },
+            )
+        },
     );
     let mut catalog = catalog?;
     discard_unreadable(ctx, url, state, &catalog);
     let (members, me, roles) = (members?, me?, roles?);
     let (space, emoji, calendar) = (space?, emoji?, calendar?);
+    // Rights that changed since the last load are fetched now.
     if manages_channels(&me, &roles) {
-        catalog.categories = managed_categories(client).await?;
+        catalog.categories = match categories {
+            Some(categories) => categories?,
+            None => managed_categories(client).await?,
+        };
     }
+    let lockdown = match (holds(&me, &roles, "lock_down"), locked) {
+        (false, _) => None,
+        (true, Some(locked)) => locked?,
+        (true, None) => fetch_lockdown(client).await?,
+    };
     let sources = Sources {
         catalog,
         members,
@@ -264,7 +306,6 @@ pub(super) async fn directory(
         space,
         emoji,
     };
-    let lockdown = lockdown(client, &sources.me, &sources.roles).await?;
     rebuild(ctx, url, client, state, sources, calendar, lockdown).await
 }
 
@@ -277,6 +318,11 @@ async fn lockdown(
     if !holds(me, roles, "lock_down") {
         return Ok(None);
     }
+    fetch_lockdown(client).await
+}
+
+/// Lockdown, for someone who may change it; `None` from servers without it.
+async fn fetch_lockdown(client: &KeyClient<'_>) -> Result<Option<crate::server::Lockdown>> {
     let reply = client
         .request(Method::GET, "/v1/settings/lockdown")
         .send()
@@ -376,6 +422,9 @@ fn patch_profile(sources: &mut Sources, person: &str, profile: &MemberProfile, o
     row["display_name_ct"] = json!(profile.display_name_ct);
     row["avatar_hash"] = json!(profile.avatar_hash);
     row["bio_ct"] = json!(profile.bio_ct);
+    set_newer_field(row, "status_ct", &profile.status_ct);
+    set_newer_field(row, "local_time_ct", &profile.local_time_ct);
+    set_newer_field(row, "banner_ct", &profile.banner_ct);
     row["hide_offline"] = json!(profile.hide_offline);
     row["avatar_initialized"] = json!(profile.avatar_initialized);
     row["voice_muted"] = json!(profile.voice_muted);
@@ -387,6 +436,14 @@ fn patch_profile(sources: &mut Sources, person: &str, profile: &MemberProfile, o
         sources.me["hide_offline"] = json!(profile.hide_offline);
     }
     true
+}
+
+/// Write a field that older servers don't store only where this server does: a null key
+/// would tell the next rebuild that it does, and the app would publish forever (#776).
+fn set_newer_field(row: &mut Value, key: &str, value: &Option<String>) {
+    if value.is_some() || row.get(key).is_some() {
+        row[key] = json!(value);
+    }
 }
 
 fn member_row<'a>(members: &'a mut Value, person: &str) -> Option<&'a mut Value> {
@@ -830,6 +887,12 @@ fn build(
             presence: serde_json::from_value(row["presence"].clone()).unwrap_or_default(),
             hide_offline: row["hide_offline"].as_bool().unwrap_or_default(),
             bio: received_bio(text(Metadata::Bio, &person, row["bio_ct"].as_str())),
+            status: bytes(Metadata::Status, &person, row["status_ct"].as_str())
+                .and_then(|clear| crate::profile::CustomStatus::received(&clear)),
+            local_time: bytes(Metadata::LocalTime, &person, row["local_time_ct"].as_str())
+                .and_then(|clear| crate::profile::received_offset(&clear)),
+            banner: bytes(Metadata::Banner, &person, row["banner_ct"].as_str())
+                .and_then(|clear| crate::banner::Banner::received(&clear)),
             voice_muted: row["voice_muted"].as_bool().unwrap_or_default(),
             timeout_until: row["timeout_until"].as_i64(),
         });
@@ -909,6 +972,12 @@ fn build(
         ),
         my_name_hidden,
         bios: (members.as_array().into_iter().flatten()).any(|row| row.get("bio_ct").is_some()),
+        statuses: (members.as_array().into_iter().flatten())
+            .any(|row| row.get("status_ct").is_some()),
+        local_times: (members.as_array().into_iter().flatten())
+            .any(|row| row.get("local_time_ct").is_some()),
+        banners: (members.as_array().into_iter().flatten())
+            .any(|row| row.get("banner_ct").is_some()),
         me: *client.identity.certificate.person_id(),
         perms,
         categories,
@@ -1006,31 +1075,66 @@ fn known_pictures(
     Ok((pictures, missing, keys))
 }
 
-/// Load pictures from the encrypted disk cache, or else fetch and decode them, at most
-/// [`super::PARALLEL`] at a time so a slow one doesn't hold up the rest. New ones are
-/// cached, and the cache drops what isn't in `keys`. Those that fail are left out and
-/// tried again next load.
-async fn fetch_pictures(
+/// What the pictures step loaded beside the serve loop, for [`open_pictures`]: those
+/// from the disk cache, and the sealed ones fetched.
+pub(super) struct FoundPictures {
+    cached: Pictures,
+    fetched: Vec<(Missing, String)>,
+}
+
+/// Pictures decoded beside the serve loop, for [`finish_pictures`]; `new` came from the
+/// server, the rest from the disk cache.
+pub(super) struct Decoded {
+    pictures: Pictures,
+    new: HashSet<[u8; 32]>,
+}
+
+/// Start loading the pictures the last directory went without, as work for a task of its
+/// own; [`open_pictures`] and [`finish_pictures`] then show them. Only tried once per
+/// load: what fails waits for the next one. Also runs with none missing, so the disk
+/// cache drops pictures the directory no longer lists.
+pub(super) fn start_pictures(
     client: &KeyClient<'_>,
+    state: &mut State,
+) -> Result<Option<impl Future<Output = Result<FoundPictures>> + Send + 'static>> {
+    state.pictures_pending = false;
+    let Some(sources) = &state.raw else {
+        return Ok(None);
+    };
+    let (_, missing, _) = known_pictures(
+        client.space().id,
+        &sources.members,
+        &sources.space,
+        &sources.emoji,
+        &state.pictures,
+    )?;
+    let store = state.cache.clone().expect("started server");
+    let files = client.file_client();
+    Ok(Some(find_pictures(files, missing, store)))
+}
+
+/// Load pictures from the encrypted disk cache, or else fetch them, at most
+/// [`super::PARALLEL`] at a time so a slow one doesn't hold up the rest.
+async fn find_pictures(
+    files: FileClient,
     mut missing: Vec<Missing>,
     store: Arc<Store>,
-    keys: HashSet<[u8; 32]>,
-) -> Result<Pictures> {
+) -> Result<FoundPictures> {
     // Disk reads and decoding block, so they run off the two network workers.
-    let disk = store.clone();
-    let (mut pictures, missing) = tokio::task::spawn_blocking(move || {
+    let (cached, missing) = tokio::task::spawn_blocking(move || {
         let mut cached = HashMap::new();
         missing.retain(|m| {
-            let found = disk.picture(&m.key).and_then(|bytes| picture(&bytes));
+            let found = store.picture(&m.key).and_then(|bytes| picture(&bytes));
             found.map(|found| cached.insert(m.key, found)).is_none()
         });
         (cached, missing)
     })
     .await?;
+    let files = &files;
     let replies = super::bounded(
         (missing.into_iter())
             .map(|picture| async move {
-                let reply = get(client, &picture.path).await;
+                let reply = files.get_json::<Value>(&picture.path).await;
                 (picture, reply)
             })
             .collect(),
@@ -1049,61 +1153,86 @@ async fn fetch_pictures(
             }
         }
     }
-    let mut new = Vec::new();
-    // Decrypted and decoded here, off the UI.
-    tokio::task::block_in_place(|| {
-        for (missing, ct) in fetched {
-            let bytes = match client.decrypt_metadata(missing.kind, &missing.id, &ct) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    tracing::warn!(error = %format_args!("{error:#}"), "picture could not be decrypted");
-                    continue;
-                }
-            };
-            if let Some(picture) = picture(&bytes) {
-                new.push((missing.key, picture.bytes.clone()));
-                pictures.insert(missing.key, picture);
-            }
-        }
-    });
-    tokio::task::spawn_blocking(move || store.save_pictures(&new, &keys)).await?;
-    Ok(pictures)
+    Ok(FoundPictures { cached, fetched })
 }
 
-/// Load the pictures the last directory went without, then show it again with them. Only
-/// tried once per load: what fails waits for the next one. Also runs with none missing,
-/// so the disk cache drops pictures the directory no longer lists.
-pub(super) async fn fill_pictures(
+/// Decrypt what [`start_pictures`] fetched, which needs the keys but is quick, and decode
+/// it in a task of its own.
+pub(super) fn open_pictures(
+    client: &KeyClient<'_>,
+    found: FoundPictures,
+) -> impl Future<Output = Result<Decoded>> + Send + 'static {
+    let FoundPictures { cached, fetched } = found;
+    let opened: Vec<_> = (fetched.into_iter())
+        .filter_map(|(missing, ct)| {
+            match client.decrypt_metadata(missing.kind, &missing.id, &ct) {
+                Ok(bytes) => Some((missing.key, bytes)),
+                Err(error) => {
+                    tracing::warn!(error = %format_args!("{error:#}"), "picture could not be decrypted");
+                    None
+                }
+            }
+        })
+        .collect();
+    async move {
+        Ok(tokio::task::spawn_blocking(move || {
+            let mut pictures = cached;
+            let mut new = HashSet::new();
+            for (key, bytes) in opened {
+                if let Some(picture) = picture(&bytes) {
+                    pictures.insert(key, picture);
+                    new.insert(key);
+                }
+            }
+            Decoded { pictures, new }
+        })
+        .await?)
+    }
+}
+
+/// Show the directory again with the pictures it still lists, and return the disk cache
+/// update for a task of its own: the new pictures saved, and what isn't listed dropped.
+/// A newer directory keeps what it lists too; its own pictures step loads only the rest.
+pub(super) async fn finish_pictures(
     ctx: &Ctx,
     url: &Url,
     client: &mut KeyClient<'_>,
     state: &mut State,
-) -> Result<()> {
-    state.pictures_pending = false;
+    decoded: Decoded,
+) -> Result<Option<impl Future<Output = Result<()>> + Send + 'static>> {
     let Some(sources) = &state.raw else {
-        return Ok(());
+        return Ok(None);
     };
-    let (_, missing, keys) = known_pictures(
+    let (_, _, keys) = known_pictures(
         client.space().id,
         &sources.members,
         &sources.space,
         &sources.emoji,
         &state.pictures,
     )?;
+    let Decoded { mut pictures, new } = decoded;
+    pictures.retain(|key, _| keys.contains(key));
+    let new: Vec<_> = (pictures.iter())
+        .filter(|(key, _)| new.contains(*key))
+        .map(|(key, picture)| (*key, picture.bytes.clone()))
+        .collect();
     let store = state.cache.clone().expect("started server");
-    let fetched = fetch_pictures(client, missing, store, keys).await?;
-    if fetched.is_empty() {
-        return Ok(());
-    }
-    state.pictures.extend(fetched);
-    let Some(sources) = state.raw.take() else {
-        return Ok(());
+    let save = async move {
+        tokio::task::spawn_blocking(move || store.save_pictures(&new, &keys)).await?;
+        Ok(())
     };
-    let calendar = state.last.as_ref().and_then(|dir| dir.calendar.clone());
-    let lockdown = state.last.as_ref().and_then(|dir| dir.lockdown.clone());
-    rebuild(ctx, url, client, state, sources, calendar, lockdown).await?;
-    state.pictures_pending = false;
-    Ok(())
+    if !pictures.is_empty() {
+        state.pictures.extend(pictures);
+        if let Some(sources) = state.raw.take() {
+            let calendar = state.last.as_ref().and_then(|dir| dir.calendar.clone());
+            let lockdown = state.last.as_ref().and_then(|dir| dir.lockdown.clone());
+            // Showing them again isn't a new directory: a pictures step still due stays due.
+            let pending = state.pictures_pending;
+            rebuild(ctx, url, client, state, sources, calendar, lockdown).await?;
+            state.pictures_pending = pending;
+        }
+    }
+    Ok(Some(save))
 }
 
 /// A decoded frame as an image and how long it shows, in ms.
@@ -1252,7 +1381,7 @@ mod tests {
     fn a_profile_notice_updates_only_that_member() {
         let row = |id: &str, name: &str| {
             json!({"person_id": id, "presence": "online", "display_name_ct": name,
-                "avatar_hash": "h1", "avatar_initialized": true, "bio_ct": null,
+                "avatar_hash": "h1", "avatar_initialized": true, "bio_ct": null, "status_ct": null, "local_time_ct": null, "banner_ct": null,
                 "role_ids": ["member"], "hide_offline": false})
         };
         let mut sources = Sources {
@@ -1270,6 +1399,9 @@ mod tests {
             display_name_ct: Some("new".into()),
             avatar_hash: Some("h1".into()),
             bio_ct: Some("bio".into()),
+            status_ct: None,
+            local_time_ct: None,
+            banner_ct: None,
             hide_offline: true,
             avatar_initialized: true,
             voice_muted: true,
@@ -1291,6 +1423,47 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_notice_from_an_older_server_adds_no_newer_fields() {
+        let old = json!({"person_id": "a", "presence": "online", "display_name_ct": "a",
+            "avatar_hash": null, "avatar_initialized": true, "bio_ct": null,
+            "role_ids": ["member"], "hide_offline": false});
+        let mut sources = Sources {
+            catalog: Catalog {
+                channels: Vec::new(),
+                categories: Vec::new(),
+            },
+            members: json!([old]),
+            me: json!({"hide_offline": false, "role_ids": ["member"]}),
+            roles: Value::Null,
+            space: Value::Null,
+            emoji: Value::Null,
+        };
+        let mut profile = MemberProfile {
+            display_name_ct: Some("a".into()),
+            avatar_hash: None,
+            bio_ct: None,
+            status_ct: None,
+            local_time_ct: None,
+            banner_ct: None,
+            hide_offline: false,
+            avatar_initialized: true,
+            voice_muted: false,
+            timeout_until: None,
+        };
+        assert!(patch_profile(&mut sources, "a", &profile, false));
+        assert!(sources.members[0].get("status_ct").is_none());
+        assert!(sources.members[0].get("local_time_ct").is_none());
+        assert!(sources.members[0].get("banner_ct").is_none());
+        // A server that sends the field stores it, and clearing it keeps the key.
+        profile.status_ct = Some("ct".into());
+        assert!(patch_profile(&mut sources, "a", &profile, false));
+        assert_eq!(sources.members[0]["status_ct"], "ct");
+        profile.status_ct = None;
+        assert!(patch_profile(&mut sources, "a", &profile, false));
+        assert!(sources.members[0]["status_ct"].is_null());
+    }
+
+    #[test]
     fn only_a_role_with_the_flag_manages_channels() {
         let roles = json!({"roles": [
             {"id": "member", "permissions": ["invite"]},
@@ -1302,6 +1475,40 @@ mod tests {
             &roles
         ));
         assert!(!manages_channels(&Value::Null, &roles));
+    }
+
+    #[test]
+    fn a_denied_channel_leaves_what_the_next_rebuild_starts_from() {
+        let channel = |id: u8| WireChannel {
+            id: [id; 32],
+            kind: "text".into(),
+            category_id: None,
+            position: 0,
+            name_ct: None,
+            topic_ct: None,
+            peer: None,
+            audio_kbps: None,
+            member_limit: None,
+            focus_until: None,
+            slow_mode_secs: None,
+            nsfw: false,
+            flags: Vec::new(),
+        };
+        let mut sources = Sources {
+            catalog: Catalog {
+                channels: vec![channel(1), channel(2)],
+                categories: Vec::new(),
+            },
+            members: Value::Null,
+            me: Value::Null,
+            roles: Value::Null,
+            space: Value::Null,
+            emoji: Value::Null,
+        };
+        // A picture that finishes later rebuilds from these: the denied one stays out.
+        sources.discard_channels(&HashSet::from([[2; 32]]));
+        let left: Vec<_> = sources.catalog.channels.iter().map(|c| c.id).collect();
+        assert_eq!(left, [[1; 32]]);
     }
 
     #[test]
@@ -1387,6 +1594,9 @@ mod tests {
             presence: Default::default(),
             hide_offline: false,
             bio: None,
+            status: None,
+            local_time: None,
+            banner: None,
             voice_muted: false,
             timeout_until: None,
         }

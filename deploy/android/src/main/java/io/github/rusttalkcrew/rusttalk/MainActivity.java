@@ -45,6 +45,7 @@ import android.view.inputmethod.EditorInfo;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.core.content.FileProvider;
 import com.google.androidgamesdk.GameActivity;
 
 /**
@@ -58,6 +59,7 @@ public class MainActivity extends GameActivity {
     private static final int MICROPHONE = 1;
     private static final int CAMERA = 2;
     private static final int NOTIFICATIONS = 3;
+    private static final int PHOTO = 4;
     private volatile boolean voiceReady;
     private volatile int permission;
     private boolean communicationMode;
@@ -154,6 +156,8 @@ public class MainActivity extends GameActivity {
             Log.e("RustTalk", "Setting TMPDIR failed", error);
         }
         super.onCreate(state);
+        // A photo left from before the app last stopped may still hold its location.
+        forgetPhotos();
         voiceReady = initializeVoice(getApplicationContext());
         if (!voiceReady) Log.e("RustTalk", "WebRTC initialization failed; voice disabled");
         getOnBackPressedDispatcher().addCallback(this, back);
@@ -178,6 +182,10 @@ public class MainActivity extends GameActivity {
             cameraGrant = grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED ? 1 : -1;
         if (code == MICROPHONE)
             permission = grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED ? 1 : -1;
+        if (code == PHOTO) {
+            if (grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) openCamera();
+            else pickDone();
+        }
     }
 
     private volatile int cameraGrant;
@@ -419,14 +427,79 @@ public class MainActivity extends GameActivity {
         });
     }
 
+    /**
+     * Takes a photo with the camera app for an upload (android.rs, take_photo),
+     * answered like pick. The camera app writes it through the FileProvider
+     * (res/xml/photo_paths.xml) into cache/camera, emptied each time. The manifest
+     * declares CAMERA for calls, so the capture intent needs it granted first.
+     */
+    private File photo;
+
+    private final ActivityResultLauncher<Uri> photoTaker = registerForActivityResult(
+            new ActivityResultContracts.TakePicture(), taken -> {
+                synchronized (picked) {
+                    picked.clear();
+                    // Some camera apps report success without writing the file.
+                    if (Boolean.TRUE.equals(taken) && photo != null && photo.length() > 0)
+                        picked.add(photoUri(photo));
+                    else
+                        forgetPhotos();
+                }
+                pickDone();
+            });
+
+    public void takePhoto() {
+        runOnUiThread(() -> {
+            synchronized (picked) { picked.clear(); }
+            if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+                openCamera();
+            else
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, PHOTO);
+        });
+    }
+
+    private Uri photoUri(File file) {
+        return FileProvider.getUriForFile(this, getPackageName() + ".photos", file);
+    }
+
+    /** Deletes the camera's photos: kept only until copied for the app. */
+    private void forgetPhotos() {
+        File[] photos = new File(getCacheDir(), "camera").listFiles();
+        if (photos != null) for (File file : photos) file.delete();
+    }
+
+    private void openCamera() {
+        try {
+            forgetPhotos();
+            File folder = new File(getCacheDir(), "camera");
+            if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("No camera folder");
+            photo = new File(folder, "photo.jpg");
+            photoTaker.launch(photoUri(photo));
+        } catch (IOException | IllegalArgumentException | ActivityNotFoundException | SecurityException error) {
+            // SecurityException: the camera permission was taken back meanwhile.
+            Log.e("RustTalk", "No camera app", error);
+            forgetPhotos();
+            pickDone();
+        }
+    }
+
     public int pickedCount() {
         synchronized (picked) { return picked.size(); }
     }
 
     // Copies picked file `index` into `folder` under its own name; returns that name.
+    // A taken photo is deleted once copied, or once copying it failed.
     public String copyPicked(int index, String folder) throws IOException {
         Uri uri;
         synchronized (picked) { uri = picked.get(index); }
+        try {
+            return copyPicked(uri, folder);
+        } finally {
+            if (photo != null && uri.equals(photoUri(photo))) forgetPhotos();
+        }
+    }
+
+    private String copyPicked(Uri uri, String folder) throws IOException {
         ContentResolver resolver = getContentResolver();
         String name = null;
         try (Cursor cursor = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {

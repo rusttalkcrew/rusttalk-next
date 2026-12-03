@@ -263,6 +263,40 @@ struct Page {
     limit: u32,
 }
 
+async fn page(
+    request: reqwest::RequestBuilder,
+    before: Option<&[u8; 32]>,
+    limit: u32,
+) -> Result<Vec<MessageRecord>> {
+    Ok(request
+        .query(&Page {
+            before: before.map(|id| encode(id)),
+            limit,
+        })
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
+impl super::FileClient {
+    /// `KeyClient::message_page`, for a task of its own. The records still need opening.
+    pub async fn message_page(
+        &self,
+        channel: &[u8; 32],
+        before: Option<&[u8; 32]>,
+        limit: u32,
+    ) -> Result<Vec<MessageRecord>> {
+        page(
+            self.request(Method::GET, &message_path(channel)),
+            before,
+            limit,
+        )
+        .await
+    }
+}
+
 impl KeyClient<'_> {
     /// Fetch readable channels and categories, with names still encrypted.
     pub async fn catalog(&self) -> Result<Catalog> {
@@ -336,17 +370,12 @@ impl KeyClient<'_> {
         before: Option<&[u8; 32]>,
         limit: u32,
     ) -> Result<Vec<MessageRecord>> {
-        Ok(self
-            .request(Method::GET, &message_path(channel))
-            .query(&Page {
-                before: before.map(|id| encode(id)),
-                limit,
-            })
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        page(
+            self.request(Method::GET, &message_path(channel)),
+            before,
+            limit,
+        )
+        .await
     }
 
     /// Fetch a single ciphertext record, for example after a message-created event.
@@ -567,21 +596,30 @@ impl KeyClient<'_> {
             .and_then(|opened| opened.edits.get(id))
             .cloned()
             .unwrap_or_default();
-        for edit in edits {
-            let reply = self
-                .request(Method::DELETE, &record_path(channel, &edit))
-                .send()
-                .await?;
-            // Another client or retention may already have removed the edit.
-            if reply.status() != StatusCode::NOT_FOUND {
-                super::RateLimited::check(reply)?;
-            }
+        // A few edits at a time, well inside the server's burst of deletes, then the
+        // original, so a failed edit delete leaves it shown.
+        for edits in edits.chunks(DELETES_AT_ONCE) {
+            let deletes = edits
+                .iter()
+                .map(|edit| self.delete_record(channel, edit, true));
+            futures_util::future::try_join_all(deletes).await?;
         }
-        super::RateLimited::check(
-            self.request(Method::DELETE, &record_path(channel, id))
-                .send()
-                .await?,
-        )?;
+        self.delete_record(channel, id, false).await
+    }
+
+    /// Delete one record, waiting when asked to slow down. `missing_ok` counts one
+    /// already gone (another client, retention or an earlier try removed it).
+    async fn delete_record(
+        &self,
+        channel: &[u8; 32],
+        id: &[u8; 32],
+        missing_ok: bool,
+    ) -> Result<()> {
+        let path = record_path(channel, id);
+        let reply = slowed_down(|| self.request(Method::DELETE, &path).send()).await?;
+        if !(missing_ok && reply.status() == StatusCode::NOT_FOUND) {
+            super::RateLimited::check(reply)?;
+        }
         Ok(())
     }
 
@@ -858,6 +896,32 @@ fn authorize_edit(
     }
 }
 
+/// Edit records deleted at once; the standard limit allows a burst of ten deletes.
+const DELETES_AT_ONCE: usize = 4;
+/// Asked to slow down: wait as asked, this many times and this long at most.
+const SLOW_DOWN_TRIES: u32 = 5;
+const SLOW_DOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Send a request again after a 429 once its `Retry-After` has passed, a few times;
+/// the last answer is returned as it is.
+async fn slowed_down<F, Fut>(mut send: F) -> reqwest::Result<reqwest::Response>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+{
+    let mut tries = 0;
+    loop {
+        let response = send().await?;
+        match super::RateLimited::from_response(&response) {
+            Some(super::RateLimited(wait)) if tries < SLOW_DOWN_TRIES && wait <= SLOW_DOWN_WAIT => {
+                tries += 1;
+                tokio::time::sleep(wait).await;
+            }
+            _ => return Ok(response),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1038,5 +1102,36 @@ mod tests {
             authorize_edit(&[2; 32], &[2; 32], &edit),
             Err(MessageError::EditAuthor)
         );
+    }
+
+    /// A 429 waits its Retry-After and tries again; only a few times, then it gives the
+    /// 429 back.
+    #[tokio::test(start_paused = true)]
+    async fn a_slowed_down_delete_waits_and_tries_again() {
+        let reply = |status: u16| {
+            let reply = http::Response::builder().status(status);
+            let reply = reply.header("retry-after", "2").body(Vec::<u8>::new());
+            Ok(reqwest::Response::from(reply.unwrap()))
+        };
+        let calls = std::cell::Cell::new(0);
+        let start = tokio::time::Instant::now();
+        let done = slowed_down(|| {
+            calls.set(calls.get() + 1);
+            std::future::ready(reply(if calls.get() < 3 { 429 } else { 204 }))
+        });
+        assert_eq!(done.await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(calls.get(), 3);
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(4));
+
+        calls.set(0);
+        let limited = slowed_down(|| {
+            calls.set(calls.get() + 1);
+            std::future::ready(reply(429))
+        });
+        assert_eq!(
+            limited.await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(calls.get(), SLOW_DOWN_TRIES + 1);
     }
 }

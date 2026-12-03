@@ -89,6 +89,9 @@ pub struct Stage {
     pub whole: bool,
     /// When full screen shows its controls.
     chrome: Chrome,
+    /// Something on the stage can be presented, as of its last frame; for its
+    /// buttons in the channel's header (`stage_tools`).
+    presentable: bool,
 }
 
 /// Seconds the full-screen controls stay after the pointer last moved.
@@ -633,6 +636,86 @@ fn entries<'p>(
     diagrams
 }
 
+/// The stage's buttons, laid out right to left: full screen (in the call), present
+/// a share, and only video. In the channel's header, or over the stage full screen.
+pub fn stage_tools(
+    ui: &mut Ui,
+    stage: &mut Stage,
+    video_only: &mut bool,
+    joined: bool,
+    size: Vec2,
+) {
+    ui.spacing_mut().item_spacing.x = 4.0;
+    let on = Look::On(ui::accent(ui).base);
+    if joined {
+        let (tip, look) = if stage.whole {
+            (t!("call.exit_full_screen"), on)
+        } else {
+            (t!("call.full_screen"), Look::Plain)
+        };
+        if ui::icon_button(ui, "⛶", tip, look, size).clicked() {
+            stage.whole ^= true;
+        }
+    }
+    let (tip, look) = if stage.presenting {
+        (t!("call.leave_presentation"), on)
+    } else {
+        (t!("call.presentation_mode"), Look::Plain)
+    };
+    let present = ui.add_enabled_ui(joined && stage.presentable, |ui| {
+        ui::icon_button(ui, "🖥", tip, look, size)
+    });
+    let present = present
+        .inner
+        .on_disabled_hover_text(t!("call.presentation_help"));
+    if present.clicked() {
+        stage.presenting ^= true;
+        stage.focus = None;
+    }
+    let (tip, look) = if *video_only {
+        (t!("call.show_everyone"), on)
+    } else {
+        (t!("call.show_only_video"), Look::Plain)
+    };
+    if ui::icon_button(ui, "📷", tip, look, size).clicked() {
+        *video_only ^= true;
+    }
+}
+
+/// `stage_tools` as one menu, for a header too narrow for all its buttons.
+pub fn stage_tools_menu(
+    ui: &mut Ui,
+    stage: &mut Stage,
+    video_only: &mut bool,
+    joined: bool,
+    size: Vec2,
+) {
+    let button = ui::icon_button(ui, "…", t!("call.more"), Look::Ghost, size);
+    ui::menu_below(&button, |m| {
+        if joined {
+            let label = if stage.whole {
+                t!("call.exit_full_screen")
+            } else {
+                t!("call.full_screen")
+            };
+            if m.item("⛶", label).clicked() {
+                stage.whole ^= true;
+            }
+        }
+        let presenting = ui::Item::new("🖥", t!("call.presentation_mode"))
+            .checked(stage.presenting)
+            .enabled(joined && stage.presentable);
+        if m.add(presenting).clicked() {
+            stage.presenting ^= true;
+            stage.focus = None;
+        }
+        let video = ui::Item::new("📷", t!("call.show_only_video")).checked(*video_only);
+        if m.add(video).clicked() {
+            *video_only ^= true;
+        }
+    });
+}
+
 /// The stage for a voice channel, filling `ui`: tiles, bubbles, its toolbar and,
 /// before joining, t!("call.join_voice").
 pub fn stage(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) {
@@ -669,57 +752,28 @@ pub fn stage(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) {
     {
         stage.whole = false;
     }
-    // The toolbar, top right; full screen only while in this call.
-    let tools = if joined { 3.0 } else { 2.0 };
-    let bar = Rect::from_min_size(
-        pos2(
-            rect.right() - GAP - tools * (TOOL.x + 4.0) + 4.0,
-            rect.top() + GAP,
-        ),
-        vec2(tools * (TOOL.x + 4.0) - 4.0, TOOL.y),
-    );
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(bar)
-            .layout(Layout::right_to_left(Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let on = Look::On(ui::accent(ui).base);
-            if joined {
-                let (tip, look) = if stage.whole {
-                    (t!("call.exit_full_screen"), on)
-                } else {
-                    (t!("call.full_screen"), Look::Plain)
-                };
-                if ui::icon_button(ui, "⛶", tip, look, TOOL).clicked() {
-                    stage.whole ^= true;
-                }
-            }
-            let (tip, look) = if stage.presenting {
-                (t!("call.leave_presentation"), on)
-            } else {
-                (t!("call.presentation_mode"), Look::Plain)
-            };
-            let present = ui.add_enabled_ui(joined && presentable.is_some(), |ui| {
-                ui::icon_button(ui, "🖥", tip, look, TOOL)
-            });
-            let present = present
-                .inner
-                .on_disabled_hover_text(t!("call.presentation_help"));
-            if present.clicked() {
-                stage.presenting ^= true;
-                stage.focus = None;
-            }
-            let (tip, look) = if *video_only {
-                (t!("call.show_everyone"), on)
-            } else {
-                (t!("call.show_only_video"), Look::Plain)
-            };
-            if ui::icon_button(ui, "📷", tip, look, TOOL).clicked() {
-                *video_only ^= true;
-            }
-        },
-    );
+    stage.presentable = presentable.is_some();
+    // The toolbar, top right, only full screen: else it sits in the channel's
+    // header (`stage_tools`), so the call gets the room.
+    let bar = if stage.whole {
+        let count = if joined { 3.0 } else { 2.0 };
+        let bar = Rect::from_min_size(
+            pos2(
+                rect.right() - GAP - count * (TOOL.x + 4.0) + 4.0,
+                rect.top() + GAP,
+            ),
+            vec2(count * (TOOL.x + 4.0) - 4.0, TOOL.y),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(bar)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| stage_tools(ui, stage, video_only, joined, TOOL),
+        );
+        bar
+    } else {
+        Rect::from_min_size(rect.min, vec2(rect.width(), 0.0))
+    };
 
     let shown: Vec<&Entry> = all
         .iter()
@@ -847,6 +901,7 @@ pub fn stage(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) {
             focused,
             remote,
             typing,
+            covered,
         };
         let overlay = Overlay::new(&entry.tile, split.show_fps, split.nerd_stats, stats);
         let tools = (&mut *control, &mut *terms, &mut *diagrams);
@@ -940,6 +995,8 @@ struct TileState {
     remote: Option<bool>,
     /// Typing in this terminal we watch.
     typing: Typing,
+    /// A menu, card or dialog is open over the stage: a click closes it, nothing more.
+    covered: bool,
 }
 
 /// One tile: picture or video, speaking outline, name and badges, and its actions
@@ -1024,6 +1081,10 @@ fn tile(
         _ => None,
     };
     let controlling = state.remote == Some(true);
+    // A click on the tile's own buttons (even a disabled one) is not a click on the tile.
+    let bar = ui.data(|data| data.get_temp::<Rect>(tools_id(&entry.tile)));
+    let on_bar =
+        (bar.zip(response.interact_pointer_pos())).is_some_and(|(bar, at)| bar.contains(at));
     if controlling {
         // Clicks and keys here go to the shared screen, not to the stage.
         let label = t!("call.control_name", name = entry.name);
@@ -1040,7 +1101,9 @@ fn tile(
     } else if state.spotlight && !state.big {
         let label = t!("call.focus_name", name = entry.name);
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
-        if response.clicked() && !reveal {
+        // A double click's second click may land on someone who moved into place.
+        if response.clicked() && !response.double_clicked() && !reveal && !on_bar && !state.covered
+        {
             acts.push(Act::Focus(entry.tile.clone()));
         }
     } else if let Some(screen) = watch_click {
@@ -1068,7 +1131,24 @@ fn tile(
         };
         response.widget_info(|| WidgetInfo::labeled(role, true, &entry.name));
     }
-    if response.double_clicked() && !controlling {
+    // A person's or a watched screen's tile: one click focuses it, or lets go (a tap
+    // shows its buttons first; the strip's own click already focuses, and a click on
+    // a screen not watched yet watches it). A terminal or diagram takes its clicks
+    // itself: it focuses on a double click.
+    let toggle = match entry.tile {
+        Tile::Person(_) | Tile::Screen(_) | Tile::Preview => {
+            // Not a double click's second click, which would let go right away.
+            response.clicked()
+                && !response.double_clicked()
+                && !on_bar
+                && !reveal
+                && !state.covered
+                && !(state.spotlight && !state.big)
+                && watch_click.is_none()
+        }
+        Tile::Terminal(_) | Tile::Diagram(_) => response.double_clicked(),
+    };
+    if toggle && !controlling {
         acts.push(if state.focused {
             Act::Unfocus
         } else {
@@ -1086,17 +1166,17 @@ fn tile(
             video: (others && entry.peer.camera.is_some()).then_some(entry.video),
             moderate: true,
         };
-        // In the strip a click focuses the tile, so only the menu is there.
-        let picked = if !entry.peer.screens.is_empty() || reveal || (state.spotlight && !state.big)
-        {
-            ui::context_menu(&response, |m| {
-                screen_choices(m, entry, acts);
-                target.menu(m)
-            })
-            .flatten()
-        } else {
-            person::interact(ui, &response, &target, true)
-        };
+        // A click focuses the tile, so the card opens from the menu's Profile item.
+        let mut card = false;
+        let picked = ui::context_menu(&response, |m| {
+            screen_choices(m, entry, acts);
+            if m.item("👤", t!("person.profile")).clicked() {
+                card = true;
+            }
+            target.menu(m)
+        })
+        .flatten();
+        let picked = picked.or(person::card_at_pointer(ui, &response, &target, card));
         if let Some(picked) = picked {
             acts.push(Act::Person(person, picked));
         }
@@ -1697,6 +1777,11 @@ fn stream_badge(ui: &Ui, tile: Rect, entry: &Tile, viewers: Option<usize>) -> Re
     spot
 }
 
+/// Where a tile's buttons were last drawn (`tools`).
+fn tools_id(tile: &Tile) -> UiId {
+    UiId::unique(("tile tools", tile))
+}
+
 /// The hover buttons at the top right of a tile: focus, minimize, full screen,
 /// stop watching and volume, as many as fit.
 fn tools(
@@ -1708,6 +1793,7 @@ fn tools(
     acts: &mut Vec<Act>,
     tapped: bool,
 ) {
+    ui.data_mut(|data| data.remove::<Rect>(tools_id(&entry.tile)));
     let person = entry.peer.person;
     let is_person = matches!(entry.tile, Tile::Person(_));
     // Kept while the volume menu is open, which the pointer leaves the tile for.
@@ -1749,6 +1835,8 @@ fn tools(
         pos2(rect.right() - GAP - width, rect.top() + GAP),
         vec2(width, tool.y),
     );
+    // Clicks here are the buttons', even a disabled one's: never the tile's focus.
+    ui.data_mut(|data| data.insert_temp(tools_id(&entry.tile), bar));
     let mut child = ui.new_child(
         UiBuilder::new()
             .max_rect(bar)
@@ -2266,6 +2354,7 @@ pub fn full_view(ui: &mut Ui, home: &mut Home) {
             _ => None,
         },
         typing,
+        covered,
     };
     let sharer = |entry: &Entry| {
         (!entry.peer.unknown).then(|| Person {

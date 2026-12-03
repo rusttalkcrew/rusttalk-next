@@ -77,3 +77,32 @@ fn join_page_refuses_an_invite_or_link_as_a_name() {
     assert!(h.query_by_label(t!("names.no_links")).is_none());
     assert!(join_enabled(&h));
 }
+
+#[test]
+fn a_filled_invite_field_shares_no_text_with_the_keyboard() {
+    let (mut fixture, _sent) = files_harness(true);
+    let mut home = fixture.state_mut().take().unwrap();
+    home.join = Join::Idle(None);
+    home.invite = "rusttalk://example.test/i/AAAAAAAA#BBBBBBBB.k~CCCCCCCC".into();
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(390.0, 844.0))
+        .with_context_setup(ui::install)
+        .build_ui_state(
+            |ui, home: &mut Home| {
+                CentralPanel::default().show(ui, |ui| join(ui, home));
+            },
+            home,
+        );
+    h.run_steps(2);
+    // Tapping into the filled field, as after a paste or coming back to it.
+    h.get(by().role(egui::accesskit::Role::TextInput)).click();
+    h.run_steps(2);
+    let field = h
+        .ctx
+        .memory(|memory| memory.focused())
+        .expect("focused field");
+    let cursor = crate::keyboard::cursor(&h.ctx, field).unwrap();
+    let mut bridge = crate::keyboard::Bridge::default();
+    crate::keyboard::start(&h.ctx, &mut bridge, field, cursor, false);
+    assert!(bridge.buffer().text.is_empty());
+}

@@ -72,6 +72,9 @@ fn window() -> (Harness<'static, Option<Home>>, UnboundedReceiver<Command>) {
         presence: Presence::Online,
         hide_offline: false,
         bio: None,
+        status: None,
+        local_time: None,
+        banner: None,
         voice_muted: false,
         timeout_until: None,
     }]

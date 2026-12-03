@@ -1,4 +1,4 @@
-//! This person's name and bio (#201): one default name for every server, which a
+//! This person's name, bio (#201), custom status (#774), local time (#779) and banner (#782): one default name for every server, which a
 //! server can override with a name of its own, and one bio. The default, the bio and
 //! which servers have their own name sync to the person's other devices. Each device
 //! also keeps the servers it still has to tell about a change made there, like
@@ -25,6 +25,11 @@ pub const BIO_LINES: usize = 8;
 pub struct Pending {
     pub name: BTreeMap<String, String>,
     pub bio: BTreeMap<String, String>,
+    pub status: BTreeMap<String, CustomStatus>,
+    /// The offset to publish there, `None` to clear it.
+    pub local_time: BTreeMap<String, Option<i16>>,
+    /// The banner to store there, `None` for the default from my key.
+    pub banner: BTreeMap<String, Option<crate::banner::Banner>>,
 }
 
 /// `text` cut to the bio's line and character caps, as the editor keeps it.
@@ -52,6 +57,111 @@ pub fn received_name(name: Option<String>) -> Option<String> {
 /// The bio as it is saved.
 pub fn clean_bio(text: &str) -> String {
     fit_bio(text.trim()).trim_end().to_owned()
+}
+
+/// Why `text` can't be a status, if it can't: like names, everyone sees it, so no links.
+pub fn status_problem(text: &str) -> Option<String> {
+    rusttalk_core::names::contains_link(text).then(|| t!("custom_status.no_links").into())
+}
+
+/// A custom status is at most this many characters, emoji included.
+pub const STATUS_CHARS: usize = 80;
+
+/// A custom status (#774): one line and, optionally, when it clears (unix seconds).
+/// Sealed as `Metadata::Status`. An empty text is no status; it syncs as such, so
+/// clearing on one device clears on the others too.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomStatus {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+}
+
+impl CustomStatus {
+    /// `text` as saved: its first line, trimmed and cut to [`STATUS_CHARS`].
+    pub fn new(text: &str, until: Option<i64>) -> Self {
+        let line = text.lines().next().unwrap_or_default().trim();
+        let text = line.chars().take(STATUS_CHARS).collect::<String>();
+        let text = text.trim_end().to_owned();
+        let until = until.filter(|_| !text.is_empty());
+        Self { text, until }
+    }
+
+    /// The status to show at `now` (unix seconds): none once empty or cleared.
+    pub fn live(&self, now: i64) -> Option<&Self> {
+        (!self.text.is_empty() && self.until.is_none_or(|until| until > now)).then_some(self)
+    }
+
+    /// What is sealed and sent; `None` clears it on the server.
+    pub fn sealed_text(&self) -> Option<Vec<u8>> {
+        (!self.text.is_empty()).then(|| serde_json::to_vec(self).unwrap_or_default())
+    }
+
+    /// Someone's status as decrypted: read like typed input, so nobody can send a
+    /// long or multi-line one. Unreadable is no status.
+    pub fn received(clear: &[u8]) -> Option<Self> {
+        let status: Self = serde_json::from_slice(clear).ok()?;
+        let status = Self::new(&status.text, status.until);
+        (!status.text.is_empty() && status_problem(&status.text).is_none()).then_some(status)
+    }
+}
+
+/// Offsets in use on Earth, in minutes from UTC: −12:00 to +14:00.
+pub const OFFSETS: std::ops::RangeInclusive<i16> = -720..=840;
+
+/// Whether `minutes` is a real UTC offset: in [`OFFSETS`] and on a 15-minute step.
+pub fn valid_offset(minutes: i16) -> bool {
+    OFFSETS.contains(&minutes) && minutes % 15 == 0
+}
+
+/// This device's current UTC offset in minutes, daylight saving time included.
+pub fn device_offset() -> i16 {
+    let seconds = chrono::Local::now().offset().local_minus_utc();
+    i16::try_from(seconds / 60).unwrap_or_default()
+}
+
+/// Showing my local time on my profile (#779). Off by default. Only the offset in
+/// minutes leaves the device, sealed as `Metadata::LocalTime`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalTime {
+    pub shown: bool,
+    /// A fixed offset in minutes; `None` follows this device.
+    pub fixed: Option<i16>,
+}
+
+impl LocalTime {
+    /// The offset others should see while this device is at `device`, if shown.
+    pub fn published(self, device: i16) -> Option<i16> {
+        let offset = self
+            .fixed
+            .filter(|fixed| valid_offset(*fixed))
+            .unwrap_or(device);
+        (self.shown && valid_offset(offset)).then_some(offset)
+    }
+
+    /// Whether a device now at `device`, which last published at `last`, should publish
+    /// again: only when following the device and its own offset changed.
+    pub fn moved(self, last: Option<i16>, device: i16) -> bool {
+        self.shown && self.fixed.is_none() && last.is_some_and(|last| last != device)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Offset {
+    offset: i16,
+}
+
+/// What is sealed and sent for `offset`.
+pub fn sealed_offset(offset: i16) -> Vec<u8> {
+    serde_json::to_vec(&Offset { offset }).unwrap_or_default()
+}
+
+/// Someone's offset as decrypted; anything but a real offset is none.
+pub fn received_offset(clear: &[u8]) -> Option<i16> {
+    let Offset { offset } = serde_json::from_slice(clear).ok()?;
+    valid_offset(offset).then_some(offset)
 }
 
 impl Settings {
@@ -91,6 +201,47 @@ impl Settings {
         }
     }
 
+    /// The person set or cleared their custom status here: every server gets it.
+    pub fn set_custom_status<'a>(
+        &mut self,
+        status: CustomStatus,
+        servers: impl Iterator<Item = &'a Url>,
+    ) {
+        for server in servers {
+            (self.profile_pending.status).insert(server.to_string(), status.clone());
+        }
+        self.custom_status = status;
+    }
+
+    /// The person changed whether and how their local time shows: every server gets
+    /// what it publishes with this device at `device` minutes from UTC.
+    pub fn set_local_time<'a>(
+        &mut self,
+        local_time: LocalTime,
+        device: i16,
+        servers: impl Iterator<Item = &'a Url>,
+    ) -> Option<i16> {
+        self.local_time = local_time;
+        let offset = local_time.published(device);
+        for server in servers {
+            (self.profile_pending.local_time).insert(server.to_string(), offset);
+        }
+        offset
+    }
+
+    /// The person chose a banner or went back to the default: every server gets it.
+    pub fn set_banner<'a>(
+        &mut self,
+        mine: crate::banner::Mine,
+        servers: impl Iterator<Item = &'a Url>,
+    ) -> Option<crate::banner::Banner> {
+        self.banner = mine;
+        for server in servers {
+            (self.profile_pending.banner).insert(server.to_string(), mine.published());
+        }
+        mine.published()
+    }
+
     /// The person saved `name` for `server` only. Their default name there counts as
     /// no name of its own, so it follows later changes.
     pub fn name_on(&mut self, server: &Url, name: &str) {
@@ -124,12 +275,24 @@ impl Settings {
         if !self.bio.is_empty() {
             (self.profile_pending.bio).insert(server.to_string(), self.bio.clone());
         }
+        if !self.custom_status.text.is_empty() {
+            (self.profile_pending.status).insert(server.to_string(), self.custom_status.clone());
+        }
+        if let Some(offset) = self.local_time.published(device_offset()) {
+            (self.profile_pending.local_time).insert(server.to_string(), Some(offset));
+        }
+        if let Some(banner) = self.banner.published() {
+            (self.profile_pending.banner).insert(server.to_string(), Some(banner));
+        }
     }
 
     /// A server this person is no longer in has nothing left to be told.
     pub fn left(&mut self, server: &Url) {
         self.profile_pending.name.remove(server.as_str());
         self.profile_pending.bio.remove(server.as_str());
+        self.profile_pending.status.remove(server.as_str());
+        self.profile_pending.local_time.remove(server.as_str());
+        self.profile_pending.banner.remove(server.as_str());
     }
 
     /// After taking over synced values from another device: what this device still
@@ -143,6 +306,16 @@ impl Settings {
         }
         for bio in pending.bio.values_mut() {
             bio.clone_from(&self.bio);
+        }
+        for status in pending.status.values_mut() {
+            status.clone_from(&self.custom_status);
+        }
+        let offset = self.local_time.published(device_offset());
+        for value in pending.local_time.values_mut() {
+            *value = offset;
+        }
+        for value in pending.banner.values_mut() {
+            *value = self.banner.published();
         }
     }
 
@@ -179,6 +352,62 @@ impl Settings {
             None => None,
         };
         (send_name, send_bio)
+    }
+
+    /// Like [`Self::reported`] for the custom status: what to send `server`, which shows
+    /// `theirs`. `statuses` is false on servers that don't store them.
+    pub fn reported_status(
+        &mut self,
+        server: &Url,
+        theirs: Option<&CustomStatus>,
+        statuses: bool,
+    ) -> Option<CustomStatus> {
+        let key = server.as_str();
+        let theirs = theirs.cloned().unwrap_or_default();
+        match self.profile_pending.status.get(key) {
+            Some(want) if statuses && *want != theirs => Some(want.clone()),
+            Some(_) => {
+                self.profile_pending.status.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Like [`Self::reported_status`] for the local time offset `theirs` on `server`.
+    pub fn reported_local_time(
+        &mut self,
+        server: &Url,
+        theirs: Option<i16>,
+        stored: bool,
+    ) -> Option<Option<i16>> {
+        let key = server.as_str();
+        match self.profile_pending.local_time.get(key) {
+            Some(want) if stored && *want != theirs => Some(*want),
+            Some(_) => {
+                self.profile_pending.local_time.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Like [`Self::reported_status`] for the banner `theirs` on `server`.
+    pub fn reported_banner(
+        &mut self,
+        server: &Url,
+        theirs: Option<crate::banner::Banner>,
+        stored: bool,
+    ) -> Option<Option<crate::banner::Banner>> {
+        let key = server.as_str();
+        match self.profile_pending.banner.get(key) {
+            Some(want) if stored && *want != theirs => Some(*want),
+            Some(_) => {
+                self.profile_pending.banner.remove(key);
+                None
+            }
+            None => None,
+        }
     }
 
     /// Once, for people from before default names: the name used on most servers
@@ -324,6 +553,184 @@ mod tests {
         me.set_bio("Hello", std::iter::empty());
         me.joined(&b, "Ann");
         assert_eq!(me.profile_pending.bio[b.as_str()], "Hello");
+    }
+
+    #[test]
+    fn a_custom_status_is_one_short_line_until_its_time() {
+        let status = CustomStatus::new("  Lunch 🍜\nsecond line", Some(100));
+        assert_eq!(status.text, "Lunch 🍜");
+        assert!(status.live(99).is_some() && status.live(100).is_none());
+        assert!(CustomStatus::new("Away", None).live(i64::MAX).is_some());
+        let long = CustomStatus::new(&"é".repeat(STATUS_CHARS + 5), None);
+        assert_eq!(long.text.chars().count(), STATUS_CHARS);
+        // Empty is no status, and has no end time.
+        let empty = CustomStatus::new("  ", Some(5));
+        assert_eq!(empty, CustomStatus::default());
+        assert!(empty.live(0).is_none() && empty.sealed_text().is_none());
+        // What others send is read like typed text.
+        let sent = status.sealed_text().unwrap();
+        assert_eq!(CustomStatus::received(&sent), Some(status));
+        let hostile =
+            serde_json::to_vec(&serde_json::json!({"text": "a\nb".repeat(500), "until": 7}));
+        let hostile = CustomStatus::received(&hostile.unwrap()).unwrap();
+        assert_eq!((hostile.text.as_str(), hostile.until), ("a", Some(7)));
+        assert_eq!(CustomStatus::received(b"not json"), None);
+        assert_eq!(CustomStatus::received(br#"{"text":""}"#), None);
+        let link = CustomStatus::new("join rusttalk://a.test/i/x", None).sealed_text();
+        assert_eq!(CustomStatus::received(&link.unwrap()), None);
+    }
+
+    #[test]
+    fn custom_statuses_reach_every_server_that_stores_them() {
+        let (a, b, old) = (server(1), server(2), server(3));
+        let mut me = Settings::default();
+        let lunch = CustomStatus::new("Lunch", Some(100));
+        me.set_custom_status(lunch.clone(), [&a, &b, &old].into_iter());
+        assert_eq!(me.reported_status(&a, None, true), Some(lunch.clone()));
+        assert_eq!(me.reported_status(&a, Some(&lunch), true), None);
+        assert_eq!(me.reported_status(&old, None, false), None);
+        // Clearing sends an empty one until the server shows none.
+        me.set_custom_status(CustomStatus::default(), [&a].into_iter());
+        assert_eq!(
+            me.reported_status(&a, Some(&lunch), true),
+            Some(CustomStatus::default())
+        );
+        assert_eq!(me.reported_status(&a, None, true), None);
+        me.left(&b);
+        assert!(me.profile_pending.status.is_empty());
+        // A new server is told a set status.
+        me.set_custom_status(lunch.clone(), std::iter::empty());
+        me.joined(&b, "Ann");
+        assert_eq!(me.profile_pending.status[b.as_str()], lunch);
+        // A clear on another device syncs here too, and is what is still to send.
+        let mut other = me.clone();
+        other.set_custom_status(CustomStatus::default(), std::iter::empty());
+        let synced = crate::device_sync::synced(&other);
+        let mut adopted = crate::device_sync::adopt(&me, &synced);
+        adopted.adopt_pending();
+        assert_eq!(adopted.custom_status, CustomStatus::default());
+        assert_eq!(
+            adopted.profile_pending.status[b.as_str()],
+            CustomStatus::default()
+        );
+    }
+
+    #[test]
+    fn only_real_offsets_are_shown_and_received() {
+        assert!(valid_offset(0) && valid_offset(330) && valid_offset(-720) && valid_offset(840));
+        assert!(!valid_offset(7) && !valid_offset(-735) && !valid_offset(855));
+        assert_eq!(received_offset(&sealed_offset(540)), Some(540));
+        assert_eq!(received_offset(br#"{"offset":10000}"#), None);
+        assert_eq!(received_offset(br#"{"offset":61}"#), None);
+        assert_eq!(received_offset(b"9"), None);
+        // Off by default; on, it follows the device unless fixed.
+        let mut local = LocalTime::default();
+        assert_eq!(local.published(60), None);
+        local.shown = true;
+        assert_eq!(local.published(60), Some(60));
+        local.fixed = Some(-300);
+        assert_eq!(local.published(60), Some(-300));
+        local.fixed = Some(13);
+        assert_eq!(local.published(60), Some(60));
+    }
+
+    #[test]
+    fn local_time_reaches_every_server_and_turning_it_off_syncs() {
+        let (a, b, old) = (server(1), server(2), server(3));
+        let mut me = Settings::default();
+        let on = LocalTime {
+            shown: true,
+            fixed: None,
+        };
+        assert_eq!(
+            me.set_local_time(on, 60, [&a, &b, &old].into_iter()),
+            Some(60)
+        );
+        assert_eq!(me.reported_local_time(&a, None, true), Some(Some(60)));
+        assert_eq!(me.reported_local_time(&a, Some(60), true), None);
+        assert_eq!(me.reported_local_time(&old, None, false), None);
+        // Off clears it until the server shows none.
+        me.set_local_time(LocalTime::default(), 60, [&a].into_iter());
+        assert_eq!(me.reported_local_time(&a, Some(60), true), Some(None));
+        assert_eq!(me.reported_local_time(&a, None, true), None);
+        me.left(&b);
+        assert!(me.profile_pending.local_time.is_empty());
+        // Turned off on another device: off here too, and that is what is still to send.
+        me.set_local_time(on, 60, [&b].into_iter());
+        let mut other = me.clone();
+        other.local_time = LocalTime::default();
+        let synced = crate::device_sync::synced(&other);
+        let mut adopted = crate::device_sync::adopt(&me, &synced);
+        adopted.adopt_pending();
+        assert!(!adopted.local_time.shown);
+        assert_eq!(adopted.profile_pending.local_time[b.as_str()], None);
+    }
+
+    #[test]
+    fn only_this_devices_own_move_publishes_its_local_time() {
+        let auto = LocalTime {
+            shown: true,
+            fixed: None,
+        };
+        // Berlin turned it on, then the clocks went forward: publish.
+        assert!(auto.moved(Some(60), 120));
+        assert!(!auto.moved(Some(60), 60));
+        // A device that never published here (on elsewhere, synced) stays quiet.
+        assert!(!auto.moved(None, 60));
+        let fixed = LocalTime {
+            fixed: Some(540),
+            ..auto
+        };
+        assert!(!fixed.moved(Some(60), 120));
+        assert!(!LocalTime::default().moved(Some(60), 120));
+        // The device's last offset never syncs.
+        let me = Settings {
+            local_time_device: Some(60),
+            ..Settings::default()
+        };
+        let synced = crate::device_sync::synced(&me);
+        let adopted = crate::device_sync::adopt(&Settings::default(), &synced);
+        assert_eq!(adopted.local_time_device, None);
+    }
+
+    #[test]
+    fn banners_reach_every_server_and_the_default_syncs() {
+        use crate::banner::{Banner, Mine, Style};
+        let (a, b, old) = (server(1), server(2), server(3));
+        let mut me = Settings::default();
+        let stars = Banner {
+            style: Style::Stars,
+            ..Banner::default()
+        };
+        let chosen = Mine {
+            chosen: true,
+            banner: stars,
+        };
+        assert_eq!(
+            me.set_banner(chosen, [&a, &b, &old].into_iter()),
+            Some(stars)
+        );
+        assert_eq!(me.reported_banner(&a, None, true), Some(Some(stars)));
+        assert_eq!(me.reported_banner(&a, Some(stars), true), None);
+        assert_eq!(me.reported_banner(&old, None, false), None);
+        // Back to the default clears it until the server shows none.
+        me.set_banner(Mine::default(), [&a].into_iter());
+        assert_eq!(me.reported_banner(&a, Some(stars), true), Some(None));
+        assert_eq!(me.reported_banner(&a, None, true), None);
+        me.left(&b);
+        assert!(me.profile_pending.banner.is_empty());
+        // A new server is told a chosen banner.
+        me.set_banner(chosen, std::iter::empty());
+        me.joined(&b, "Ann");
+        assert_eq!(me.profile_pending.banner[b.as_str()], Some(stars));
+        // The default picked on another device syncs here too.
+        let mut other = me.clone();
+        other.banner = Mine::default();
+        let synced = crate::device_sync::synced(&other);
+        let mut adopted = crate::device_sync::adopt(&me, &synced);
+        adopted.adopt_pending();
+        assert!(!adopted.banner.chosen);
+        assert_eq!(adopted.profile_pending.banner[b.as_str()], None);
     }
 
     #[test]

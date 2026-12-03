@@ -56,6 +56,9 @@ pub(crate) fn export_label() -> Option<&'static str> {
     }
 }
 
+/// Whether the composer offers "Take photo": phones only (`Files::take_photo`).
+pub const TAKE_PHOTO: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
 /// Whether pictures can be copied: egui's phone clipboards take only text.
 pub const COPY_IMAGE: bool = !cfg!(any(target_os = "android", target_os = "ios"));
 
@@ -618,6 +621,16 @@ impl Files {
 
     /// Open a file dialog on its own thread, so the window keeps drawing.
     pub fn ask(&mut self, ctx: &egui::Context, ask: Ask) {
+        self.dialog(ctx, ask, false);
+    }
+
+    /// Phones: take a photo with the camera to attach, answered like `ask`.
+    pub fn take_photo(&mut self, ctx: &egui::Context, ask: Ask) {
+        self.dialog(ctx, ask, true);
+    }
+
+    /// `ask`, or with `camera` the camera instead of the picker.
+    fn dialog(&mut self, ctx: &egui::Context, ask: Ask, camera: bool) {
         if self.asking {
             return;
         }
@@ -661,6 +674,8 @@ impl Files {
                     Vec::new()
                 }
                 #[cfg(target_os = "android")]
+                (None, None) if camera => crate::android::take_photo(),
+                #[cfg(target_os = "android")]
                 (None, None) => {
                     use crate::android::Pick;
                     let kind = if pictures {
@@ -679,6 +694,8 @@ impl Files {
                     Vec::new()
                 }
                 #[cfg(target_os = "ios")]
+                (None, None) if camera => crate::ios::take_photo(),
+                #[cfg(target_os = "ios")]
                 (None, None) => {
                     use crate::ios::Pick;
                     let what = match (pictures, zip) {
@@ -694,6 +711,9 @@ impl Files {
                     .save_file()
                     .into_iter()
                     .collect(),
+                // No camera here (`TAKE_PHOTO`).
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                (None, None) if camera => Vec::new(),
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 (None, None) if pictures => {
                     let dialog = rfd::FileDialog::new()
@@ -881,15 +901,60 @@ pub fn clear_opened() {
 /// `clear_opened` remove it later.
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub fn keep_picked(from: &Path, name: &str) -> io::Result<PathBuf> {
+    keep_as(name, |path| {
+        fs::copy(from, path)?;
+        // The copy takes the original's permissions; only this user may read it.
+        #[cfg(unix)]
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        Ok(())
+    })
+}
+
+/// Like `keep_picked`, for bytes made here (a taken photo).
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub fn keep_bytes(name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    keep_writing(name, |file| io::Write::write_all(file, bytes))
+}
+
+/// A new file in a fresh temporary folder, as `keep_picked`, that only this user
+/// may read from the start, filled by `write`.
+pub fn keep_writing(
+    name: &str,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    keep_as(name, |path| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        write(&mut options.open(path)?)
+    })
+}
+
+/// A file in a temporary folder of its own (`keep_writing`), removed with its
+/// folder when dropped: a live offer holds it while it lasts.
+pub struct TempCopy(pub PathBuf);
+
+impl Drop for TempCopy {
+    fn drop(&mut self) {
+        discard(&self.0);
+    }
+}
+
+fn keep_as(name: &str, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
     let name = match name.replace(['/', '\\'], "_").trim() {
         "" | "." | ".." => "file".to_owned(),
         name => name.to_owned(),
     };
     let id = rusttalk_core::keys::random_key().map_err(io::Error::other)?;
     let folder = temp_folder(&id[..8]);
-    fs::create_dir(&folder)?;
+    // Only this user may look inside, from the start.
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&folder)?;
     let path = folder.join(name);
-    if let Err(error) = fs::copy(from, &path) {
+    if let Err(error) = write(&path) {
         let _ = fs::remove_dir_all(&folder);
         return Err(error);
     }

@@ -186,9 +186,8 @@ pub fn input(ctx: &Context, raw_input: &mut RawInput) {
 /// Tapping a text field asks egui for focus (again, when it has it), which also
 /// interrupts the keyboard's typing: egui-winit then turns the keyboard off and on
 /// (winit hides and shows Android's, and resigns and becomes first responder on
-/// iOS), so it closes and opens again. Phones gain nothing from it: iOS has no
-/// composing in winit, and on Android `android::Bridge` starts the keyboard's
-/// buffer over itself. egui forgets the request at the start of a pass, so such a
+/// iOS), so it closes and opens again. Phones gain nothing from it:
+/// `keyboard::Bridge` starts the keyboard's buffer over itself. egui forgets the request at the start of a pass, so such a
 /// frame runs another pass without input, which draws the same and keeps the
 /// keyboard up.
 fn keep_keyboard(response: &egui::Response) {
@@ -627,7 +626,7 @@ mod tests {
             time: Some(0.05),
             ..RawInput::default()
         });
-        crate::android::set_cursor(&ctx, Id::unique("long"), (0, 5));
+        crate::keyboard::set_cursor(&ctx, Id::unique("long"), (0, 5));
         run(RawInput {
             time: Some(0.08),
             ..RawInput::default()
@@ -649,7 +648,7 @@ mod tests {
         assert!(Popup::is_id_open(&ctx, id));
         // The press moved the cursor; the long press brought the selection back.
         assert_eq!(
-            crate::android::cursor(&ctx, Id::unique("long")),
+            crate::keyboard::cursor(&ctx, Id::unique("long")),
             Some((0, 5))
         );
     }
@@ -685,7 +684,7 @@ mod tests {
         };
         frame(&mut words, Vec::new());
         frame(&mut words, Vec::new());
-        crate::android::set_cursor(&ctx, Id::unique("words"), (0, 19));
+        crate::keyboard::set_cursor(&ctx, Id::unique("words"), (0, 19));
         for events in [
             vec![key(Key::C)],
             vec![key(Key::X)],
@@ -700,7 +699,7 @@ mod tests {
         let mut copied = false;
         for events in [Vec::new(), Vec::new(), vec![Event::Copy]] {
             if events.is_empty() {
-                crate::android::set_cursor(&ctx, Id::unique("normal"), (0, 5));
+                crate::keyboard::set_cursor(&ctx, Id::unique("normal"), (0, 5));
             }
             let raw = RawInput {
                 events,

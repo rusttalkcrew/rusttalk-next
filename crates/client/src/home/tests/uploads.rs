@@ -630,6 +630,37 @@ fn picked_copies_attach_under_their_name_and_go_when_removed() {
     assert!(original.exists());
 }
 
+/// "Take photo" answers like the picker (`files::Files::take_photo`): the photo is
+/// staged in the chat it was taken for.
+#[test]
+fn a_taken_photo_is_staged_like_a_picked_one() {
+    let _picker = PICKER_TEST.lock().unwrap();
+    let _reset = ResetPicker;
+    let data = tempfile::tempdir().unwrap();
+    let photo = data.path().join("photo.jpg");
+    std::fs::write(&photo, b"synthetic photo").unwrap();
+    *PICKED.lock().unwrap() = vec![photo];
+    *files::TEST_ANSWER.lock().unwrap() = Some(|name| {
+        assert_eq!(name, None);
+        PICKED.lock().unwrap().clone()
+    });
+    let ctx = egui::Context::default();
+    let mut picker = files::Files::new(data.path());
+    picker.take_photo(&ctx, Ask::AttachDm(ANN));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut answers = Vec::new();
+    while answers.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        answers = picker.answers();
+    }
+    let [(Ask::AttachDm(ANN), paths)] = answers.as_slice() else {
+        panic!("the photo wasn't answered");
+    };
+    let mut chat = crate::server::Chat::default();
+    assert_eq!(files::stage(&mut chat, paths.clone(), 4), None);
+    assert_eq!(chat.staged[0].name, "photo.jpg");
+}
+
 /// Staged files are equal square tiles, whatever they are: a phone photo larger than
 /// 4096 pixels shows as a picture, other files as an icon with their name. Set
 /// `RUSTTALK_STAGED_SCREENSHOTS` to a folder to save the composer.

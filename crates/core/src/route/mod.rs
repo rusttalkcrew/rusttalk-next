@@ -1052,6 +1052,8 @@ impl reqwest::dns::Resolve for PinnedDnsResolver {
 pub fn configure_reqwest(
     builder: reqwest::ClientBuilder,
 ) -> Result<reqwest::ClientBuilder, RouteError> {
+    // reqwest takes rustls's process-wide provider, so make sure it is set first.
+    crate::pinned_tls::install_crypto_provider();
     let builder = builder.no_proxy();
     match http_proxy()? {
         None => Ok(builder),

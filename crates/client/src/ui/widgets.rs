@@ -359,16 +359,16 @@ impl Widget for Field<'_> {
 }
 
 /// Phones: the on-screen keyboard works on the text around the cursor (to delete
-/// and correct it), so the focused field shares it (`android::share_field`); a
+/// and correct it), so the focused field shares it (`keyboard::share_field`); a
 /// `secret` field shares only its cursor and length. Phones also get a long-press
 /// menu to paste, copy and cut (`phone_clipboard`).
 pub fn share_with_keyboard(output: &egui::text_edit::TextEditOutput, secret: bool) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     crate::phone_clipboard::menu(output, secret);
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     if output.response.response.has_focus() {
         let response = &output.response.response;
-        crate::android::share_field(
+        crate::keyboard::share_field(
             &response.ctx,
             response.id,
             output.galley.text(),
@@ -376,7 +376,7 @@ pub fn share_with_keyboard(output: &egui::text_edit::TextEditOutput, secret: boo
             secret,
         );
     }
-    #[cfg(not(any(target_os = "android", test)))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", test)))]
     let _ = (output, secret);
 }
 
@@ -402,7 +402,7 @@ fn keep_private(ctx: &egui::Context) {
 }
 
 /// Whether the field was marked [`Field::private`].
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn is_private(ctx: &egui::Context, field: egui::Id) -> bool {
     ctx.data(|data| data.get_temp(private_id(field))) == Some(ctx.cumulative_pass_nr())
 }
@@ -659,27 +659,56 @@ pub fn popup<R>(anchor: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option<R> 
 
 /// A small card beside `anchor` that opens on a left click and closes on a click
 /// outside or Escape, like someone's profile card. It has its own id, so `anchor`
-/// can have a `context_menu` as well. With `at_click` it opens where `anchor` was
-/// clicked instead, so on a big tile it covers that tile rather than its neighbour.
+/// can have a `context_menu` as well.
 pub fn card_popup<R>(
     ui: &Ui,
     id: Id,
     anchor: &Response,
     label: &str,
-    at_click: bool,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    let id = id.with("card");
-    let spot = id.with("spot");
-    if at_click
-        && anchor.clicked()
-        && let Some(pos) = anchor.interact_pointer_pos()
-    {
-        ui.data_mut(|data| data.insert_temp(spot, pos));
+    let popup = Popup::from_toggle_button_response(anchor)
+        // Beside the row or tile; egui flips it when there is no room.
+        .align(RectAlign::RIGHT_START)
+        .gap(SPACE_S);
+    show_card(ui, popup, id, label, add)
+}
+
+/// The same card at the pointer, opened by `open` rather than by a click on
+/// `anchor`, which stays free for its own use (a call's tile focuses with it).
+pub fn card_at_pointer<R>(
+    ui: &Ui,
+    id: Id,
+    anchor: &Response,
+    label: &str,
+    open: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let ctx = &anchor.ctx;
+    let at = id.with("card at");
+    if open {
+        // A lifted finger, or Enter with the pointer outside the window, leaves no
+        // pointer position, and a popup without one never shows or closes.
+        let pointer = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+        let pos = pointer.unwrap_or(anchor.rect.center());
+        ctx.data_mut(|data| data.insert_temp(at, pos));
     }
-    let clicked_at = at_click
-        .then(|| ui.data(|data| data.get_temp::<Pos2>(spot)))
-        .flatten();
+    let pos = ctx
+        .data(|data| data.get_temp(at))
+        .unwrap_or(anchor.rect.center());
+    let popup = Popup::from_response(anchor)
+        .at_position(pos)
+        .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)));
+    show_card(ui, popup, id, label, add)
+}
+
+fn show_card<R>(
+    ui: &Ui,
+    popup: Popup<'_>,
+    id: Id,
+    label: &str,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     let c = colors(ui);
     let frame = Frame::new()
         .fill(c.raised)
@@ -687,17 +716,10 @@ pub fn card_popup<R>(
         .corner_radius(RADIUS_WINDOW)
         .inner_margin(Margin::same(SPACE_L as i8))
         .shadow(ui.visuals().popup_shadow);
-    let mut popup = Popup::from_toggle_button_response(anchor);
-    if let Some(pos) = clicked_at {
-        popup = popup.anchor(pos);
-    }
     popup
-        .id(id)
+        .id(id.with("card"))
         .kind(PopupKind::Popup)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        // Beside the row or tile; egui flips it when there is no room.
-        .align(RectAlign::RIGHT_START)
-        .gap(SPACE_S)
         .frame(frame)
         .accessible_name(label)
         .show(|ui| {
@@ -1144,7 +1166,7 @@ pub fn dialog<R>(
     title: &str,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
-    touch_dialog(ctx, id, title, super::TOUCH, DIALOG_WIDTH, add)
+    touch_dialog(ctx, id, title, super::TOUCH, DIALOG_WIDTH, true, add)
 }
 
 /// `dialog` up to `width` wide, for a grid of pictures. Narrower windows get less.
@@ -1155,16 +1177,29 @@ pub fn dialog_wide<R>(
     width: f32,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
-    touch_dialog(ctx, id, title, super::TOUCH, width, add)
+    touch_dialog(ctx, id, title, super::TOUCH, width, true, add)
 }
 
-/// `dialog`, as on a touch screen or not.
+/// `dialog_wide` without the heading and × on a roomy window, for a box that is
+/// its own heading (a search). Phones still get the sheet's bar with its ×.
+pub fn dialog_bare<R>(
+    ctx: &Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    touch_dialog(ctx, id, title, super::TOUCH, width, false, add)
+}
+
+/// `dialog`, as on a touch screen or not; `heading_row` shows the title and ×.
 fn touch_dialog<R>(
     ctx: &Context,
     id: &str,
     title: &str,
     touch: bool,
     width: f32,
+    heading_row: bool,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
     let id = Id::unique(("dialog", id));
@@ -1187,14 +1222,16 @@ fn touch_dialog<R>(
         // The area offers last frame's size; offer the whole window instead, so the
         // body below can grow when its content does (a tab switch, say).
         ui.set_max_height(room.y.max(SPACE_XL * 4.0));
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(heading(title)).wrap());
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                let size = if touch { super::TOUCH_TARGET } else { 28.0 };
-                close = close_button(ui, size).clicked();
+        if heading_row {
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(heading(title)).wrap());
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    let size = if touch { super::TOUCH_TARGET } else { 28.0 };
+                    close = close_button(ui, size).clicked();
+                });
             });
-        });
-        ui.add_space(2.0);
+            ui.add_space(2.0);
+        }
         // `add` holds the buttons too, so the whole body scrolls when the window is
         // short; it shrinks to fit, so roomy windows look the same as without it.
         egui::ScrollArea::vertical()
@@ -1538,6 +1575,22 @@ pub fn badge(ui: &mut Ui, text: &str, fill: Color32) -> Response {
         .inner
 }
 
+/// A key of the keyboard, like "Ctrl" or "#", drawn as a small key cap.
+pub fn key_chip(ui: &mut Ui, key: &str) -> Response {
+    let c = colors(ui);
+    let text = RichText::new(key)
+        .size(TEXT_CAPTION - 1.0)
+        .family(bold_family())
+        .color(c.text);
+    Frame::new()
+        .fill(c.field)
+        .stroke(Stroke::new(1.0, c.border))
+        .corner_radius(RADIUS_S)
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| ui.add(egui::Label::new(text).selectable(false)))
+        .inner
+}
+
 /// The unread mark: a short pill `gap` left of a row or server button.
 pub fn unread_pill(ui: &Ui, row: Rect, gap: f32) {
     let pill = Rect::from_center_size(
@@ -1678,7 +1731,7 @@ mod tests {
     /// A dialog taller than a short window: many lines, then its button.
     fn tall(size: Vec2, dark: bool, touch: bool) -> Harness<'static, bool> {
         harness(size, dark, false, move |ctx, saved| {
-            touch_dialog(ctx, "tall", "Tall", touch, DIALOG_WIDTH, |ui| {
+            touch_dialog(ctx, "tall", "Tall", touch, DIALOG_WIDTH, true, |ui| {
                 for line in 0..30 {
                     ui.label(format!("Line {line}"));
                 }
@@ -1690,7 +1743,7 @@ mod tests {
     /// A small confirmation, like Sign out.
     fn short(size: Vec2, dark: bool, touch: bool) -> Harness<'static, ()> {
         harness(size, dark, (), move |ctx, ()| {
-            touch_dialog(ctx, "short", "Sign out?", touch, DIALOG_WIDTH, |ui| {
+            touch_dialog(ctx, "short", "Sign out?", touch, DIALOG_WIDTH, true, |ui| {
                 ui.label("You'll need your recovery words to sign in again.");
                 footer(ui, |ui| {
                     danger(ui, "Sign out");

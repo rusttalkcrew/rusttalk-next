@@ -108,6 +108,8 @@ struct Embeds<'a> {
 }
 const TOOLBAR_BUTTON: Vec2 = Vec2::new(30.0, 26.0);
 
+pub(crate) mod banner_editor;
+mod custom_status;
 pub(crate) mod embed;
 pub(crate) mod events;
 pub(crate) mod focus;
@@ -189,6 +191,10 @@ pub struct Home {
     pub server_settings: Option<admin::Settings>,
     pub kick: Option<admin::Kick>,
     pub timeout: Option<admin::timeout::Dialog>,
+    /// The open "Custom status" dialog (#774).
+    custom_status: Option<custom_status::Dialog>,
+    /// The open banner editor (#782).
+    banner_editor: Option<banner_editor::Dialog>,
     /// The crop step for a picked profile picture or server icon.
     pub(crate) crop: Option<crate::crop::Crop>,
     /// My account: the default name being edited, and the bio as typed, unsaved.
@@ -213,6 +219,10 @@ pub struct Home {
     status_unsent: HashSet<url::Url>,
     /// When the person last used the window, in egui time.
     active_at: f64,
+    /// When `expire_custom_status` last looked, in egui seconds.
+    status_checked: f64,
+    /// This device's offset from UTC at the last check, `None` before the first.
+    device_offset: Option<i16>,
     /// How long the whole computer has been without input, so using other apps counts.
     system_idle: crate::idle::SystemIdle,
     pub layout: layout::Layout,
@@ -315,6 +325,8 @@ const CHANNEL_TAB_HEIGHT: f32 = 350.0;
 
 enum Dialog {
     ServerName(usize, String),
+    /// A folder in the server rail: its ID, name and colour as edited.
+    Folder(String, String, String),
     MyName(usize, String),
     Category(usize, String),
     Channel {
@@ -508,6 +520,8 @@ impl Home {
             server_settings: None,
             kick: None,
             timeout: None,
+            custom_status: None,
+            banner_editor: None,
             crop: None,
             name_draft: None,
             bio_draft: None,
@@ -520,6 +534,8 @@ impl Home {
             idle: false,
             status_unsent: HashSet::new(),
             active_at: 0.0,
+            status_checked: f64::NEG_INFINITY,
+            device_offset: None,
             system_idle: crate::idle::SystemIdle::start(),
             layout,
             notify: Notify::open(&data_dir, notify::unix_now()),
@@ -834,6 +850,9 @@ impl Home {
         }
         if let Some(thread) = self.threads.get_mut(&peer) {
             thread.deleted(&me, &id);
+        }
+        self.dm_message_gone(peer, id);
+        if let Some(thread) = self.threads.get_mut(&peer) {
             let chat = &mut thread.chat;
             if chat.reply_to == Some((me, id)) {
                 chat.reply_to = None;
@@ -948,9 +967,104 @@ impl Home {
             if let Some(bio) = bio {
                 server.send(Command::SetBio(bio));
             }
+            let status = mine.status.as_ref();
+            if let Some(status) =
+                settings.reported_status(&server.address, status, server.dir.statuses)
+            {
+                server.send(Command::SetCustomStatus(status));
+            }
+            let stored = server.dir.local_times;
+            if let Some(offset) =
+                settings.reported_local_time(&server.address, mine.local_time, stored)
+            {
+                server.send(Command::SetLocalTime(offset));
+            }
+            let stored = server.dir.banners;
+            if let Some(banner) = settings.reported_banner(&server.address, mine.banner, stored) {
+                server.send(Command::SetBanner(banner));
+            }
         }
         self.voice.audio.set_settings(settings);
         self.publish_settings();
+    }
+
+    /// Set or clear (empty) my custom status on every server and my other devices.
+    pub fn set_custom_status(&mut self, status: crate::profile::CustomStatus) {
+        self.status_checked = f64::NEG_INFINITY;
+        self.change_profile(|settings, servers| {
+            settings.set_custom_status(status.clone(), servers.iter());
+            (servers.into_iter())
+                .map(|server| (server, Command::SetCustomStatus(status.clone())))
+                .collect()
+        });
+    }
+
+    /// Clear my custom status once its time is up. Every device does this; the
+    /// servers just hear the same clear twice.
+    fn expire_custom_status(&mut self, ui: &Ui) {
+        let now = ui.input(|input| input.time);
+        if now - self.status_checked < 1.0 {
+            return;
+        }
+        self.status_checked = now;
+        let status = self.voice.audio.snapshot().custom_status.clone();
+        let now = now_secs();
+        match status.until {
+            Some(until) if !status.text.is_empty() && until <= now => {
+                self.set_custom_status(Default::default());
+            }
+            Some(until) if !status.text.is_empty() => {
+                let left = until.saturating_sub(now).clamp(1, 30).unsigned_abs();
+                ui.ctx().request_repaint_after(Duration::from_secs(left));
+            }
+            _ => {}
+        }
+        self.follow_device_offset();
+    }
+
+    /// Choose my banner, or go back to the default from my key, on every server and my
+    /// other devices.
+    pub fn set_banner(&mut self, mine: crate::banner::Mine) {
+        self.change_profile(|settings, servers| {
+            let banner = settings.set_banner(mine, servers.iter());
+            (servers.into_iter())
+                .map(|server| (server, Command::SetBanner(banner)))
+                .collect()
+        });
+    }
+
+    /// Show my local time or not, or pick its offset, on every server and my other devices.
+    pub fn set_local_time(&mut self, local_time: crate::profile::LocalTime) {
+        let device = crate::profile::device_offset();
+        self.device_offset = Some(device);
+        self.change_profile(|settings, servers| {
+            settings.local_time_device = Some(device);
+            let offset = settings.set_local_time(local_time, device, servers.iter());
+            (servers.into_iter())
+                .map(|server| (server, Command::SetLocalTime(offset)))
+                .collect()
+        });
+    }
+
+    /// When my local time follows the device and this device's own offset changes
+    /// (summer time, travel), tell the servers. Another device's synced offset is no
+    /// change here, so a device left at home doesn't undo one that travelled (#779).
+    fn follow_device_offset(&mut self) {
+        let device = crate::profile::device_offset();
+        if self.device_offset == Some(device) {
+            return;
+        }
+        self.device_offset = Some(device);
+        let settings = self.voice.audio.snapshot();
+        let (local_time, last) = (settings.local_time, settings.local_time_device);
+        drop(settings);
+        if local_time.moved(last, device) {
+            self.set_local_time(local_time);
+        } else if last != Some(device) {
+            let mut settings = self.voice.audio.settings();
+            settings.local_time_device = Some(device);
+            self.voice.audio.set_settings(settings);
+        }
     }
 
     /// The chat on screen: server index and channel or DM.
@@ -1108,6 +1222,11 @@ impl Home {
         let me = *self.identity.certificate.person_id();
         if let Some(peer) = self.dm_peer(index, &channel) {
             self.wrote_to(peer, &msg);
+            // Shown messages move the DM up, mine from any device too.
+            if msg.moves_dm() {
+                let address = self.servers[index].address.clone();
+                self.notify.touched(&address, channel, msg.at, msg.id);
+            }
         }
         if msg.person == me
             || msg.edit_of.is_some()
@@ -1193,6 +1312,29 @@ impl Home {
         }
         let address = self.servers[index].address.clone();
         self.notify.arrived(&address, channel, msg.at, mention);
+    }
+
+    /// A channel's newest page came. Its newest record counts like the unread check after
+    /// connecting counts it, so the read mark covers it once on screen, and a late check
+    /// result for it can't mark it unread again.
+    fn count_newest_page(&mut self, index: usize, channel: Id, items: &[Msg]) {
+        let me = *self.identity.certificate.person_id();
+        let newest = match self.dm_peer(index, &channel) {
+            // In a DM, what the check counts: the newest that moves it, by either of us.
+            Some(peer) => (items.iter())
+                .filter(|msg| !msg.backfilled && (msg.person == me || msg.person == peer))
+                .filter(|msg| msg.moves_dm())
+                .max_by_key(|msg| msg.at),
+            None => items.iter().max_by_key(|msg| msg.at),
+        };
+        let Some(newest) = newest else {
+            return;
+        };
+        if newest.person == me || self.is_blocked(&newest.person) {
+            return;
+        }
+        let address = self.servers[index].address.clone();
+        self.notify.arrived(&address, channel, newest.at, false);
     }
 
     /// Change a server's notification rule, or a channel's.
@@ -1300,14 +1442,16 @@ impl Home {
             match to {
                 To::Channel(address, channel) => {
                     if let Some(index) = self.index(&address) {
+                        let me = *self.identity.certificate.person_id();
                         let server = &mut self.servers[index];
                         let chat = server.chats.entry(channel).or_default();
-                        forum::dispatch(chat, &server.commands, draft);
+                        let parts = (server.view_as.as_ref(), &server.commands);
+                        forum::dispatch(chat, parts, me, draft);
                     }
                 }
                 To::Dm(peer) => {
                     let targets: Vec<usize> = (self.shared(&peer).into_iter())
-                        .filter(|index| self.servers[*index].status == Status::Online)
+                        .filter(|index| self.servers[*index].status.takes_messages())
                         .collect();
                     let me = *self.identity.certificate.person_id();
                     let chat = &mut self.threads.entry(peer).or_default().chat;
@@ -1694,6 +1838,11 @@ impl Home {
                 let Some(index) = self.index(&server) else {
                     return;
                 };
+                // Only a loaded page: one live message comes after `Arrived`, which
+                // already counted it as it should.
+                if !older && page.is_some() {
+                    self.count_newest_page(index, channel, &items);
+                }
                 if let Some(peer) = self.dm_peer(index, &channel) {
                     for msg in &items {
                         if matches!(
@@ -1761,8 +1910,11 @@ impl Home {
                 }
             }
             Update::Latest(address, found) => {
-                for (channel, at) in found {
-                    self.notify.arrived(&address, channel, at, false);
+                for (channel, at, id, mine) in found {
+                    if !mine {
+                        self.notify.arrived(&address, channel, at, false);
+                    }
+                    self.notify.touched(&address, channel, at, id);
                 }
             }
             Update::Deleted(address, channel, id) => {
@@ -1775,11 +1927,14 @@ impl Home {
                 if dm.is_some() && self.dm_deleted.contains(&id) {
                     self.servers[index].send(Command::CheckGone(channel, id));
                 }
-                let chat = match dm {
-                    Some(peer) => self.threads.get_mut(&peer).map(|thread| {
+                if let Some(peer) = dm {
+                    if let Some(thread) = self.threads.get_mut(&peer) {
                         thread.remove(&address, &id);
-                        &mut thread.chat
-                    }),
+                    }
+                    self.dm_message_gone(peer, id);
+                }
+                let chat = match dm {
+                    Some(peer) => self.threads.get_mut(&peer).map(|thread| &mut thread.chat),
                     None => self.servers[index].chats.get_mut(&channel),
                 };
                 if let Some(chat) = chat {
@@ -1800,6 +1955,13 @@ impl Home {
                         chat.editing = None;
                         chat.clear_draft();
                     }
+                }
+            }
+            Update::NotDeleted(address, channel, id) => {
+                if let Some(index) = self.index(&address)
+                    && let Some(chat) = self.servers[index].chats.get_mut(&channel)
+                {
+                    chat.undelete(&id);
                 }
             }
             Update::CopyGone(address, channel, id) => {
@@ -2110,7 +2272,7 @@ impl Home {
             }
             Update::Uploading(address, channel, what) => {
                 if let Some(index) = self.index(&address) {
-                    self.chat(index, channel).uploading = what;
+                    self.chat(index, channel).upload(&address, what);
                 }
             }
             Update::SlowDown(address, channel, waiting) => {
@@ -2161,6 +2323,10 @@ impl Home {
                         for thread in self.threads.values_mut() {
                             thread.deleted(&me, id);
                         }
+                        let peers: Vec<Id> = self.threads.keys().copied().collect();
+                        for peer in peers {
+                            self.dm_message_gone(peer, *id);
+                        }
                     }
                 }
                 let before = self.dm_deleted.clone();
@@ -2201,7 +2367,7 @@ impl Home {
                     && let Some(chat) = server.chats.get_mut(&channel)
                     && let Some(next) = forum::confirmed(chat, id)
                 {
-                    forum::send_part(chat, &server.commands, next);
+                    forum::send_part(chat, (server.view_as.as_ref(), &server.commands), next);
                 }
             }
             Update::Unsent(address, draft) => {
@@ -2215,6 +2381,19 @@ impl Home {
                 }
                 if draft.voice_request.is_some() {
                     self.requests.outgoing.retain(|sent| sent.id != draft.id);
+                    return;
+                }
+                // A vote or reaction counted while sending no longer counts.
+                if draft.poll.is_some() {
+                    let me = *self.identity.certificate.person_id();
+                    let chat = match draft.peer {
+                        Some(peer) => self.threads.get_mut(&peer).map(|thread| &mut thread.chat),
+                        None => (self.index(&address))
+                            .and_then(|index| self.servers[index].chats.get_mut(&draft.channel)),
+                    };
+                    if let Some(chat) = chat {
+                        chat.unvote(me, &draft.id);
+                    }
                     return;
                 }
                 // A poke's note doesn't belong in the composer, where it would go out as text.
@@ -2231,6 +2410,10 @@ impl Home {
                     Some(peer) => &mut self.threads.entry(peer).or_default().chat,
                     None => server.chats.entry(draft.channel).or_default(),
                 };
+                // Its upload, stopped or turned down, shows no more.
+                if !draft.files.is_empty() {
+                    chat.upload(&address, None);
+                }
                 // Shown in the chat while sending: it stays there, marked failed.
                 let Some(draft) = chat.unsent(draft) else {
                     return;
@@ -2332,6 +2515,7 @@ pub fn show(
         }
     }
     home.track_activity(ui);
+    home.expire_custom_status(ui);
     let settings = home.voice.audio.snapshot();
     ui::apply(ui.ctx(), settings.appearance());
     emoji::set_hover_only(ui.ctx(), settings.emoji_on_hover);
@@ -2683,6 +2867,8 @@ pub fn show(
     crop_dialog(ui.ctx(), home);
     admin::kick_dialog(ui.ctx(), home);
     admin::timeout::dialog(ui.ctx(), home);
+    custom_status::dialog(ui.ctx(), home);
+    banner_editor::dialog(ui.ctx(), home);
     switcher::show(ui.ctx(), home);
     action
 }
@@ -2963,32 +3149,19 @@ fn server_rail_buttons(ui: &mut Ui, home: &mut Home) {
             }
         }
         ui.separator();
-        let mut buttons = Vec::with_capacity(home.servers.len());
-        for index in home.rail_order() {
-            let marks = home.server_marks(index);
-            let server = &home.servers[index];
-            let selected = home.view == View::Server(index);
-            // Its id follows the server, not the slot, so an open menu or a drag stays
-            // with it when a sync moves another server into this place.
-            let button = ui.push_id(server.known.server_id, |ui| match &server.dir.icon {
-                Some(icon) => rail_icon(ui, icon, selected),
-                None => rail_button(ui, &initials(server.name()), selected),
-            });
-            let button = rail_order::draggable(button.inner);
-            let unavailable = matches!(server.status, Status::Offline | Status::Stopped(_));
-            if unavailable {
-                let at = button.rect.right_top() + Vec2::new(-8.0, 8.0);
-                ui::unavailable_badge(ui, at, ui::colors(ui).rail);
+        let mut rows = Vec::with_capacity(home.servers.len());
+        for entry in home.rail() {
+            match entry {
+                crate::rail::Entry::Server(index) => {
+                    let button = server_button(ui, home, index);
+                    rows.push((crate::rail::Row::Top(index), button));
+                }
+                crate::rail::Entry::Folder(folder, members) => {
+                    rail_order::folder(ui, home, &folder, &members, &mut rows);
+                }
             }
-            let button = rail_label(button, server.name(), unavailable);
-            rail_marks(ui, &button, selected, marks);
-            if button.clicked() {
-                home.view = View::Server(index);
-            }
-            ui::context_menu(&button, |m| server_menu(m, home, index));
-            buttons.push((index, button));
         }
-        rail_order::drag(ui, home, &buttons);
+        rail_order::drag(ui, home, &rows);
         let adding = matches!(home.view, View::Join | View::Find);
         let plus = rail_label(rail_button(ui, "+", adding), t!("home.add_server"), false);
         ui::menu(&plus, |m| {
@@ -3003,6 +3176,32 @@ fn server_rail_buttons(ui: &mut Ui, home: &mut Home) {
             }
         });
     });
+}
+
+/// A server's button in the rail, with its marks and menu.
+fn server_button(ui: &mut Ui, home: &mut Home, index: usize) -> Response {
+    let marks = home.server_marks(index);
+    let server = &home.servers[index];
+    let selected = home.view == View::Server(index);
+    // Its id follows the server, not the slot, so an open menu or a drag stays with it
+    // when a sync moves another server into this place.
+    let button = ui.push_id(server.known.server_id, |ui| match &server.dir.icon {
+        Some(icon) => rail_icon(ui, icon, selected),
+        None => rail_button(ui, &initials(server.name()), selected),
+    });
+    let button = rail_order::draggable(button.inner);
+    let unavailable = matches!(server.status, Status::Offline | Status::Stopped(_));
+    if unavailable {
+        let at = button.rect.right_top() + Vec2::new(-8.0, 8.0);
+        ui::unavailable_badge(ui, at, ui::colors(ui).rail);
+    }
+    let button = rail_label(button, server.name(), unavailable);
+    rail_marks(ui, &button, selected, marks);
+    if button.clicked() {
+        home.view = View::Server(index);
+    }
+    ui::context_menu(&button, |m| server_menu(m, home, index));
+    button
 }
 
 /// The unread pill beside a rail button (unless it is open) and its mention count.
@@ -3244,11 +3443,14 @@ fn dm_list(ui: &mut Ui, home: &mut Home) {
     }
     pokes::nav_row(ui, home);
     ui.add_space(ui::SPACE_XS);
-    let (shown, requests) = home.dm_split();
+    let (mut shown, mut requests) = home.dm_split();
+    hold_order(ui, "dm-order", &mut shown);
+    hold_order(ui, "dm-request-order", &mut requests);
     ScrollArea::vertical().show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
+        // Keyed by the person: a row that goes away mid-click doesn't hand the click on.
         for peer in &shown {
-            dm_row(ui, home, peer, false);
+            ui.push_id(peer, |ui| dm_row(ui, home, peer, false));
         }
         if !requests.is_empty() {
             CollapsingHeader::new(t!("friends.message_requests", number = requests.len()))
@@ -3256,7 +3458,7 @@ fn dm_list(ui: &mut Ui, home: &mut Home) {
                 .default_open(false)
                 .show(ui, |ui| {
                     for peer in &requests {
-                        dm_row(ui, home, peer, true);
+                        ui.push_id(peer, |ui| dm_row(ui, home, peer, true));
                     }
                 });
         }
@@ -3264,6 +3466,30 @@ fn dm_list(ui: &mut Ui, home: &mut Home) {
     if shown.is_empty() && requests.is_empty() {
         ui.weak(t!("home.no_chats"));
     }
+}
+
+/// Keep last frame's order while a button is held and on the frame it is let go,
+/// when the click lands: rows are clicked by position, so a message arriving
+/// mid-click would otherwise open another DM.
+fn hold_order(ui: &Ui, salt: &str, peers: &mut [Id]) {
+    let id = UiId::unique(salt);
+    if ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+        if let Some(previous) = ui.data(|d| d.get_temp::<Vec<Id>>(id)) {
+            keep_order(&previous, peers);
+        }
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, peers.to_vec()));
+    }
+}
+
+/// Sort `peers` like `previous`; new ones go last, in their own order.
+fn keep_order(previous: &[Id], peers: &mut [Id]) {
+    peers.sort_by_key(|peer| {
+        previous
+            .iter()
+            .position(|p| p == peer)
+            .unwrap_or(usize::MAX)
+    });
 }
 
 /// A DM in the list: picture, name and the servers it goes over. A message request
@@ -3382,6 +3608,12 @@ fn channel_list(ui: &mut Ui, home: &mut Home, index: usize) {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.weak(t!("common.connecting"));
+            });
+        }
+        Status::Reconnecting => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak(t!("home.reconnecting"));
             });
         }
         Status::Offline => {
@@ -3678,13 +3910,7 @@ fn server_menu(m: &mut ui::Menu, home: &mut Home, index: usize) {
         ));
     }
     m.separator();
-    let (up, down) = home.can_step(index);
-    if up && m.item("⬆", t!("home.move_server_up")).clicked() {
-        home.step_server(index, true);
-    }
-    if down && m.item("⬇", t!("home.move_server_down")).clicked() {
-        home.step_server(index, false);
-    }
+    rail_order::server_menu(m, home, index);
     m.separator();
     if m.danger("🚪", t!("home.leave_server")).clicked() {
         home.dialog = Some(Dialog::Leave(index, None));
@@ -3931,6 +4157,7 @@ fn member_list(ui: &mut Ui, home: &mut Home, index: usize) {
     let dir = &server.dir;
     let grouped = MemberGroups::cached(ui.ctx(), dir);
     let show_you = home.voice.audio.snapshot().show_you;
+    let now = crate::notify::unix_now();
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(ui::SPACE_XS);
@@ -3979,10 +4206,21 @@ fn member_list(ui: &mut Ui, home: &mut Home, index: usize) {
                     } else {
                         emoji::text(&label)
                     };
-                    ui.add(Label::new(text).truncate());
+                    match member.status.as_ref().and_then(|s| s.live(now)) {
+                        Some(status) => {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.add(Label::new(text).truncate());
+                                let line = custom_status::line(status);
+                                let line = ui::caption(line).family(emoji::family(false));
+                                ui.add(Label::new(line).truncate());
+                            });
+                        }
+                        None => _ = ui.add(Label::new(text).truncate()),
+                    }
                 });
                 let target = person::Person::of(home, server, member.person);
-                if let Some(picked) = person::interact(ui, &row, &target, false) {
+                if let Some(picked) = person::interact(ui, &row, &target) {
                     pick = Some((member.person, picked));
                 }
             }
@@ -4022,9 +4260,12 @@ fn join(ui: &mut Ui, home: &mut Home) {
                 let label = ui.label(t!("home.invite_or_address"));
                 let field = ui
                     .add(
+                        // Private: an invite's code and link key never reach the
+                        // keyboard's suggestions or learning.
                         ui::field(&mut home.invite)
                             .hint_text("rusttalk://…")
-                            .desired_width(400.0),
+                            .desired_width(400.0)
+                            .private(),
                     )
                     .labelled_by(label.id);
                 error_text(ui, error.as_deref());
@@ -4344,6 +4585,7 @@ pub fn privacy_tab(ui: &mut Ui, home: &mut Home, keystore: &mut crate::keystore:
         }
     }
     sensitive_media(ui, &mut settings.sensitive);
+    photo_details(ui, &mut settings.keep_photo_details);
     ui::page_section(ui, t!("previews.section"));
     for provider in previews::PROVIDERS {
         let mut on = settings.link_previews.get(provider.id()) == Some(&true);
@@ -4443,6 +4685,22 @@ fn sensitive_media(ui: &mut Ui, prefs: &mut crate::sensitive::Prefs) {
         &mut prefs.show_all,
         t!("sensitive.show_all"),
         t!("sensitive.show_all_help"),
+    );
+}
+
+/// Remove (default) or keep photos' location, time and camera when sending them
+/// (see `photo_details`).
+fn photo_details(ui: &mut Ui, keep: &mut bool) {
+    ui::page_section(ui, t!("home.photo_details"));
+    ui.label(ui::caption(t!("home.photo_details_help")));
+    ui.add_space(ui::SPACE_XS);
+    ui::segmented(
+        ui,
+        keep,
+        &[
+            (false, t!("home.photo_details_remove"), ""),
+            (true, t!("home.photo_details_keep"), ""),
+        ],
     );
 }
 
@@ -4824,6 +5082,49 @@ fn time(at: i64) -> String {
     }
 }
 
+/// How tall a voice channel's header is where it floats over the call.
+const FLOATING_HEADER: f32 = 44.0;
+/// The narrowest call the header floats over: its eight buttons take about 240
+/// points, and the channel's name needs some room too.
+const FLOATING_MIN_WIDTH: f32 = 360.0;
+/// The narrowest header that fits all eight buttons (with spacing, about 300
+/// points) beside a short name.
+const NARROW_HEADER: f32 = 320.0;
+
+/// A voice channel's header floating over its call, `fade` faded: a dark band along
+/// the call's top with the name, the files buttons and `controls`.
+fn floating_header(
+    ui: &mut Ui,
+    home: &mut Home,
+    call: Rect,
+    fade: f32,
+    title: &str,
+    channel: Id,
+    controls: impl FnOnce(&mut Ui, &mut Home) -> bool,
+) {
+    let band = Rect::from_min_size(call.min, Vec2::new(call.width(), FLOATING_HEADER));
+    let r = ui::RADIUS;
+    let corners = egui::CornerRadius {
+        nw: r,
+        ne: r,
+        sw: 0,
+        se: 0,
+    };
+    let shade = ui::colors(ui).rail.gamma_multiply(0.85 * fade);
+    ui.painter().rect_filled(band, corners, shade);
+    let inner = band.shrink2(Vec2::new(ui::SPACE_S, 0.0));
+    let layout = Layout::right_to_left(Align::Center);
+    let builder = UiBuilder::new().scope_id(egui::Id::unique("call floating header"));
+    let mut header = ui.new_child(builder.max_rect(inner).layout(layout));
+    header.multiply_opacity(fade);
+    controls(&mut header, home);
+    files_button(&mut header, channel);
+    gallery::button(&mut header, channel);
+    header.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add(Label::new(ui::title(title)).truncate());
+    });
+}
+
 /// A voice channel shares its chat pane with the stage only while someone is in voice.
 /// Returns whether the member list's edge under the call is being dragged.
 fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
@@ -4838,27 +5139,56 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
         .chat_title(&channel)
         .map(|(name, _)| name)
         .unwrap_or_default();
+    let title = format!("🔊 {title}");
     let mut join = false;
     let mut split = home.layout.call_split();
-    pane_title_with(
-        ui,
-        "room-title",
-        &format!("🔊 {title}"),
-        Some(channel),
-        |ui| {
-            layout::members_button(ui, &mut home.layout);
-            ui.add_space(ui::SPACE_S);
-            if occupied {
-                layout::split_buttons(ui, &mut split);
-            } else {
-                join = ui
-                    .add_enabled_ui(server.status == Status::Online, |ui| {
-                        ui::primary(ui, t!("call.join_voice")).clicked()
-                    })
-                    .inner;
+    // A header too narrow for all eight buttons keeps the call's own in one menu,
+    // so none is cut off.
+    let narrow_header = ui.available_width() < NARROW_HEADER;
+    // The header's buttons, right to left. True when Join voice was clicked.
+    let controls = |ui: &mut Ui, home: &mut Home, split: &mut layout::Split| {
+        layout::members_button(ui, &mut home.layout);
+        ui.add_space(ui::SPACE_S);
+        if occupied {
+            layout::split_buttons(ui, split);
+            // The call's own buttons, here so the call gets its room.
+            if !split.stage_hidden {
+                ui.add_space(ui::SPACE_S);
+                let stage = &mut home.voice.stage;
+                let tools = if narrow_header {
+                    call::stage_tools_menu
+                } else {
+                    call::stage_tools
+                };
+                tools(
+                    ui,
+                    stage,
+                    &mut split.video_only,
+                    joined,
+                    layout::SPLIT_BUTTON,
+                );
             }
-        },
-    );
+            false
+        } else {
+            let online = home.servers[index].status == Status::Online;
+            (ui.add_enabled_ui(online, |ui| ui::primary(ui, t!("call.join_voice")))
+                .inner)
+                .clicked()
+        }
+    };
+    // Touch has no hover to bring the header and the chat button back, so they stay.
+    let touch = home.layout.phone || ui::TOUCH || ui.input(|i| i.has_touch_screen());
+    // With the call shown and wide enough, the header floats over the call instead
+    // (`floating_header`). The header only takes height, so the call's width is known.
+    let call_width = layout::split(ui.available_rect_before_wrap(), &split)
+        .0
+        .map_or(0.0, |call| call.width());
+    let floating = occupied && !split.stage_hidden && !touch && call_width >= FLOATING_MIN_WIDTH;
+    if !floating {
+        pane_title_with(ui, "room-title", &title, Some(channel), |ui| {
+            join = controls(ui, home, &mut split);
+        });
+    }
     home.layout.set_call_split(split);
     focus::banner(ui, home.servers[index].channel(&channel));
     if join {
@@ -4876,7 +5206,8 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
         let top = area.bottom() - ui::TOUCH_TARGET;
         let bar = Rect::from_min_max(egui::pos2(area.left(), top), area.max);
         area.max.y = top - ui::SPACE_S;
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(bar));
+        let builder = UiBuilder::new().scope_id(egui::Id::unique("call phone controls"));
+        let mut ui = ui.new_child(builder.max_rect(bar));
         call::phone_controls(&mut ui, home);
     }
     let (stage, divider, chat) = if occupied {
@@ -4885,8 +5216,17 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
         (None, None, Some(area))
     };
     if let Some(rect) = stage {
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(rect));
-        call::stage(&mut ui, home, index, channel);
+        // The tiles sit between a strip for the floating header and one for the
+        // chat button, so neither covers a tile's own buttons.
+        ui.painter()
+            .rect_filled(rect, ui::RADIUS, ui::colors(ui).rail);
+        let mut tiles = rect;
+        if floating {
+            tiles.min.y += FLOATING_HEADER - ui::SPACE_S;
+        }
+        tiles.max.y -= ui::ICON_BUTTON + ui::SPACE_S;
+        let mut stage_ui = ui.new_child(UiBuilder::new().id_salt("call stage").max_rect(tiles));
+        call::stage(&mut stage_ui, home, index, channel);
     }
     let mut members_dragging = false;
     if let Some(mut rect) = chat {
@@ -4917,6 +5257,51 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
                 layout::MEMBERS_RANGE,
             );
         }
+    }
+    // Over the call: the header when it floats, and the chat button. Shown while the
+    // pointer is on the call, a menu of theirs is open or one of them has keyboard
+    // focus; otherwise drawn faded out, so screen readers still find them. Last, so
+    // nothing of the call lies over them and takes their clicks.
+    if let Some(rect) = stage {
+        let ctx = ui.ctx().clone();
+        let size = Vec2::splat(ui::ICON_BUTTON);
+        let corner = Rect::from_min_size(
+            egui::pos2(
+                rect.left() + ui::SPACE_S,
+                rect.bottom() - ui::SPACE_S - size.y,
+            ),
+            size,
+        );
+        let band = Rect::from_min_size(rect.min, Vec2::new(rect.width(), FLOATING_HEADER));
+        let focused = ctx
+            .memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id))
+            .is_some_and(|focused| {
+                let at = focused.rect.center();
+                corner.contains(at) || (floating && band.contains(at))
+            });
+        let on_call = ctx.pointer_hover_pos().is_some_and(|at| rect.contains(at))
+            || egui::Popup::is_any_open(&ctx)
+            || focused;
+        let fade = if touch {
+            1.0
+        } else {
+            ctx.animate_bool_with_time(egui::Id::unique("call chrome"), on_call, ui::HOVER_SECONDS)
+        };
+        let mut split = home.layout.call_split();
+        if floating {
+            floating_header(ui, home, rect, fade, &title, channel, |ui, home| {
+                controls(ui, home, &mut split)
+            });
+        }
+        // Show or hide the chat, at the call's bottom left.
+        // Fixed ids, not counted by place: showing the chat adds panes before
+        // these, and a button would hand its keyboard focus to another.
+        let builder = UiBuilder::new().scope_id(egui::Id::unique("call chat button"));
+        let mut corner_ui = ui.new_child(builder.max_rect(corner));
+        corner_ui.multiply_opacity(fade);
+        layout::chat_button(&mut corner_ui, &mut split, size);
+        home.layout.set_call_split(split);
     }
     home.layout.split_dragging = divider
         .is_some_and(|divider| layout::split_divider(ui, divider, area, &mut home.layout.split));
@@ -5606,6 +5991,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
         At::Channel(index, channel) => (Some(index), vec![index], Some((index, channel)), channel),
         At::Dm(peer) => {
             let online = |index: &usize| home.servers[*index].status == Status::Online;
+            let writable = |index: &usize| home.servers[*index].status.takes_messages();
             let replicas = home.replicas(&peer);
             let named = home.dm_server(&peer);
             // The copy on the server shown, so mentions treat it as a DM.
@@ -5613,7 +5999,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
                 .find(|(index, _)| Some(*index) == named)
                 .map_or(peer, |(_, channel)| *channel);
             let live_at = replicas.into_iter().find(|(index, _)| online(index));
-            let targets = home.shared(&peer).into_iter().filter(online).collect();
+            let targets = home.shared(&peer).into_iter().filter(writable).collect();
             (named, targets, live_at, key)
         }
     };
@@ -5646,6 +6032,9 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
                 presence: Presence::Offline,
                 hide_offline: false,
                 bio: None,
+                status: None,
+                local_time: None,
+                banner: None,
                 voice_muted: false,
                 timeout_until: None,
             })
@@ -5676,6 +6065,8 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
     };
     let dir = named.map_or(&fallback, |index| &servers[index].dir);
     let online = !read_only && targets.iter().any(|i| servers[*i].status == Status::Online);
+    // A reconnecting server keeps what is written until it is back.
+    let writable = !read_only && targets.iter().any(|i| servers[*i].status.takes_messages());
     let now = ui.input(|input| input.time);
     // A DM has its own title, with their profile (`dm_title`).
     if !in_voice && !dm {
@@ -5708,14 +6099,14 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
             .collect();
         (!input.raw.hovered_files.is_empty(), dropped)
     });
-    if online
+    if writable
         && !dropped.is_empty()
         && let Some(problem) = files::stage(chat, dropped, max_files)
     {
         *toast = Some((problem, now + 6.0));
     }
     // Ctrl+V in this composer may attach a picture or copied files (see paste.rs).
-    if online
+    if writable
         && ui.memory(|memory| memory.has_focus(composer_id(key)))
         && crate::paste::wanted(ui.ctx())
     {
@@ -5786,7 +6177,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
                 ui,
                 chat,
                 dir,
-                online,
+                writable,
                 key,
                 &hint,
                 (emoji_picker, &scope),
@@ -5795,7 +6186,8 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
             // A new message with a link to some other site waits for its preview; any
             // message sent meanwhile waits behind it. Both show at once, as sending.
             let command = match command {
-                Some(Command::Send(draft)) => {
+                Some(Command::Send(mut draft)) => {
+                    chat.vote(me, &mut draft, now_secs());
                     chat.outgoing(me, &draft);
                     queue_preview(ui, voice, sending, &to, draft).map(Command::Send)
                 }
@@ -5805,27 +6197,39 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
                 (At::Dm(peer), Some(Command::Send(draft))) => {
                     send_dm(servers, &targets, chat, toast, now, (me, peer), draft);
                 }
-                (At::Channel(index, _), Some(command)) => servers[index].send(command),
+                (At::Channel(index, _), Some(command)) => {
+                    let id = match &command {
+                        Command::Send(draft) => Some(draft.id),
+                        _ => None,
+                    };
+                    // Refused (a role preview): what showed at once goes back.
+                    if !servers[index].sends(command)
+                        && let Some(id) = id
+                    {
+                        chat.refused(me, &id);
+                    }
+                }
                 (At::Dm(_), Some(_)) | (_, None) => {}
             }
             attach
         })
         .inner;
+    let stored = |at: &At| match *at {
+        At::Channel(index, channel) => Ask::Attach(servers[index].address.clone(), channel),
+        At::Dm(peer) => Ask::AttachDm(peer),
+    };
     match (attach, at, live_at) {
-        (Some(false), At::Channel(index, channel), _) => {
-            files.ask(
-                ui.ctx(),
-                Ask::Attach(servers[index].address.clone(), channel),
-            );
-        }
-        (Some(false), At::Dm(peer), _) => files.ask(ui.ctx(), Ask::AttachDm(peer)),
-        (Some(true), _, Some((index, channel))) => {
+        (Some(Attach::Upload), at, _) => files.ask(ui.ctx(), stored(&at)),
+        (Some(Attach::Photo), at, _) => files.take_photo(ui.ctx(), stored(&at)),
+        (Some(Attach::Live), _, Some((index, channel))) => {
             files.ask(ui.ctx(), Ask::Live(servers[index].address.clone(), channel));
         }
-        (Some(true), _, None) => *toast = Some((t!("home.waiting_try_again").into(), now + 6.0)),
+        (Some(Attach::Live), _, None) => {
+            *toast = Some((t!("home.waiting_try_again").into(), now + 6.0));
+        }
         (None, ..) => {}
     }
-    if online && hovered {
+    if writable && hovered {
         drop_zone(ui, &title, max_files);
     }
     // The server a message's files and live offer come from.
@@ -5849,6 +6253,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
     };
     for (at, msg) in chat.messages.iter().enumerate() {
         if matches!(msg.body, Body::Friend(signal, _) if !friends::shown(signal))
+            || chat.deleting(&msg.id)
             || matches!(
                 msg.body,
                 Body::Poke(_) | Body::PollPart(_) | Body::VoiceRequest(_)
@@ -6062,7 +6467,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
             }
             let start = after != Some((out.person, false));
             after = Some((out.person, false));
-            if let Some(retry) = outgoing(ui, chat, out, start, dir, key, online) {
+            if let Some(retry) = outgoing(ui, chat, out, start, dir, key, writable) {
                 resend = Some((out.draft.id, retry));
             }
         }
@@ -6122,9 +6527,10 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
     }
     chat.content_height = content;
     // A DM asks each copy on its own, so one slow server doesn't hold up the others.
+    // Asked about a screen and a half before the top, so it is usually there in time.
     if settled
         && online
-        && output.state.clamped_offset().y < 4.0
+        && output.state.clamped_offset().y < output.inner_rect.height() * 1.5
         && (!chat.loading || matches!(at, At::Dm(_)))
         && !chat.at_start
         && chat.keep_scroll.is_none()
@@ -6180,9 +6586,15 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
             emoji_picker.open_for_reaction(ui.ctx(), composer_id(key));
         }
         Some(Pick::Poll(part)) => {
-            if let Some(draft) = poll_draft(key, String::new(), part) {
+            if let Some(mut draft) = poll_draft(key, String::new(), part) {
+                chat.vote(me, &mut draft, now_secs());
+                let id = draft.id;
                 match at {
-                    At::Channel(index, _) => servers[index].send(Command::Send(draft)),
+                    At::Channel(index, _) => {
+                        if !servers[index].sends(Command::Send(draft)) {
+                            chat.unvote(me, &id);
+                        }
+                    }
                     At::Dm(peer) => send_dm(servers, &targets, chat, toast, now, (me, peer), draft),
                 }
             }
@@ -6299,20 +6711,24 @@ fn send_dm(
             .find(|msg| msg.id == original && msg.person == me)
             .map(|msg| &msg.replicas)
     });
-    let mut sent = false;
+    let mut sent = 0;
     for server in targets.iter().map(|index| &servers[*index]) {
-        if server.status != Status::Online
+        if !server.status.takes_messages()
             || holders.is_some_and(|holders| !holders.contains(&server.address))
         {
             continue;
         }
-        server.send(Command::Send(Draft {
+        let copy = Command::Send(Draft {
             peer: Some(peer),
             ..draft.clone()
-        }));
-        sent = true;
+        });
+        sent += usize::from(server.sends(copy));
     }
+    // What showed at once goes back only when every copy failed.
+    chat.sending_to(&draft.id, sent.max(1));
+    let sent = sent > 0;
     if !sent && draft.poll.is_some() {
+        chat.unvote(me, &draft.id);
         *toast = Some((t!("home.waiting_try_again").into(), now + 6.0));
     } else if !sent {
         if let Some(draft) = chat.unsent(draft) {
@@ -6484,7 +6900,7 @@ fn dm_title(ui: &mut Ui, home: &Home, peer: Id) -> Option<(usize, person::Pick)>
                     ui.label(ui::title(&name));
                 });
                 let row = row.response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                pick = person::interact(ui, &row, &target, false);
+                pick = person::interact(ui, &row, &target);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let size = Vec2::splat(ui::ICON_BUTTON);
                     let button =
@@ -6494,7 +6910,6 @@ fn dm_title(ui: &mut Ui, home: &Home, peer: Id) -> Option<(usize, person::Pick)>
                         person::popup_id(&button, &target),
                         &button,
                         &name,
-                        false,
                         |ui| target.card(ui),
                     );
                     pick = pick.take().or(card.flatten());
@@ -6597,7 +7012,18 @@ pub fn toast_line(ui: &mut Ui, toast: &mut Option<(String, f64)>) {
     }
 }
 
-/// Returns a message to send, and whether a file was chosen to attach: stored (`false`) or live.
+/// What the composer's ➕ menu chose to attach.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Attach {
+    /// Stored files, from the picker.
+    Upload,
+    /// A file sent directly to people online now.
+    Live,
+    /// Phones: a photo taken with the camera, stored like an upload.
+    Photo,
+}
+
+/// Returns a message to send, and what was chosen to attach.
 #[allow(clippy::too_many_arguments)]
 fn composer(
     ui: &mut Ui,
@@ -6608,7 +7034,7 @@ fn composer(
     hint: &str,
     (emoji_picker, scope): (&mut Picker, &picker::Scope),
     (toast, now): (&mut Option<(String, f64)>, f64),
-) -> (Option<Command>, Option<bool>) {
+) -> (Option<Command>, Option<Attach>) {
     // Slow mode: after a new message here, the next waits (edits and reactions don't).
     let slow = slow_mode::wait(dir, &channel);
     let waiting = slow_mode::left(chat, now);
@@ -6704,13 +7130,19 @@ fn composer(
                         .hint(t!("home.upload_file_help"))
                         .enabled(files::PICKER && !new);
                     if m.add(upload).clicked() {
-                        attach = Some(false);
+                        attach = Some(Attach::Upload);
+                    }
+                    if files::TAKE_PHOTO {
+                        let photo = Item::new("📷", t!("home.take_photo")).enabled(!new);
+                        if m.add(photo).clicked() {
+                            attach = Some(Attach::Photo);
+                        }
                     }
                     let live = Item::new("📡", t!("home.send_live"))
                         .hint(t!("home.send_live_help"))
                         .enabled(files::PICKER && !new);
                     if m.add(live).on_hover_text(t!("call.direct_chat")).clicked() {
-                        attach = Some(true);
+                        attach = Some(Attach::Live);
                     }
                     let poll = Item::new("📊", t!("polls.create")).hint(t!("polls.create_help"));
                     if m.add(poll).clicked() {
@@ -6852,10 +7284,15 @@ fn composer(
     let focused = field.has_focus() || field.lost_focus();
     // Up in an empty box edits your last message here, like other chat apps.
     if field.has_focus() && up && chat.draft.is_empty() && chat.editing.is_none() {
-        let last = chat.messages.iter().rev().find_map(|msg| match &msg.body {
+        // As it shows: with my edit on its way, and not while it is being deleted.
+        let last = (chat.messages.iter().rev()).find_map(|msg| match &msg.body {
             Body::Text(text)
-                if msg.person == dir.me && msg.live.is_none() && msg.sticker.is_none() =>
+                if msg.person == dir.me
+                    && msg.live.is_none()
+                    && msg.sticker.is_none()
+                    && !chat.deleting(&msg.id) =>
             {
+                let text = chat.edit_sending(msg).unwrap_or(text);
                 Some((
                     msg.id,
                     markdown::cached(ui, text).map_source(text, |s| emoji::plain(s).into_owned()),
@@ -7282,6 +7719,22 @@ fn message(
 ) -> Option<Pick> {
     let names = |person: &Id| member_name(dir, person);
     let me = dir.me;
+    // My edit on its way shows in place of what the server has, dimmed below.
+    let sending = chat
+        .edit_sending(msg)
+        .filter(|_| matches!(msg.body, Body::Text(_)));
+    let pending;
+    let msg = match sending {
+        Some(text) => {
+            pending = Msg {
+                body: Body::Text(text.to_owned()),
+                ..msg.clone()
+            };
+            &pending
+        }
+        None => msg,
+    };
+    let sending = sending.is_some();
     if let Body::Notice {
         name,
         action,
@@ -7396,13 +7849,22 @@ fn message(
                                 let jumbo = emoji::jumbo(text)
                                     && msg.files.is_empty()
                                     && msg.live.is_none();
-                                mention.doc.show(
-                                    ui,
-                                    dir,
-                                    &mention,
-                                    jumbo,
-                                    chat.edited.contains_key(&(msg.person, msg.id)),
-                                );
+                                // An edit on its way is dimmed, as a message sending is.
+                                ui.scope(|ui| {
+                                    if sending {
+                                        ui.multiply_opacity(0.6);
+                                    }
+                                    mention.doc.show(
+                                        ui,
+                                        dir,
+                                        &mention,
+                                        jumbo,
+                                        sending || chat.edited.contains_key(&(msg.person, msg.id)),
+                                    );
+                                });
+                                if sending {
+                                    ui.label(ui::caption(t!("home.sending")));
+                                }
                                 for link in mention.doc.invites() {
                                     if invite_card(ui, embeds.servers, link) {
                                         invite = Some(Pick::Invite(link.clone()));
@@ -7468,7 +7930,7 @@ fn message(
     let can_report = live && report::reportable(&msg.body, mine);
     let mut pick = invite;
     if let (Some(trigger), Some((index, profile))) = (&trigger, profile)
-        && let Some(action) = person::profile(ui, trigger, &profile, false)
+        && let Some(action) = person::profile(ui, trigger, &profile)
     {
         pick = Some(Pick::Profile(index, msg.person, action));
     }
@@ -7877,6 +8339,7 @@ fn sticker(ui: &mut Ui, dir: &Directory, id: Option<&Id>, name: &str) {
 fn dialog_title(home: &Home, dialog: &Dialog) -> String {
     match dialog {
         Dialog::ServerName(..) => t!("home.server_name").into(),
+        Dialog::Folder(..) => t!("rail.folder_settings").into(),
         Dialog::MyName(..) => t!("home.your_name_dialog").into(),
         Dialog::Category(..) => t!("home.create_category").into(),
         Dialog::Channel { .. } => t!("home.create_channel").into(),
@@ -7931,12 +8394,18 @@ fn dialogs(ctx: &egui::Context, home: &mut Home) {
     let mut person_action = None;
     // A server's own name, or `None` for "Use my default name".
     let mut name_choice: Option<(usize, Option<String>)> = None;
+    let mut folder_edit = None;
     let default_name = home.voice.audio.settings().display_name;
     let ((), dismissed) = ui::dialog(ctx, "dialog", &title, |ui| match dialog {
         Dialog::ServerName(index, name) => {
             ui.label(t!("home.server_name_help"));
             if text_dialog(ui, name, t!("common.save"), &mut close) {
                 command = Some((*index, Command::SetServerName(name.trim().to_owned())));
+            }
+        }
+        Dialog::Folder(id, name, color) => {
+            if rail_order::folder_dialog(ui, name, color, &mut close) {
+                folder_edit = Some((id.clone(), name.clone(), color.clone()));
             }
         }
         Dialog::MyName(index, name) => {
@@ -8394,6 +8863,10 @@ fn dialogs(ctx: &egui::Context, home: &mut Home) {
             });
         }
     });
+    if let Some((id, name, color)) = folder_edit {
+        home.edit_folder(&id, &name, &color);
+        close = true;
+    }
     if let Some((index, choice)) = name_choice {
         let address = home.servers[index].address.clone();
         let mut name = None;
@@ -8413,7 +8886,17 @@ fn dialogs(ctx: &egui::Context, home: &mut Home) {
     if let Some((index, command)) = command {
         // Picking another server for a DM report looks its reviewers up, dialog open.
         let looking_up = matches!(command, Command::ReportRecipients { .. });
-        home.servers[index].send(command);
+        let deleted = match &command {
+            Command::Delete(channel, id, ..) => Some((*channel, *id)),
+            _ => None,
+        };
+        // A deleted message goes at once; it comes back if the delete fails.
+        if home.servers[index].sends(command)
+            && let Some((channel, id)) = deleted
+            && let Some(chat) = home.servers[index].chats.get_mut(&channel)
+        {
+            chat.hide(&id);
+        }
         close |= !looking_up;
     }
     if let Some((peer, id)) = delete_dm {
@@ -8537,6 +9020,9 @@ mod tests {
                         presence: Presence::Online,
                         hide_offline: false,
                         bio: None,
+                        status: None,
+                        local_time: None,
+                        banner: None,
                         voice_muted: false,
                         timeout_until: None,
                     }]
@@ -8622,6 +9108,9 @@ mod tests {
                 presence: Presence::Online,
                 hide_offline: false,
                 bio: None,
+                status: None,
+                local_time: None,
+                banner: None,
                 voice_muted: false,
                 timeout_until: None,
             }]
@@ -8746,6 +9235,7 @@ mod tests {
     mod diagram;
     mod dialogs;
     mod directory_reports;
+    mod dm_order;
     mod emoji;
     mod empty_categories;
     mod file_limits;
@@ -8763,6 +9253,7 @@ mod tests {
     mod message_spacing;
     mod new_members;
     mod nsfw;
+    mod optimistic;
     mod outbox;
     mod presence;
     mod rail;
@@ -8782,6 +9273,7 @@ mod tests {
     mod takedown;
     mod timeouts;
     mod touch;
+    mod unread_check;
     mod uploads;
     mod voice_limit;
 
@@ -8830,6 +9322,9 @@ mod tests {
             presence: Presence::Online,
             hide_offline: false,
             bio: None,
+            status: None,
+            local_time: None,
+            banner: None,
             voice_muted: false,
             timeout_until: None,
         };
@@ -9603,6 +10098,9 @@ mod tests {
             presence: Presence::Online,
             hide_offline: false,
             bio: None,
+            status: None,
+            local_time: None,
+            banner: None,
             voice_muted: false,
             timeout_until: None,
         }]

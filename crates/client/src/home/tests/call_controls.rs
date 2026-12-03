@@ -10,6 +10,12 @@ use egui_kittest::{
 
 type Screen = (Home, crate::update::Updater, crate::keystore::Keystore);
 
+/// Rest the pointer on the call, where its floating header and buttons show.
+fn hover_call(h: &mut Harness<'_, Option<Screen>>, size: Vec2) {
+    h.hover_at(egui::pos2(size.x * 0.7, 160.0));
+    h.run_steps(4);
+}
+
 fn in_call(dark: bool, size: Vec2, data: &std::path::Path) -> Harness<'static, Option<Screen>> {
     let (mut base, _sent) = files_harness(dark);
     let mut home = base.state_mut().take().unwrap();
@@ -165,6 +171,7 @@ fn tablets_and_desktops_keep_controls_in_the_sidebar() {
             // The chat shows beside the call as before, and the only leave button is
             // the voice panel's in the sidebar.
             assert!(!home(&h).layout.call_split().chat_hidden);
+            hover_call(&mut h, size);
             assert!(h.query_by_label(t!("layout.hide_chat")).is_some());
             let leave = h.get_by_label(t!("call.leave")).rect();
             let sidebar = RAIL_WIDTH + home(&h).layout.channels;
@@ -590,6 +597,7 @@ fn the_whole_call_goes_full_screen() {
             assert!(
                 h.query_by_label(t!("call.voice_connected")).is_some() || home(&h).layout.phone
             );
+            hover_call(&mut h, size);
             h.get_by_label(t!("call.full_screen")).click();
             h.run_steps(3);
             assert!(home(&h).voice.stage.whole);
@@ -619,6 +627,7 @@ fn the_whole_call_goes_full_screen() {
             assert!(!home(&h).voice.stage.whole);
             assert!(home(&h).voice.call.is_some());
 
+            hover_call(&mut h, size);
             h.get_by_label(t!("call.full_screen")).click();
             h.run_steps(3);
             h.get_by_label(t!("call.exit_full_screen")).click();
@@ -925,4 +934,276 @@ fn share_dialog_picks_from_pictures() {
             assert_eq!((s.screen_height, s.screen_fps), (Some(1440), 60));
         }
     }
+}
+
+/// The biggest "Ann" button: the sidebar lists her too.
+fn ann_tile(h: &Harness<'_, Option<Screen>>) -> egui::Rect {
+    h.get_all_by_role_and_label(egui::Role::Button, "Ann")
+        .map(|node| node.rect())
+        .max_by(|a, b| a.area().total_cmp(&b.area()))
+        .unwrap()
+}
+
+/// A left click at `pos` at `time` seconds.
+fn click_at(h: &mut Harness<'_, Option<Screen>>, pos: egui::Pos2, time: f64) {
+    h.input_mut().time = Some(time);
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(3);
+}
+
+/// A click on someone's tile focuses them and a later one lets go; a double click
+/// (two clicks within egui's 0.3 seconds) focuses once instead of flashing.
+#[test]
+fn a_click_focuses_a_tile_and_a_double_click_keeps_it() {
+    let data = tempfile::tempdir().unwrap();
+    let size = Vec2::new(1100.0, 700.0);
+    let mut h = in_call(true, size, data.path());
+    let before = ann_tile(&h).area();
+    let spot = ann_tile(&h).center();
+    click_at(&mut h, spot, 10.0);
+    let focused = ann_tile(&h).area();
+    assert!(focused > before * 1.5, "{before} -> {focused}");
+    let spot = ann_tile(&h).center();
+    click_at(&mut h, spot, 12.0);
+    assert!(ann_tile(&h).area() < focused, "a later click lets go");
+
+    let spot = ann_tile(&h).center();
+    click_at(&mut h, spot, 20.0);
+    click_at(&mut h, spot, 20.2);
+    let area = ann_tile(&h).area();
+    assert!(area > before * 1.5, "still focused: {before} -> {area}");
+}
+
+/// A right click on a tile keeps the person menu, and its Profile item opens the
+/// card with their bio, in whole-call full screen too.
+#[test]
+fn a_tiles_menu_keeps_its_items_and_opens_the_card() {
+    const BIO: &str = "Plays the cello on Sundays";
+    let data = tempfile::tempdir().unwrap();
+    let size = Vec2::new(1100.0, 700.0);
+    for whole in [false, true] {
+        let mut h = in_call(true, size, data.path());
+        {
+            let home = &mut h.state_mut().as_mut().unwrap().0;
+            let mut members = home.servers[0].dir.members.edit();
+            let ann = members.iter_mut().find(|m| m.person == ANN).unwrap();
+            ann.bio = Some(BIO.into());
+            drop(members);
+            home.voice.stage.whole = whole;
+        }
+        h.run_steps(3);
+        h.get_all_by_role_and_label(egui::Role::Button, "Ann")
+            .max_by(|a, b| a.rect().area().total_cmp(&b.rect().area()))
+            .unwrap()
+            .click_secondary();
+        h.run_steps(3);
+        assert!(
+            h.query_by_label(t!("common.details")).is_some(),
+            "the person menu"
+        );
+        assert!(h.query_by_label(BIO).is_none(), "no card yet");
+        h.get_by_label(t!("person.profile")).click();
+        h.run_steps(3);
+        assert!(h.query_by_label(BIO).is_some(), "the card, whole: {whole}");
+        assert_eq!(h.state().as_ref().unwrap().0.voice.stage.whole, whole);
+    }
+}
+
+/// On a touch screen, a long press on a tile opens the person menu and a tap on
+/// Profile shows the card, though a lifted finger leaves no pointer position.
+#[test]
+fn a_long_press_on_a_tile_opens_the_card_on_touch() {
+    use super::touch::finger;
+    use egui::TouchPhase;
+    const BIO: &str = "Plays the cello on Sundays";
+    let data = tempfile::tempdir().unwrap();
+    let mut h = in_call(true, Vec2::new(1100.0, 700.0), data.path());
+    {
+        let home = &mut h.state_mut().as_mut().unwrap().0;
+        let mut members = home.servers[0].dir.members.edit();
+        let ann = members.iter_mut().find(|m| m.person == ANN).unwrap();
+        ann.bio = Some(BIO.into());
+    }
+    h.run_steps(3);
+    let spot = ann_tile(&h).center();
+    finger(&mut h, TouchPhase::Start, spot);
+    h.run_steps(8);
+    finger(&mut h, TouchPhase::End, spot);
+    h.run_steps(2);
+    let profile = h.get_by_label(t!("person.profile")).rect().center();
+    finger(&mut h, TouchPhase::Start, profile);
+    finger(&mut h, TouchPhase::End, profile);
+    h.run_steps(3);
+    assert!(h.query_by_label(BIO).is_some(), "the card shows");
+}
+
+/// A click on a tile that closes an open menu only closes it.
+#[test]
+fn a_click_that_closes_a_menu_does_not_focus() {
+    let data = tempfile::tempdir().unwrap();
+    let mut h = in_call(true, Vec2::new(1100.0, 700.0), data.path());
+    let before = ann_tile(&h).area();
+    h.get_all_by_role_and_label(egui::Role::Button, "Ann")
+        .max_by(|a, b| a.rect().area().total_cmp(&b.rect().area()))
+        .unwrap()
+        .click_secondary();
+    h.run_steps(3);
+    assert!(h.query_by_label(t!("common.details")).is_some(), "the menu");
+    let spot = ann_tile(&h).left_top() + Vec2::splat(12.0);
+    click_at(&mut h, spot, 10.0);
+    assert!(h.query_by_label(t!("common.details")).is_none(), "closed");
+    let after = ann_tile(&h).area();
+    assert!(after < before * 1.5, "not focused: {before} -> {after}");
+}
+
+/// Off the call the floating header is only faded out, so screen readers still
+/// find it, and it shows while one of its buttons has keyboard focus.
+#[test]
+fn the_floating_header_stays_for_keyboards_and_screen_readers() {
+    let data = tempfile::tempdir().unwrap();
+    let size = Vec2::new(1100.0, 700.0);
+    let mut h = in_call(true, size, data.path());
+    h.state_mut().as_mut().unwrap().0.layout.split.chat_hidden = false;
+    h.hover_at(egui::pos2(5.0, size.y - 5.0));
+    h.run_steps(8);
+    assert!(h.query_by_label(t!("call.full_screen")).is_some());
+    assert!(h.query_by_label(t!("layout.hide_chat")).is_some());
+    capture(&mut h, size, true, "header-faded");
+    h.get_by_label(t!("call.full_screen")).focus();
+    h.run_steps(8);
+    assert!(h.ctx.memory(|m| m.focused()).is_some());
+    capture(&mut h, size, true, "header-focused");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(home(&h).voice.stage.whole);
+}
+
+/// A call too narrow for the floating header (a tablet with the chat beside a 20%
+/// call) gets the full-width header, with every button inside the window.
+#[test]
+fn a_narrow_call_keeps_the_full_header() {
+    let data = tempfile::tempdir().unwrap();
+    for dark in [true, false] {
+        let size = Vec2::new(820.0, 1180.0);
+        let mut h = in_call(dark, size, data.path());
+        let split = &mut h.state_mut().as_mut().unwrap().0.layout.split;
+        split.chat_hidden = false;
+        split.side_by_side = true;
+        split.ratio = 0.2;
+        h.run_steps(4);
+        let full = h.get_by_label(t!("call.full_screen")).rect();
+        assert!(full.right() <= size.x && full.left() >= 0.0, "{full:?}");
+        assert!(full.top() < 80.0, "in the header: {full:?}");
+        capture(&mut h, size, dark, "narrow-call");
+    }
+}
+
+/// A short window with the chat below a call dragged small still shows the tiles:
+/// the call keeps room for its header, its chat button and a row of tiles.
+#[test]
+fn a_short_call_over_the_chat_keeps_its_tiles() {
+    let data = tempfile::tempdir().unwrap();
+    let size = Vec2::new(760.0, 480.0);
+    let mut h = in_call(true, size, data.path());
+    let split = &mut h.state_mut().as_mut().unwrap().0.layout.split;
+    split.chat_hidden = false;
+    split.side_by_side = false;
+    split.ratio = 0.2;
+    h.run_steps(4);
+    let tile = h
+        .get_all_by_role_and_label(egui::Role::Button, "Ann")
+        .map(|node| node.rect())
+        .max_by(|a, b| a.area().total_cmp(&b.area()))
+        .unwrap();
+    assert!(tile.height() >= 40.0 && tile.width() >= 40.0, "{tile:?}");
+    capture(&mut h, size, true, "short-call");
+}
+
+/// With the chat beside a narrow call and the member list open, the header is
+/// too narrow for all eight buttons: the call's own go in one menu, and every
+/// button stays inside the pane.
+#[test]
+fn a_narrow_header_keeps_every_button_inside() {
+    let data = tempfile::tempdir().unwrap();
+    let size = Vec2::new(820.0, 1180.0);
+    let mut h = in_call(true, size, data.path());
+    {
+        let layout = &mut h.state_mut().as_mut().unwrap().0.layout;
+        layout.split.chat_hidden = false;
+        layout.split.side_by_side = true;
+        layout.split.ratio = 0.2;
+        if !layout.members_shown() {
+            layout.toggle_members();
+        }
+    }
+    h.run_steps(4);
+    let layout = &home(&h).layout;
+    assert!(layout.members_shown());
+    let left = RAIL_WIDTH + layout.channels;
+    let right = size.x - layout.members;
+    for label in [
+        t!("layout.hide_members"),
+        t!("layout.chat_below"),
+        t!("layout.hide_call"),
+        t!("call.more"),
+        t!("files.shared_show"),
+        t!("gallery.show"),
+    ] {
+        // The header's own: the voice panel has a More button too.
+        let button = (h.query_all_by_label(label).map(|node| node.rect()))
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .unwrap();
+        assert!(
+            button.left() >= left && button.right() <= right,
+            "{label} at {button:?} is outside {left}..{right}"
+        );
+    }
+    capture(&mut h, size, true, "narrow-header");
+    (h.query_all_by_label(t!("call.more")))
+        .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .unwrap()
+        .click();
+    h.run_steps(3);
+    h.get_by_label(t!("call.full_screen")).click();
+    h.run_steps(3);
+    assert!(home(&h).voice.stage.whole);
+}
+
+/// Enter on the chat button shows the chat, and a second Enter hides it again:
+/// the new chat pane doesn't hand the button's focus to the member list's.
+#[test]
+fn two_enters_on_the_chat_button_toggle_the_chat() {
+    let data = tempfile::tempdir().unwrap();
+    let size = Vec2::new(1100.0, 700.0);
+    let mut h = in_call(true, size, data.path());
+    h.state_mut().as_mut().unwrap().0.layout.split.chat_hidden = true;
+    h.run_steps(4);
+    let members = home(&h).layout.members_shown();
+    h.get_by_label(t!("layout.show_chat")).focus();
+    h.run_steps(3);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(
+        !home(&h).layout.call_split().chat_hidden,
+        "first Enter shows it"
+    );
+    assert!(
+        h.get_by_label(t!("layout.hide_chat")).is_focused(),
+        "keeps focus"
+    );
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(
+        home(&h).layout.call_split().chat_hidden,
+        "second Enter hides it"
+    );
+    assert_eq!(home(&h).layout.members_shown(), members);
 }

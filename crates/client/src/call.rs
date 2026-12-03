@@ -60,7 +60,10 @@ mod stage;
 pub mod terminal;
 pub use panel::{Link, call_bar, device_choices, phone_controls};
 pub use share_picker::screen_dialog;
-pub use stage::{Stage, full_view, keep_clear, phone_self_view, stage, whole_controls};
+pub use stage::{
+    Stage, full_view, keep_clear, phone_self_view, stage, stage_tools, stage_tools_menu,
+    whole_controls,
+};
 
 pub struct Voice {
     pub external_phones: Vec<(
@@ -871,8 +874,7 @@ pub fn room_list(ui: &mut Ui, home: &Home, server: &Server, channel: &Id) -> Opt
             (row.response.interact(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
         row.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
         if !peer.unknown
-            && let Some(picked) =
-                person::interact(ui, &row, &Person::of(home, server, peer.person), false)
+            && let Some(picked) = person::interact(ui, &row, &Person::of(home, server, peer.person))
         {
             pick = Some((peer.person, picked));
         }

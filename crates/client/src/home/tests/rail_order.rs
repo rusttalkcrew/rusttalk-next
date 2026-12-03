@@ -1,24 +1,29 @@
 use super::*;
+use crate::rail::{Entry, Item};
 use egui_kittest::{Harness, kittest::Queryable};
 
-fn three_servers() -> Home {
+fn servers(names: &[(&str, u8)]) -> Home {
     let (mut fixture, _sent) = files_harness(true);
     let mut home = fixture.state_mut().take().unwrap();
     home.view = View::Server(0);
-    for (name, id) in [("Camp", 4), ("Lake", 5)] {
+    for (name, id) in names {
         let known = KnownServer {
             address: format!("https://{}.example.org/", name.to_lowercase())
                 .parse()
                 .unwrap(),
-            server_id: [id; 32],
+            server_id: [*id; 32],
             tls_fingerprint: None,
         };
         let mut server = new_server(known, name, home.servers[0].commands.clone());
         server.dir = home.servers[0].dir.clone();
-        server.dir.name = Some(name.into());
+        server.dir.name = Some((*name).into());
         home.servers.push(server);
     }
     home
+}
+
+fn three_servers() -> Home {
+    servers(&[("Camp", 4), ("Lake", 5)])
 }
 
 fn rail(home: Home, dark: bool, size: Vec2) -> Harness<'static, Home> {
@@ -41,6 +46,7 @@ fn rail(home: Home, dark: bool, size: Vec2) -> Harness<'static, Home> {
                 CentralPanel::default()
                     .frame(panel_frame(colors.main))
                     .show(ui, |_| {});
+                dialogs(ui.ctx(), home);
             },
             home,
         );
@@ -48,16 +54,51 @@ fn rail(home: Home, dark: bool, size: Vec2) -> Harness<'static, Home> {
     h
 }
 
-/// The rail's server names from top to bottom.
+/// The rail's buttons with these names from top to bottom.
 fn shown(h: &Harness<'_, Home>, names: &[&str]) -> Vec<String> {
     let mut found: Vec<(f32, String)> = (names.iter())
-        .map(|name| {
-            let rect = h.get_by_role_and_label(Role::Button, name).rect();
-            (rect.top(), name.to_string())
+        .filter_map(|name| {
+            let node = h.query_by_role_and_label(Role::Button, name)?;
+            Some((node.rect().top(), name.to_string()))
         })
         .collect();
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
     found.into_iter().map(|(_, name)| name).collect()
+}
+
+fn pointer(pos: egui::Pos2, pressed: Option<bool>) -> egui::Event {
+    match pressed {
+        None => egui::Event::PointerMoved(pos),
+        Some(pressed) => egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        },
+    }
+}
+
+/// Press on `from`, move to `to` in steps, and let go there (after `before_drop`).
+fn drag(
+    h: &mut Harness<'_, Home>,
+    from: egui::Pos2,
+    to: egui::Pos2,
+    before_drop: impl FnOnce(&mut Harness<'_, Home>),
+) {
+    h.event(pointer(from, None));
+    h.event(pointer(from, Some(true)));
+    h.run_steps(2);
+    for step in 1..=6 {
+        h.event(pointer(from + (to - from) * step as f32 / 6.0, None));
+        h.run_steps(1);
+    }
+    before_drop(h);
+    h.event(pointer(to, Some(false)));
+    h.run_steps(3);
+}
+
+fn button(h: &Harness<'_, Home>, name: &str) -> Rect {
+    h.get_by_role_and_label(Role::Button, name).rect()
 }
 
 #[test]
@@ -70,32 +111,9 @@ fn dragging_a_server_in_the_rail_saves_its_place() {
         assert_eq!(shown(&h, &names), names);
 
         // Lake goes above the first server.
-        let from = h
-            .get_by_role_and_label(Role::Button, "Lake")
-            .rect()
-            .center();
-        let to = h.get_by_role_and_label(Role::Button, &first).rect().top();
-        let pointer = |pos, pressed: Option<bool>| match pressed {
-            None => egui::Event::PointerMoved(pos),
-            Some(pressed) => egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            },
-        };
-        h.event(pointer(from, None));
-        h.event(pointer(from, Some(true)));
-        h.run_steps(2);
-        for step in 1..=6 {
-            let y = from.y + (to + 4.0 - from.y) * step as f32 / 6.0;
-            h.event(pointer(egui::pos2(from.x, y), None));
-            h.run_steps(1);
-        }
-        save(&mut h, "dragging", dark);
-        let end = egui::pos2(from.x, to + 4.0);
-        h.event(pointer(end, Some(false)));
-        h.run_steps(3);
+        let from = button(&h, "Lake").center();
+        let to = egui::pos2(from.x, button(&h, &first).top() + 4.0);
+        drag(&mut h, from, to, |h| save(h, "dragging", dark));
         assert_eq!(shown(&h, &names), ["Lake", first.as_str(), "Camp"]);
         let home = h.state();
         let saved = home.voice.audio.snapshot().server_order.clone();
@@ -107,6 +125,111 @@ fn dragging_a_server_in_the_rail_saves_its_place() {
     }
 }
 
+#[test]
+fn a_server_dropped_on_another_makes_a_folder_that_opens() {
+    for dark in [true, false] {
+        let home = servers(&[("Camp", 4), ("Lake", 5), ("Moor", 6)]);
+        let first = home.servers[0].name().to_owned();
+        let mut h = rail(home, dark, Vec2::new(1100., 700.));
+
+        // Lake onto Camp: a closed folder of the two, where Camp was.
+        let from = button(&h, "Lake").center();
+        let to = button(&h, "Camp").center();
+        drag(&mut h, from, to, |h| save(h, "merging", dark));
+        let folder = "Camp, Lake";
+        let names = [first.as_str(), folder, "Moor"];
+        assert_eq!(shown(&h, &names), names);
+        assert!(h.query_by_role_and_label(Role::Button, "Camp").is_none());
+        let folders = h.state().voice.audio.snapshot().server_folders.clone();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].servers.len(), 2);
+        save(&mut h, "folder-closed", dark);
+
+        // A click opens it, its servers under it.
+        h.get_by_role_and_label(Role::Button, folder).click();
+        h.run_steps(3);
+        let names = [first.as_str(), folder, "Camp", "Lake", "Moor"];
+        assert_eq!(shown(&h, &names), names);
+        save(&mut h, "folder-open", dark);
+
+        // Moor dragged between Camp and Lake joins the folder.
+        let from = button(&h, "Moor").center();
+        let gap = (button(&h, "Camp").bottom() + button(&h, "Lake").top()) / 2.0;
+        drag(&mut h, from, egui::pos2(from.x, gap), |_| {});
+        let folder = "Camp, Moor, Lake";
+        let names = [first.as_str(), folder, "Camp", "Moor", "Lake"];
+        assert_eq!(shown(&h, &names), names);
+
+        // Camp dragged below the folder leaves it.
+        let from = button(&h, "Camp").center();
+        let below = button(&h, "Lake").bottom() + 30.0;
+        drag(&mut h, from, egui::pos2(from.x, below), |_| {});
+        let folder = "Moor, Lake";
+        let names = [first.as_str(), folder, "Moor", "Lake", "Camp"];
+        assert_eq!(shown(&h, &names), names);
+    }
+}
+
+#[test]
+fn a_folder_gets_a_name_and_colour_from_its_settings() {
+    let home = three_servers();
+    let mut h = rail(home, true, Vec2::new(1100., 700.));
+    let home = h.state_mut();
+    let entries = crate::rail::new_folder(&home.rail(), 1, "f".into());
+    home.save_rail(&entries);
+    home.dialog = Some(Dialog::Folder("f".into(), String::new(), String::new()));
+    h.run_steps(2);
+    h.get_by_role(Role::TextInput).type_text("Games");
+    h.run_steps(1);
+    let blue = ui::ACCENTS.iter().find(|a| a.id == "blue").unwrap();
+    h.get_by_role_and_label(Role::RadioButton, blue.label())
+        .click();
+    h.run_steps(1);
+    save(&mut h, "folder-settings", true);
+    h.get_by_role_and_label(Role::Button, t!("common.save"))
+        .click();
+    h.run_steps(3);
+    let folder = h.state().voice.audio.snapshot().server_folders[0].clone();
+    assert_eq!(
+        (folder.name.as_str(), folder.color.as_str()),
+        ("Games", "blue")
+    );
+    assert!(h.query_by_role_and_label(Role::Button, "Games").is_some());
+}
+
+#[test]
+fn servers_and_folders_move_from_their_menus() {
+    let mut home = servers(&[("Camp", 4), ("Lake", 5), ("Moor", 6)]);
+    let order = |home: &Home| -> String {
+        (home.rail().iter())
+            .map(|entry| match entry {
+                Entry::Server(i) => i.to_string(),
+                Entry::Folder(_, members) => {
+                    let inside: Vec<String> = members.iter().map(|m| m.to_string()).collect();
+                    format!("[{}]", inside.join(""))
+                }
+            })
+            .collect()
+    };
+    assert_eq!(order(&home), "0123");
+    assert_eq!(home.can_step(&Item::Server(0)), (false, true));
+    home.rail_step(&Item::Server(2), true);
+    assert_eq!(order(&home), "0213");
+    home.save_rail(&crate::rail::new_folder(&home.rail(), 1, "f".into()));
+    assert_eq!(order(&home), "02[1]3");
+    home.save_rail(&crate::rail::apply(
+        &home.rail(),
+        &Item::Server(3),
+        &crate::rail::Place::InFolder("f".into(), None),
+    ));
+    assert_eq!(order(&home), "02[13]");
+    home.rail_step(&Item::Folder("f".into()), true);
+    assert_eq!(order(&home), "0[13]2");
+    home.rail_step(&Item::Server(3), true);
+    assert_eq!(order(&home), "0[31]2");
+    assert_eq!(home.can_step(&Item::Server(1)), (true, false));
+}
+
 fn save(h: &mut Harness<'_, Home>, name: &str, dark: bool) {
     if let Some(dir) = std::env::var_os("RUSTTALK_RAIL_ORDER_SCREENSHOTS") {
         let theme = if dark { "dark" } else { "light" };
@@ -116,47 +239,14 @@ fn save(h: &mut Harness<'_, Home>, name: &str, dark: bool) {
 }
 
 #[test]
-fn a_server_moves_up_and_down_from_its_menu() {
-    let mut home = three_servers();
-    assert_eq!(home.rail_order(), [0, 1, 2]);
-    assert_eq!(home.can_step(0), (false, true));
-    home.step_server(2, true);
-    assert_eq!(home.rail_order(), [0, 2, 1]);
-    home.step_server(0, false);
-    assert_eq!(home.rail_order(), [2, 0, 1]);
-    assert_eq!(home.can_step(1), (true, false));
-    home.step_server(1, false);
-    assert_eq!(home.rail_order(), [2, 0, 1]);
-}
-
-#[test]
 fn a_server_let_go_over_the_chat_stays_put() {
     let home = three_servers();
     let first = home.servers[0].name().to_owned();
     let mut h = rail(home, true, Vec2::new(1100., 700.));
-    let from = h
-        .get_by_role_and_label(Role::Button, "Lake")
-        .rect()
-        .center();
-    let to = h.get_by_role_and_label(Role::Button, &first).rect().top();
-    let button = |pos, pressed| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Default::default(),
-    };
-    h.event(egui::Event::PointerMoved(from));
-    h.event(button(from, true));
-    h.run_steps(2);
     // Up to the first server's height, but out over the chat.
-    for step in 1..=6 {
-        let t = step as f32 / 6.0;
-        let at = egui::pos2(from.x + 500.0 * t, from.y + (to + 4.0 - from.y) * t);
-        h.event(egui::Event::PointerMoved(at));
-        h.run_steps(1);
-    }
-    h.event(button(egui::pos2(from.x + 500.0, to + 4.0), false));
-    h.run_steps(3);
+    let from = button(&h, "Lake").center();
+    let to = egui::pos2(from.x + 500.0, button(&h, &first).top() + 4.0);
+    drag(&mut h, from, to, |_| {});
     let names = [first.as_str(), "Camp", "Lake"];
     assert_eq!(shown(&h, &names), names);
     assert!(h.state().voice.audio.snapshot().server_order.is_empty());

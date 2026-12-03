@@ -4,7 +4,7 @@ use eframe::egui::{Align, Label, Layout, ScrollArea, Ui, Vec2};
 use rusttalk_core::{client::FriendSignal, presence::Presence};
 
 use super::{
-    Home, Status, View, empty, face, pane_title,
+    Home, View, empty, face, pane_title,
     person::{self, Person},
 };
 use crate::{
@@ -27,10 +27,11 @@ const ROW: f32 = 52.0;
 const BUTTON: Vec2 = Vec2::splat(ui::ICON_BUTTON);
 
 impl Home {
-    /// Shared servers that are online, where a friend message can go now.
+    /// Shared servers where a friend message can go now: online, or reconnecting and
+    /// keeping it until back.
     pub(super) fn reachable(&self, person: &Id) -> Vec<usize> {
         (self.shared(person).into_iter())
-            .filter(|index| self.servers[*index].status == Status::Online)
+            .filter(|index| self.servers[*index].status.takes_messages())
             .collect()
     }
 
@@ -174,12 +175,12 @@ impl Home {
         self.friends.sort(peer, allow, self.newest_from(peer))
     }
 
-    /// Everyone with a DM, split into the normal list and message requests.
+    /// Everyone with a DM, split into the normal list and message requests, the
+    /// newest message first.
     pub(super) fn dm_split(&self) -> (Vec<Id>, Vec<Id>) {
-        let sorted = self
-            .dm_peers()
-            .into_iter()
-            .map(|peer| (peer, self.dm_sort(&peer)));
+        let mut peers = self.dm_peers();
+        peers.sort_by_cached_key(|peer| std::cmp::Reverse(self.dm_activity(peer)));
+        let sorted = peers.into_iter().map(|peer| (peer, self.dm_sort(&peer)));
         let (mut shown, mut requests) = (Vec::new(), Vec::new());
         for (peer, sort) in sorted {
             match sort {
@@ -189,6 +190,31 @@ impl Home {
             }
         }
         (shown, requests)
+    }
+
+    /// When the DM last had a shown message, from either of us, on any server.
+    fn dm_activity(&self, peer: &Id) -> i64 {
+        let seen = (self.replicas(peer).into_iter())
+            .filter_map(|(index, channel)| {
+                let server = &self.servers[index].address;
+                self.notify.activity.get(&(server.clone(), channel))
+            })
+            .map(|activity| activity.any);
+        let loaded = (self.threads.get(peer).into_iter())
+            .flat_map(|thread| thread.chat.messages.iter())
+            .filter(|msg| msg.moves_dm())
+            .map(|msg| msg.at);
+        seen.chain(loaded).max().unwrap_or(0)
+    }
+
+    /// A message left the DM: where it was the newest shown one, the next newest
+    /// still there orders the DM now.
+    pub(super) fn dm_message_gone(&mut self, peer: Id, id: Id) {
+        for (index, channel) in self.replicas(&peer) {
+            let server = self.servers[index].address.clone();
+            let newest = (self.threads.get(&peer)).and_then(|thread| thread.newest_shown(&server));
+            self.notify.untouched(&server, channel, id, newest);
+        }
     }
 
     /// The server time of their newest message loaded in the DM.
@@ -368,7 +394,7 @@ pub fn view(ui: &mut Ui, home: &mut Home) {
                         .filter(|i| home.servers[*i].member(person).is_some())
                     {
                         let target = Person::of(home, &home.servers[index], *person);
-                        if let Some(pick) = person::interact(ui, &row, &target, false) {
+                        if let Some(pick) = person::interact(ui, &row, &target) {
                             card = Some((index, *person, pick));
                         }
                     }

@@ -109,6 +109,90 @@ client address only (drop what the client sent). The API rate limits and bans
 by that address, so do not expose 8080 beyond the proxy. Invites use the
 domain without a pin: `rusttalk://talk.example.com/i/<code>#<server-id>`.
 
+## TCP tuning for far-away members
+
+Optional. These Linux kernel settings keep the app fast for members far from
+the server, for example Japan to Europe (about 280 ms round trip) on lossy
+hotel or mobile Wi-Fi. They are safe on any modern Linux host (kernel 4.9 or
+newer) and change only TCP: the API and its `/v1/events` WebSocket over HTTPS,
+and LiveKit media when a client can't use UDP and falls back to 7881/TCP.
+Voice and video over 7882/UDP are not affected.
+
+Save this as `/etc/sysctl.d/90-rusttalk-tcp.conf`:
+
+```ini
+# fq paces packets; BBR works best with it (kernels before 4.13 need it).
+net.core.default_qdisc = fq
+# BBR keeps throughput up on long, lossy paths where CUBIC backs off on every lost packet.
+net.ipv4.tcp_congestion_control = bbr
+# A chat connection that was quiet for a while keeps its speed instead of starting slow again.
+net.ipv4.tcp_slow_start_after_idle = 0
+# Keep little unsent data in the kernel, so new messages don't wait behind a backlog.
+net.ipv4.tcp_notsent_lowat = 16384
+```
+
+Check that BBR is available, load it if it is missing, and load it at boot:
+
+```sh
+sysctl net.ipv4.tcp_available_congestion_control
+sudo modprobe tcp_bbr
+echo tcp_bbr | sudo tee /etc/modules-load.d/bbr.conf
+```
+
+Apply and check:
+
+```sh
+sudo sysctl --system
+sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
+tc qdisc show
+```
+
+`default_qdisc` only applies to queues created after the change. Rebooting is
+simplest. Or replace the queue on the public network interface (on a
+multi-queue NIC this swaps `mq` for a single `fq`, which a reboot avoids) (`<public-interface>` is its
+name, such as `eth0`; `ip route get 1.1.1.1` shows it):
+
+```sh
+sudo tc qdisc replace dev <public-interface> root fq
+```
+
+**Docker.** Containers have their own network namespace, and the TCP
+connections from members end inside the `caddy` and `livekit` containers.
+Set `default_qdisc` and `tcp_congestion_control` on the host, not inside a
+container; containers started afterwards take the host's congestion control,
+so run `docker compose up -d --force-recreate` once. A new namespace starts
+`tcp_slow_start_after_idle` and `tcp_notsent_lowat` at the kernel defaults,
+so also set those two on the `caddy` and `livekit` services, for example in
+a `docker-compose.override.yml` next to `docker-compose.yml`:
+
+```yaml
+services:
+  caddy:
+    sysctls:
+      net.ipv4.tcp_slow_start_after_idle: 0
+      net.ipv4.tcp_notsent_lowat: 16384
+  livekit:
+    sysctls:
+      net.ipv4.tcp_slow_start_after_idle: 0
+      net.ipv4.tcp_notsent_lowat: 16384
+```
+
+Compose reads that file by itself only without `-f`; with
+`compose.proxy.yml`, add `-f docker-compose.override.yml` to each command,
+and set the two values on your own proxy's host instead of for `caddy`.
+
+To undo, delete the files and restore the defaults:
+
+```sh
+sudo rm -f /etc/sysctl.d/90-rusttalk-tcp.conf /etc/modules-load.d/bbr.conf
+sudo sysctl -w net.ipv4.tcp_congestion_control=cubic net.core.default_qdisc=fq_codel \
+  net.ipv4.tcp_slow_start_after_idle=1 net.ipv4.tcp_notsent_lowat=4294967295
+sudo tc qdisc replace dev <public-interface> root fq_codel
+```
+
+Remove `docker-compose.override.yml` too if you made one, then run
+`docker compose up -d --force-recreate`.
+
 ## TLS without a domain
 
 `make dev` generates a self-signed certificate valid for ten years. Caddy

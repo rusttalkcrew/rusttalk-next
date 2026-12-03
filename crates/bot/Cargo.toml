@@ -9,6 +9,10 @@ publish = false
 name = "rusttalk-bot"
 required-features = ["media"]
 
+[[example]]
+name = "loadtest"
+required-features = ["media"]
+
 [features]
 default = ["media"]
 media = ["dep:clap", "dep:livekit", "dep:tracing", "dep:tracing-subscriber", "dep:futures-util", "rusttalk-core/voice", "rusttalk-core/capture", "dep:tempfile"]
@@ -31,5 +35,5 @@ ed25519-dalek = { version = "2.2", default-features = false, features = ["fast",
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 sha2 = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots-no-provider", "stream"] }
 serde_json = "1"

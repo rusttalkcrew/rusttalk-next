@@ -3,10 +3,7 @@
 //!
 //! The on-screen keyboard doesn't send keys: it edits a text buffer that
 //! GameActivity's GameTextInput keeps, and winit drops the events that say it
-//! changed. The buffer holds a stretch of the focused egui field around its cursor
-//! (dots for secrets), so the keyboard can delete and correct what is there; each
-//! change the keyboard makes to it becomes the same change, at the same place, in
-//! the field. Moving the cursor in the field starts the buffer over there.
+//! changed. `keyboard` keeps that buffer and the focused egui field in step.
 
 #[cfg(target_os = "android")]
 pub use activity::*;
@@ -16,12 +13,9 @@ use std::{
     time::Duration,
 };
 
-use eframe::egui::{
-    Context, Event, Id, Key, Modifiers,
-    text::{CCursor, CCursorRange},
-    text_edit::TextEditState,
-};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
+
+use crate::keyboard::Buffer;
 
 /// GameTextInput's native text buffer (`DEFAULT_MAX_STRING_SIZE`), which never
 /// shrinks. It copies at most this minus the closing NUL, but keeps reporting the
@@ -30,11 +24,6 @@ const NATIVE_BUFFER: usize = 1 << 16;
 /// The keyboard's buffer is capped in UTF-16 units (Java's `LengthFilter`) so its
 /// modified UTF-8 (at most 3 bytes a unit) always fits the native buffer.
 const MAX_TYPED: i32 = ((NATIVE_BUFFER - 1) / 3) as i32;
-/// Characters of the field on each side of the cursor that the buffer holds.
-const CONTEXT: usize = 100;
-/// The most characters a buffer starts with (at most 2 UTF-16 units each), well
-/// under `MAX_TYPED`; a longer selection starts with an empty buffer instead.
-const MAX_SEED: usize = 1000;
 
 /// How many bytes of a reported text length GameTextInput really copied.
 fn copied(length: i32) -> usize {
@@ -62,64 +51,22 @@ fn whole_chars(bytes: &[u8]) -> &[u8] {
     &bytes[..end]
 }
 
-/// The keyboard's buffer: its text, and the selection in characters (sorted).
-#[derive(Clone, Default, PartialEq)]
-pub struct Buffer {
-    pub text: Zeroizing<String>,
-    pub selection: (usize, usize),
-}
-
 impl Buffer {
     /// From Java's modified UTF-8, with the selection in UTF-16 units as Java
-    /// counts them. Every copy of the text is wiped when dropped.
+    /// counts them (-1 for none: the end). Every copy of the text is wiped.
     pub fn from_java(bytes: &[u8], selection: (i32, i32)) -> Self {
         let units = Zeroizing::new(utf16_units(bytes));
-        // Room for the longest result, so the string never moves and leaves a copy.
-        let mut text = Zeroizing::new(String::with_capacity(units.len() * 3));
-        let mut starts = Vec::with_capacity(units.len());
-        let mut unit = 0;
-        for c in char::decode_utf16(units.iter().copied()) {
-            let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
-            starts.push(unit);
-            unit += c.len_utf16();
-            text.push(c);
-        }
-        // No selection (-1) means the end.
-        let at = |offset: i32| {
-            usize::try_from(offset).map_or(starts.len(), |o| starts.partition_point(|&s| s < o))
-        };
-        let (a, b) = (at(selection.0), at(selection.1));
-        Self {
-            text,
-            selection: (a.min(b), a.max(b)),
-        }
+        let unit = |offset: i32| usize::try_from(offset).unwrap_or(usize::MAX);
+        Self::from_utf16(&units, (unit(selection.0), unit(selection.1)))
     }
 
     /// To Java's modified UTF-8 ending in NUL, with the selection in UTF-16 units.
     pub fn to_java(&self) -> (Zeroizing<Vec<u8>>, (i32, i32)) {
-        // At most 6 bytes a character, so the vector never moves either.
-        let mut bytes = Zeroizing::new(Vec::with_capacity(self.text.len() * 2 + 1));
-        let (mut units, mut selection) = (0, (0, 0));
-        let mut count = 0;
-        for (index, c) in self.text.chars().enumerate() {
-            if index == self.selection.0 {
-                selection.0 = units;
-            }
-            if index == self.selection.1 {
-                selection.1 = units;
-            }
-            let mut pair = [0; 2];
-            for &unit in c.encode_utf16(&mut pair).iter() {
-                push_modified_utf8(&mut bytes, unit);
-            }
-            units += c.len_utf16();
-            count = index + 1;
-        }
-        if self.selection.0 >= count {
-            selection.0 = units;
-        }
-        if self.selection.1 >= count {
-            selection.1 = units;
+        let (units, selection) = self.to_utf16();
+        // At most 3 bytes a unit, so the vector never moves.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(units.len() * 3 + 1));
+        for &unit in units.iter() {
+            push_modified_utf8(&mut bytes, unit);
         }
         bytes.push(0);
         let as_i32 = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
@@ -166,262 +113,6 @@ fn utf16_units(bytes: &[u8]) -> Vec<u16> {
         i += len;
     }
     units
-}
-
-/// The field's text around its cursor, which the buffer starts with.
-#[derive(Clone, Default, PartialEq)]
-pub struct Seed {
-    pub text: Zeroizing<String>,
-    /// Where `text` starts in the field, in characters.
-    pub start: usize,
-}
-
-impl Seed {
-    /// Up to `CONTEXT` characters each side of `cursor`, at most `MAX_SEED` in
-    /// all; empty for a longer selection. Never for a secret field.
-    pub fn around(text: &str, cursor: (usize, usize)) -> Self {
-        let len = text.chars().count();
-        let (from, to) = (cursor.0.min(len), cursor.1.min(len));
-        let Some(room) = MAX_SEED.checked_sub(to - from) else {
-            return Self::default();
-        };
-        let context = CONTEXT.min(room / 2);
-        let start = from.saturating_sub(context);
-        let end = (to + context).min(len);
-        let mut seed = Zeroizing::new(String::with_capacity((end - start) * 4));
-        seed.extend(text.chars().skip(start).take(end - start));
-        Self { text: seed, start }
-    }
-}
-
-/// What the focused field shares with the keyboard (see `share_field`).
-#[derive(Clone)]
-struct SharedField {
-    field: Id,
-    cursor: (usize, usize),
-    /// Characters in the field.
-    len: usize,
-    secret: bool,
-    /// Empty for a secret.
-    seed: Seed,
-}
-
-fn shared_id() -> Id {
-    Id::unique("keyboard field")
-}
-
-/// The focused field shares its cursor and length, and unless it is `secret` its
-/// text around the cursor (`ui::share_with_keyboard`). Being secret is known before
-/// any text is looked at, so a secret never reaches the keyboard.
-pub fn share_field(
-    ctx: &Context,
-    field: Id,
-    text: &str,
-    cursor: Option<CCursorRange>,
-    secret: bool,
-) {
-    let Some(cursor) = cursor.map(sorted) else {
-        return;
-    };
-    let seed = match secret {
-        true => Seed::default(),
-        false => Seed::around(text, cursor),
-    };
-    let len = text.chars().count();
-    let shared = SharedField {
-        field,
-        cursor,
-        len,
-        secret,
-        seed,
-    };
-    ctx.data_mut(|data| data.insert_temp(shared_id(), shared));
-}
-
-/// Whether `field` shared itself.
-#[cfg(target_os = "android")]
-pub fn has_shared(ctx: &Context, field: Id) -> bool {
-    ctx.data(|data| data.get_temp::<SharedField>(shared_id()))
-        .is_some_and(|shared| shared.field == field)
-}
-
-/// Forget what the last field shared, unless it is `keep` (the newly focused one).
-#[cfg(target_os = "android")]
-pub fn forget_shared(ctx: &Context, keep: Option<Id>) {
-    if !keep.is_some_and(|field| has_shared(ctx, field)) {
-        ctx.data_mut(|data| data.remove::<SharedField>(shared_id()));
-    }
-}
-
-/// Start the buffer over for `field`, and where the field's cursor goes. A
-/// normal field's buffer starts with its text around the cursor; a secret field's
-/// starts empty, and on focus with the cursor at the end, as Android password
-/// fields do (Backspace deletes from the end).
-pub fn start(
-    ctx: &Context,
-    bridge: &mut Bridge,
-    field: Id,
-    cursor: (usize, usize),
-    on_focus: bool,
-) -> (usize, usize) {
-    let shared = ctx
-        .data(|data| data.get_temp::<SharedField>(shared_id()))
-        .filter(|shared| shared.field == field);
-    let (cursor, seed) = match shared {
-        Some(shared) if shared.secret && on_focus => ((shared.len, shared.len), Seed::default()),
-        Some(shared) if !shared.secret && shared.cursor == cursor => (cursor, shared.seed),
-        _ => (cursor, Seed::default()),
-    };
-    bridge.start(cursor, seed);
-    cursor
-}
-
-/// Turns changes of the keyboard's buffer into the same changes of the focused field.
-#[derive(Default)]
-pub struct Bridge {
-    /// The buffer as last applied.
-    last: Buffer,
-    /// Where the buffer starts in the field, and how many of the field's characters
-    /// it stands for (with an empty buffer: the selection its first change replaces).
-    anchor: usize,
-    region: usize,
-    /// The field's cursor after the last change.
-    expected: Option<(usize, usize)>,
-}
-
-/// What [`Bridge::update`] asks for.
-#[derive(Debug, Default, PartialEq)]
-pub struct Change {
-    /// Put the field's cursor here before this frame's events.
-    pub cursor: Option<(usize, usize)>,
-    /// Start the buffer over at the field's cursor.
-    pub restart: bool,
-}
-
-impl Bridge {
-    /// Start the buffer over with `seed`, if it holds the cursor; empty otherwise.
-    pub fn start(&mut self, cursor: (usize, usize), seed: Seed) {
-        let len = seed.text.chars().count();
-        *self = match seed.start <= cursor.0 && cursor.1 <= seed.start + len {
-            true => Self {
-                last: Buffer {
-                    selection: (cursor.0 - seed.start, cursor.1 - seed.start),
-                    text: seed.text,
-                },
-                anchor: seed.start,
-                region: len,
-                expected: Some(cursor),
-            },
-            false => Self {
-                anchor: cursor.0,
-                region: cursor.1 - cursor.0,
-                expected: Some(cursor),
-                ..Self::default()
-            },
-        };
-    }
-
-    /// What the keyboard's buffer should hold now.
-    pub fn buffer(&self) -> &Buffer {
-        &self.last
-    }
-
-    pub fn update(
-        &mut self,
-        cursor: (usize, usize),
-        buffer: &Buffer,
-        events: &mut Vec<Event>,
-    ) -> Change {
-        if self.expected != Some(cursor) {
-            // The cursor moved in the field: a tap, a key, or the app set the text.
-            return Change {
-                restart: true,
-                ..Change::default()
-            };
-        }
-        if buffer.text == self.last.text {
-            if buffer.selection == self.last.selection {
-                return Change::default();
-            }
-            let at = |c: usize| self.anchor + c.min(self.region);
-            let cursor = (at(buffer.selection.0), at(buffer.selection.1));
-            self.last.selection = buffer.selection;
-            self.expected = Some(cursor);
-            return Change {
-                cursor: Some(cursor),
-                restart: false,
-            };
-        }
-        let (old, new) = (&*self.last.text, &*buffer.text);
-        let (old_len, new_len) = (old.chars().count(), new.chars().count());
-        let same = |(a, b): &(char, char)| a == b;
-        let prefix = old.chars().zip(new.chars()).take_while(same).count();
-        let suffix = (old
-            .chars()
-            .rev()
-            .zip(new.chars().rev())
-            .take_while(same)
-            .count())
-        .min(old_len.min(new_len) - prefix);
-        let start = self.anchor + prefix;
-        let end = (self.anchor + self.region)
-            .saturating_sub(suffix)
-            .max(start);
-        let added = new_len - prefix - suffix;
-        let inserted: String = new.chars().skip(prefix).take(added).collect();
-        if inserted.contains('\n') {
-            // Newlines are text (egui drops a lone one as `Text`); only the
-            // keyboard's action key is Enter.
-            events.push(Event::Paste(inserted));
-        } else if !inserted.is_empty() {
-            events.push(Event::Text(inserted));
-        } else if start < end {
-            events.push(Event::Key {
-                key: Key::Delete,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            });
-        }
-        self.region = new_len;
-        self.last.text = buffer.text.clone();
-        // Where the field's cursor ends up; a different selection follows next frame.
-        self.last.selection = (prefix + added, prefix + added);
-        self.expected = Some((start + added, start + added));
-        Change {
-            cursor: Some((start, end)),
-            restart: false,
-        }
-    }
-}
-
-/// Wipe typed text from events egui is done with.
-pub fn wipe_text(events: &mut [Event]) {
-    for event in events {
-        if let Event::Text(text) | Event::Paste(text) = event {
-            text.zeroize();
-        }
-    }
-}
-
-/// The field's cursor or selection, in characters (sorted).
-pub fn cursor(ctx: &Context, field: Id) -> Option<(usize, usize)> {
-    let range = TextEditState::load(ctx, field)?.cursor.char_range()?;
-    Some(sorted(range))
-}
-
-fn sorted(range: CCursorRange) -> (usize, usize) {
-    let [a, b] = range.sorted_cursors();
-    (a.index.0, b.index.0)
-}
-
-pub fn set_cursor(ctx: &Context, field: Id, (a, b): (usize, usize)) {
-    if let Some(mut state) = TextEditState::load(ctx, field) {
-        let range = CCursorRange::two(CCursor::new(a), CCursor::new(b));
-        state.cursor.set_char_range(Some(range));
-        state.store(ctx, field);
-    }
 }
 
 /// Drops winit's "Unknown android_activity input event {event:?}", which holds the
@@ -475,62 +166,6 @@ impl fmt::Write for MessageStart {
             true => Ok(()),
             false => Err(fmt::Error),
         }
-    }
-}
-
-/// What the keyboard is set up for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Kind {
-    Normal,
-    /// Recovery words: shown, but no suggestions and no learning.
-    Private,
-    Password,
-}
-
-/// A step of the Java-thread job at the end of a frame.
-#[derive(Debug, PartialEq)]
-pub enum Step {
-    /// Overwrite the buffer a secret field used, then empty it.
-    Wipe,
-    /// Set the keyboard type (and the length cap it clears).
-    Settings(Kind),
-    /// Note the action key count: later presses belong to the new field.
-    CountActions,
-}
-
-/// Focus and keyboard type across frames. Both are decided at the end of a frame,
-/// so leaving a secret field and setting up the next field's keyboard are one job
-/// in that order: a keyboard that reconnects in between can't read the secret
-/// with learning on.
-#[derive(Default)]
-pub struct Focus {
-    pub focused: Option<Id>,
-    kind: Option<Kind>,
-    /// A secret field had focus since the buffer was last wiped.
-    secret: bool,
-}
-
-impl Focus {
-    /// `focused` at the end of a frame, and the kind of the field there if it
-    /// wants text. The steps to run, in order, and whether focus moved.
-    pub fn frame_end(&mut self, focused: Option<Id>, kind: Option<Kind>) -> (Vec<Step>, bool) {
-        let mut steps = Vec::new();
-        let moved = focused != self.focused;
-        if moved {
-            self.focused = focused;
-            if std::mem::take(&mut self.secret) {
-                steps.push(Step::Wipe);
-            }
-            steps.push(Step::CountActions);
-        }
-        if let Some(kind) = kind {
-            self.secret |= kind != Kind::Normal;
-            if self.kind != Some(kind) {
-                self.kind = Some(kind);
-                steps.push(Step::Settings(kind));
-            }
-        }
-        (steps, moved)
     }
 }
 
@@ -614,9 +249,9 @@ mod activity {
         window::WindowId,
     };
 
-    use super::{
-        Bridge, Buffer, Focus, KEYBOARD_CHECK, Kind, MAX_TYPED, NATIVE_BUFFER, Step, copied,
-        cursor, forget_shared, has_shared, keyboard_plan, set_cursor, start, whole_chars,
+    use super::{KEYBOARD_CHECK, MAX_TYPED, NATIVE_BUFFER, copied, keyboard_plan, whole_chars};
+    use crate::keyboard::{
+        Bridge, Buffer, Focus, Kind, Step, cursor, forget_shared, has_shared, set_cursor, start,
         wipe_text,
     };
 
@@ -1087,12 +722,7 @@ mod activity {
     /// in its own `files::temp_folder`, so `files::discard` removes only that one.
     /// Empty when cancelled or on failure.
     pub fn pick(kind: Pick, multiple: bool) -> Vec<PathBuf> {
-        let Some(app) = APP.get() else {
-            return Vec::new();
-        };
-        let (done, wait) = mpsc::channel();
-        *lock(&PICKED) = Some(done);
-        if let Err(error) = java(app, |env, activity| {
+        picked(|env, activity| {
             env.call_method(
                 activity,
                 jni_str!("pick"),
@@ -1100,7 +730,28 @@ mod activity {
                 &[JValue::Int(kind as i32), JValue::Bool(multiple)],
             )?
             .v()
-        }) {
+        })
+    }
+
+    /// Take a photo with the camera app and wait for it, like `pick`
+    /// (`MainActivity.takePhoto`). Asks for the camera permission first if needed.
+    pub fn take_photo() -> Vec<PathBuf> {
+        picked(|env, activity| {
+            env.call_method(activity, jni_str!("takePhoto"), jni_sig!("()V"), &[])?
+                .v()
+        })
+    }
+
+    /// Start a pick with `open`, wait for `pickDone`, then copy what was picked.
+    fn picked(
+        open: impl FnOnce(&mut jni::Env, &JObject) -> jni::errors::Result<()>,
+    ) -> Vec<PathBuf> {
+        let Some(app) = APP.get() else {
+            return Vec::new();
+        };
+        let (done, wait) = mpsc::channel();
+        *lock(&PICKED) = Some(done);
+        if let Err(error) = java(app, open) {
             tracing::warn!(%error, "opening the file picker failed");
             return Vec::new();
         }
@@ -1709,176 +1360,9 @@ mod activity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{RawInput, TextEdit};
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    const FIELD: &str = "field";
-
-    /// A focused egui field and the bridge in front of it.
-    struct Field {
-        ctx: Context,
-        text: String,
-        multiline: bool,
-        bridge: Bridge,
-    }
-
-    impl Field {
-        /// The buffer starts with the field's text around the cursor, as on a phone.
-        fn new(text: &str, multiline: bool, cursor: (usize, usize)) -> Self {
-            let mut field = Self {
-                ctx: Context::default(),
-                text: text.to_owned(),
-                multiline,
-                bridge: Bridge::default(),
-            };
-            field
-                .ctx
-                .memory_mut(|memory| memory.request_focus(Id::unique(FIELD)));
-            field.frame(Vec::new());
-            set_cursor(&field.ctx, Id::unique(FIELD), cursor);
-            field.frame(Vec::new());
-            let seed = Seed::around(&field.text, field.cursor());
-            field.bridge.start(field.cursor(), seed);
-            field
-        }
-
-        fn frame(&mut self, events: Vec<Event>) {
-            let input = RawInput {
-                events,
-                ..RawInput::default()
-            };
-            let (text, multiline) = (&mut self.text, self.multiline);
-            let mut output = self.ctx.run_ui(input, |ui| {
-                let edit = match multiline {
-                    true => TextEdit::multiline(text),
-                    false => TextEdit::singleline(text),
-                };
-                ui.add(edit.id(Id::unique(FIELD)));
-            });
-            output.textures_delta.clear();
-        }
-
-        fn cursor(&self) -> (usize, usize) {
-            cursor(&self.ctx, Id::unique(FIELD)).unwrap()
-        }
-
-        /// The keyboard's buffer is now `text`, selection in characters.
-        fn keyboard(&mut self, text: &str, selection: (usize, usize)) -> Change {
-            let buffer = Buffer {
-                text: Zeroizing::new(text.to_owned()),
-                selection,
-            };
-            let mut events = Vec::new();
-            let change = self.bridge.update(self.cursor(), &buffer, &mut events);
-            if let Some(range) = change.cursor {
-                set_cursor(&self.ctx, Id::unique(FIELD), range);
-            }
-            self.frame(events);
-            change
-        }
-    }
-
-    #[test]
-    fn typing_into_an_empty_field() {
-        let mut field = Field::new("", false, (0, 0));
-        field.keyboard("h", (1, 1));
-        field.keyboard("hi", (2, 2));
-        assert_eq!(field.text, "hi");
-        assert_eq!(field.cursor(), (2, 2));
-    }
-
-    #[test]
-    fn the_buffer_starts_with_the_text_around_the_cursor() {
-        let mut field = Field::new("hello world", false, (3, 3));
-        assert_eq!(&*field.bridge.buffer().text, "hello world");
-        assert_eq!(field.bridge.buffer().selection, (3, 3));
-        // Backspace right after tapping into the word. Which "l" went is
-        // ambiguous; the keyboard's cursor follows next frame.
-        field.keyboard("helo world", (2, 2));
-        assert_eq!(field.text, "helo world");
-        field.keyboard("helo world", (2, 2));
-        assert_eq!(field.cursor(), (2, 2));
-    }
-
-    #[test]
-    fn composing_in_the_middle_keeps_the_text_after_it() {
-        // "a|b": Japanese input composes にほん between them, then converts it.
-        let mut field = Field::new("ab", false, (1, 1));
-        field.keyboard("aにb", (2, 2));
-        field.keyboard("aにほんb", (4, 4));
-        field.keyboard("a日本b", (3, 3));
-        assert_eq!(field.text, "a日本b");
-        assert_eq!(field.cursor(), (3, 3));
-    }
-
-    #[test]
-    fn an_emoji_before_the_change_counts_as_one_character() {
-        let mut field = Field::new("😀ab", false, (2, 2));
-        field.keyboard("😀axb", (3, 3));
-        field.keyboard("😀axyb", (4, 4));
-        assert_eq!(field.text, "😀axyb");
-        assert_eq!(field.cursor(), (4, 4));
-    }
-
-    #[test]
-    fn typing_replaces_the_selection() {
-        let mut field = Field::new("hello world", false, (6, 11));
-        field.keyboard("hello there", (11, 11));
-        assert_eq!(field.text, "hello there");
-        assert_eq!(field.cursor(), (11, 11));
-    }
-
-    #[test]
-    fn an_empty_buffer_stands_for_the_selection() {
-        let mut field = Field::new("hello world", false, (6, 11));
-        field.bridge.start(field.cursor(), Seed::default());
-        field.keyboard("there", (5, 5));
-        assert_eq!(field.text, "hello there");
-    }
-
-    #[test]
-    fn autocorrect_replaces_the_word() {
-        let mut field = Field::new("", false, (0, 0));
-        field.keyboard("lonly", (5, 5));
-        field.keyboard("lonely ", (7, 7));
-        assert_eq!(field.text, "lonely ");
-    }
-
-    #[test]
-    fn deleting_across_the_composed_word() {
-        let mut field = Field::new("xy", false, (1, 1));
-        field.keyboard("xabcy", (4, 4));
-        // The keyboard selects "bc" (its composed part) and deletes it.
-        field.keyboard("xabcy", (2, 4));
-        assert_eq!(field.cursor(), (2, 4));
-        field.keyboard("xay", (2, 2));
-        assert_eq!(field.text, "xay");
-        assert_eq!(field.cursor(), (2, 2));
-    }
-
-    #[test]
-    fn newlines_stay_text_even_alone() {
-        let mut field = Field::new("", true, (0, 0));
-        field.keyboard("a\nb", (3, 3));
-        field.keyboard("a\nb\n", (4, 4));
-        assert_eq!(field.text, "a\nb\n");
-        let mut events = Vec::new();
-        let buffer = Buffer {
-            text: Zeroizing::new("a\nb\n\n".to_owned()),
-            selection: (5, 5),
-        };
-        field.bridge.update(field.cursor(), &buffer, &mut events);
-        assert!(matches!(&events[..], [Event::Paste(text)] if text == "\n"));
-    }
-
-    #[test]
-    fn moving_the_cursor_in_the_field_starts_over() {
-        let mut field = Field::new("abc", false, (3, 3));
-        field.keyboard("abcd", (4, 4));
-        set_cursor(&field.ctx, Id::unique(FIELD), (0, 0));
-        assert!(field.keyboard("abcde", (5, 5)).restart);
-        assert_eq!(field.text, "abcd");
-    }
+    use crate::keyboard::tests::Field;
 
     #[test]
     fn a_paste_over_64_kib() {
@@ -1912,17 +1396,6 @@ mod tests {
         assert_eq!(selection, (2, 4));
         assert_eq!(Buffer::from_java(b"ab", (-1, -1)).selection, (2, 2));
         assert_eq!(&*Buffer::from_java(&[0xff, b'a'], (0, 0)).text, "\u{fffd}a");
-    }
-
-    #[test]
-    fn seeds_stay_small() {
-        let seed = Seed::around(&"a".repeat(300), (150, 150));
-        assert_eq!((seed.start, seed.text.len()), (50, 200));
-        // A long selection gets less context, and one past the cap none at all.
-        let text = "b".repeat(5000);
-        let seed = Seed::around(&text, (1000, 1990));
-        assert_eq!((seed.start, seed.text.chars().count()), (995, 1000));
-        assert!(Seed::around(&text, (0, 4000)) == Seed::default());
     }
 
     #[test]
@@ -2003,54 +1476,6 @@ mod tests {
         assert_eq!(
             keyboard_plan(false, false, 800, false),
             plan(false, false, None)
-        );
-    }
-
-    #[test]
-    fn leaving_a_secret_field_wipes_before_the_next_keyboard_type() {
-        let mut focus = Focus::default();
-        let (password, name) = (Id::unique("password"), Id::unique("name"));
-        let (steps, moved) = focus.frame_end(Some(password), Some(Kind::Password));
-        assert!(moved);
-        assert_eq!(steps, [Step::CountActions, Step::Settings(Kind::Password)]);
-        assert_eq!(focus.frame_end(Some(password), Some(Kind::Password)).0, []);
-        // One frame: focus moves to a normal field, whose type is known already.
-        let steps = focus.frame_end(Some(name), Some(Kind::Normal)).0;
-        let at = |step: &Step| steps.iter().position(|s| s == step).unwrap();
-        assert!(at(&Step::Wipe) < at(&Step::Settings(Kind::Normal)));
-        // Normal to normal wipes nothing; a secret left for nothing is wiped.
-        assert!(!focus.frame_end(None, None).0.contains(&Step::Wipe));
-        focus.frame_end(Some(password), Some(Kind::Password));
-        assert_eq!(
-            focus.frame_end(None, None).0,
-            [Step::Wipe, Step::CountActions]
-        );
-        // Its type not known yet in the frame focus moves: the wipe still comes first.
-        focus.frame_end(Some(password), Some(Kind::Password));
-        assert_eq!(
-            focus.frame_end(Some(name), None).0,
-            [Step::Wipe, Step::CountActions]
-        );
-        assert_eq!(
-            focus.frame_end(Some(name), Some(Kind::Normal)).0,
-            [Step::Settings(Kind::Normal)]
-        );
-        // Recovery words are secret too.
-        let words = Id::unique("words");
-        focus.frame_end(Some(words), Some(Kind::Private));
-        let steps = focus.frame_end(Some(name), Some(Kind::Normal)).0;
-        assert_eq!(
-            steps,
-            [Step::Wipe, Step::CountActions, Step::Settings(Kind::Normal)]
-        );
-    }
-
-    #[test]
-    fn typed_text_is_wiped_from_events() {
-        let mut events = vec![Event::Text("secret".into()), Event::Paste("words".into())];
-        wipe_text(&mut events);
-        assert!(
-            matches!(&events[..], [Event::Text(a), Event::Paste(b)] if a.is_empty() && b.is_empty())
         );
     }
 

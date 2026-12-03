@@ -20,7 +20,7 @@ use boringtun::{
     x25519::{PublicKey, StaticSecret},
 };
 use futures_util::{SinkExt, StreamExt};
-use rustls::{ServerConfig, ServerConnection, crypto::ring, pki_types::PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer};
 use smoltcp::{
     iface::{Config as IfaceConfig, Interface, SocketSet},
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
@@ -68,7 +68,7 @@ async fn start_pinned_https(bind: SocketAddr) -> PinnedTarget {
     let pin = fingerprint(cert.cert.der().as_ref());
     let wrong_pin = fingerprint(other.cert.der().as_ref());
     let server_cfg = Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
@@ -720,7 +720,7 @@ async fn wireguard_userspace_tunnel_routes_ipv4_ipv6_dns_https_pins_and_enforces
     let pin = fingerprint(cert.cert.der().as_ref());
     let wrong_pin = fingerprint(other.cert.der().as_ref());
     let tls_server_cfg = Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
@@ -905,7 +905,7 @@ async fn wireguard_userspace_tunnel_routes_ipv4_ipv6_dns_https_pins_and_enforces
 }
 
 fn pinned_tls_test_config(pin: crate::auth::Fingerprint) -> rustls::ClientConfig {
-    let provider = ring::default_provider();
+    let provider = aws_lc_rs::default_provider();
     let verifier = Arc::new(TestPinVerifier {
         pin,
         algorithms: provider.signature_verification_algorithms,

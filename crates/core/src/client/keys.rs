@@ -68,6 +68,10 @@ pub enum Step {
     Update(Update),
     /// Call `sync_queued`, then ask again.
     Sync,
+    /// The pause before wrapping keys for other devices is over (see `defer_wraps`):
+    /// call `sync`, then ask again. Nothing queued waits on it, so a failure needn't end
+    /// the connection; the wraps are tried again later.
+    Wrap,
 }
 
 type HistoricalDevice = ([u8; 32], [u8; 32], [u8; 32]);
@@ -177,6 +181,10 @@ pub struct KeyClient<'a> {
     rekeyed: HashMap<([u8; 32], i64), (u32, std::time::Instant)>,
     /// Timer-driven syncs that failed in a row, to back off their retries too.
     rekey_failures: u32,
+    /// See `defer_wraps`.
+    defer_wraps: bool,
+    /// When the deferred wrap pause ends.
+    wrap_at: Option<std::time::Instant>,
     /// Key links opened in each pinned DM, sent by one of its two people: the epoch
     /// each was sent in, and the link.
     pub(super) links: HashMap<[u8; 32], Vec<(i64, KeyLink)>>,
@@ -230,9 +238,7 @@ impl<'a> KeyClient<'a> {
         dms: Option<HashMap<[u8; 32], DmPin>>,
         earlier: &Verified,
     ) -> Result<Self> {
-        let events = pinned_tls::events_socket(server.known_server(), &session.token)
-            .await
-            .map_err(anyhow::Error::from_boxed)?;
+        let events = pinned_tls::events_socket(server.known_server(), &session.token).await?;
         Self::start(server, identity, session, dms, events, earlier).await
     }
 
@@ -249,8 +255,15 @@ impl<'a> KeyClient<'a> {
             client.carried = Some(earlier.keys.clone());
             client.verified = earlier.certificates.clone();
         }
-        client.sync().await?;
+        client.sync_inner(true).await?;
         Ok(client)
+    }
+
+    /// From now on, wrapping keys for other devices waits for a timer `next_step` returns
+    /// `Step::Wrap` for, instead of pausing inside `sync`, so a loop polling `next_step`
+    /// keeps handling everything else meanwhile.
+    pub fn defer_wraps(&mut self) {
+        self.defer_wraps = true;
     }
 
     /// A copy of what this connection verified, for the next one (see `Verified`).
@@ -325,6 +338,8 @@ impl<'a> KeyClient<'a> {
             slow_mode: HashSet::new(),
             rekeyed: HashMap::new(),
             rekey_failures: 0,
+            defer_wraps: false,
+            wrap_at: None,
             links: HashMap::new(),
             devices: HashMap::new(),
             devices_generation: next_devices_generation(),
@@ -363,9 +378,7 @@ impl<'a> KeyClient<'a> {
             .error_for_status()?
             .json()
             .await?;
-        let events = pinned_tls::events_socket(self.server.known_server(), &session.token)
-            .await
-            .map_err(anyhow::Error::from_boxed)?;
+        let events = pinned_tls::events_socket(self.server.known_server(), &session.token).await?;
         self.resume(&session, events).await
     }
 
@@ -375,7 +388,9 @@ impl<'a> KeyClient<'a> {
     async fn resume(&mut self, session: &Session, events: EventStream) -> Result<()> {
         let pins = (!self.pins_lost).then(|| self.dms.clone());
         let earlier = self.verified();
-        let next = Self::start(self.server, self.identity, session, pins, events, &earlier).await?;
+        let mut next =
+            Self::start(self.server, self.identity, session, pins, events, &earlier).await?;
+        next.defer_wraps = self.defer_wraps;
         *self = next;
         Ok(())
     }
@@ -486,6 +501,23 @@ impl<'a> KeyClient<'a> {
 
     /// Reconcile the current directory, missing envelopes and rotations. SQLite decides races.
     pub async fn sync(&mut self) -> Result<()> {
+        self.sync_inner(false).await
+    }
+
+    /// `sync`; `connecting` skips the pause before wrapping, as the needs found then
+    /// are old and the other members had their turn.
+    async fn sync_inner(&mut self, connecting: bool) -> Result<()> {
+        // The deferred pause is over: this sync wraps right away.
+        let paused = (self.wrap_at).is_some_and(|at| at <= std::time::Instant::now());
+        let result = self.reconcile(connecting, paused).await;
+        if paused {
+            // A failed sync tries the wraps again a little later, so they aren't lost.
+            self.wrap_at = (result.is_err()).then(|| std::time::Instant::now() + backoff(1));
+        }
+        result
+    }
+
+    async fn reconcile(&mut self, connecting: bool, paused: bool) -> Result<()> {
         let mut waited = false;
         let mut turned = false;
         let mut attempted = HashSet::new();
@@ -728,21 +760,18 @@ impl<'a> KeyClient<'a> {
             });
             // Every online holder sees the same needs. The epoch's creator wraps at once; the
             // rest wait their turn, so one wraps and the others find little or nothing left.
-            if let Some(first) = pending
-                .iter()
-                .min_by_key(|need| (&need.device, need.scope.id, need.epoch))
-            {
-                let mine = self.identity.certificate.signing_key().to_bytes();
-                let created = (self.keys.get(&(first.scope, first.epoch)))
-                    .is_some_and(|held| held.sender_device == mine);
-                let delay = if created {
-                    Duration::ZERO
+            let pause = if pending.is_empty() || connecting || paused {
+                Duration::ZERO
+            } else {
+                self.wrap_turn(&pending)
+            };
+            if !pause.is_zero() {
+                if self.defer_wraps {
+                    // The sync after the pause fetches the needs again.
+                    (self.wrap_at).get_or_insert(std::time::Instant::now() + pause);
+                    pending.clear();
                 } else {
-                    let task = turn_task(b"wrap", first.scope, first.epoch, &first.device);
-                    self.turn_delay(&task, Some(&first.device))
-                };
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
+                    tokio::time::sleep(pause).await;
                     let fresh = self.key_state().await?.pending;
                     pending.retain(|need| fresh.contains(need));
                 }
@@ -803,13 +832,13 @@ impl<'a> KeyClient<'a> {
     }
 
     async fn key_state(&mut self) -> Result<KeyState> {
-        let state: KeyState = self
-            .request(Method::GET, "/v1/keys")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        // Both at once: one round trip instead of two.
+        let keys = self.request(Method::GET, "/v1/keys").send();
+        let devices = self.request(Method::GET, "/v1/member-devices").send();
+        let (state, devices) = tokio::try_join!(
+            async { Ok::<KeyState, anyhow::Error>(keys.await?.error_for_status()?.json().await?) },
+            async { Ok(devices.await?.error_for_status()?.json().await?) },
+        )?;
         for excluded in state
             .scopes
             .iter()
@@ -828,7 +857,14 @@ impl<'a> KeyClient<'a> {
                 "invalid epoch exclusions"
             );
         }
-        self.sync_devices().await?;
+        self.apply_listed_devices(devices)?;
+        // A device that registered between the two replies: list the devices again.
+        let unlisted = (state.envelopes.iter().map(|wrapped| &wrapped.sender))
+            .chain(state.pending.iter().map(|need| &need.device))
+            .any(|device| !self.devices.contains_key(device));
+        if unlisted {
+            self.sync_devices().await?;
+        }
         self.apply_revocations(&state.revocations);
         Ok(state)
     }
@@ -1031,6 +1067,24 @@ impl<'a> KeyClient<'a> {
     pub fn devices_generation(&self) -> u64 {
         self.devices_generation
             .max(REVOKED_AT.load(Ordering::Acquire))
+    }
+
+    /// How long to wait before wrapping `pending`: the epoch's creator goes at once, the
+    /// other holders wait their turn.
+    fn wrap_turn(&self, pending: &[keys::KeyNeed]) -> Duration {
+        let Some(first) =
+            (pending.iter()).min_by_key(|need| (&need.device, need.scope.id, need.epoch))
+        else {
+            return Duration::ZERO;
+        };
+        let mine = self.identity.certificate.signing_key().to_bytes();
+        if (self.keys.get(&(first.scope, first.epoch)))
+            .is_some_and(|held| held.sender_device == mine)
+        {
+            return Duration::ZERO;
+        }
+        let task = turn_task(b"wrap", first.scope, first.epoch, &first.device);
+        self.turn_delay(&task, Some(&first.device))
     }
 
     /// This device's place in the turn order for `task`, among the known devices but `skip`.
@@ -1376,6 +1430,11 @@ impl<'a> KeyClient<'a> {
             .error_for_status()?
             .json()
             .await?;
+        self.apply_listed_devices(listed)
+    }
+
+    /// `apply_devices` for a list the server just sent.
+    fn apply_listed_devices(&mut self, listed: Vec<MemberDevice>) -> Result<()> {
         self.apply_devices(listed, |person, bytes| {
             #[cfg(test)]
             reconnect_tests::VERIFIES.with(|count| count.set(count.get() + 1));
@@ -1462,6 +1521,11 @@ impl<'a> KeyClient<'a> {
             match self.next_step().await? {
                 Some(Step::Update(update)) => return Ok(Some(update)),
                 Some(Step::Sync) => self.sync_queued().await?,
+                Some(Step::Wrap) => {
+                    if let Err(error) = self.sync().await {
+                        tracing::warn!(error = %format_args!("{error:#}"), "wrapping keys failed");
+                    }
+                }
                 None => return Ok(None),
             }
         }
@@ -1480,8 +1544,19 @@ impl<'a> KeyClient<'a> {
             if self.closed {
                 return Ok(None);
             }
-            // The only await: a frame is either returned whole or left in the stream.
-            let Some(frame) = next_frame(&mut self.events, &mut self.keepalive).await? else {
+            let wrap_at = self.wrap_at;
+            let wrap_due = async move {
+                match wrap_at {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            // The only await on the stream: a frame is either returned whole or left in it.
+            let frame = tokio::select! {
+                frame = next_frame(&mut self.events, &mut self.keepalive) => frame?,
+                () = wrap_due => return Ok(Some(Step::Wrap)),
+            };
+            let Some(frame) = frame else {
                 return Ok(None);
             };
             self.receive(frame)?;
@@ -1659,6 +1734,51 @@ impl<'a> KeyClient<'a> {
         };
         self.request(Method::PUT, "/v1/me/profile")
             .json(&json!({"bio_ct": bio_ct}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Encrypt and replace this member's custom status (#774); `None` clears it. The
+    /// plaintext format belongs to the app.
+    pub async fn set_custom_status(&self, status: Option<&[u8]>) -> Result<()> {
+        let me = self.identity.certificate.person_id();
+        let status_ct = status
+            .map(|status| self.encrypt_metadata(Metadata::Status, me, status))
+            .transpose()?;
+        self.request(Method::PUT, "/v1/me/profile")
+            .json(&json!({"status_ct": status_ct}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Encrypt and replace the UTC offset others see this member's local time in (#779);
+    /// `None` stops showing it. The plaintext format belongs to the app.
+    pub async fn set_local_time(&self, offset: Option<&[u8]>) -> Result<()> {
+        let me = self.identity.certificate.person_id();
+        let local_time_ct = offset
+            .map(|offset| self.encrypt_metadata(Metadata::LocalTime, me, offset))
+            .transpose()?;
+        self.request(Method::PUT, "/v1/me/profile")
+            .json(&json!({"local_time_ct": local_time_ct}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Encrypt and replace this member's generated banner settings (#782); `None` goes
+    /// back to the default from their key. The plaintext format belongs to the app.
+    pub async fn set_banner(&self, banner: Option<&[u8]>) -> Result<()> {
+        let me = self.identity.certificate.person_id();
+        let banner_ct = banner
+            .map(|banner| self.encrypt_metadata(Metadata::Banner, me, banner))
+            .transpose()?;
+        self.request(Method::PUT, "/v1/me/profile")
+            .json(&json!({"banner_ct": banner_ct}))
             .send()
             .await?
             .error_for_status()?;

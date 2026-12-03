@@ -11,9 +11,9 @@ use eframe::egui::{self, Align, CursorIcon, Id as UiId, Rect, ScrollArea, Sense,
 use rusttalk_core::{client::MAX_TEXT_CHARS, messages::PollPart};
 
 use super::{
-    Dialog, Embeds, Home, Pick, To, View, add_picture, allow_previews, composer, composer_id,
-    empty, follow_invite, markdown, mentions, message, person, picker, poll_draft, polls,
-    preview_status, queue_preview, time, toast_line,
+    Attach, Dialog, Embeds, Home, Pick, To, View, add_picture, allow_previews, composer,
+    composer_id, empty, follow_invite, markdown, mentions, message, person, picker, poll_draft,
+    polls, preview_status, queue_preview, time, toast_line,
 };
 use crate::{
     files::{self, Ask},
@@ -101,30 +101,43 @@ impl Submission {
 }
 
 /// Called after link preview consent, even when the user has switched channels.
+/// `server` is its role preview, if any, and its command sender.
 pub(super) fn dispatch(
     chat: &mut Chat,
-    commands: &tokio::sync::mpsc::UnboundedSender<Command>,
+    (view_as, commands): (
+        Option<&super::view_as::ViewAs>,
+        &tokio::sync::mpsc::UnboundedSender<Command>,
+    ),
+    me: Id,
     draft: Draft,
 ) {
     if !draft.forum_post {
-        crate::server::Server::send_to(commands, Command::Send(draft));
+        let id = draft.id;
+        // Refused (a role preview): what showed at once goes back.
+        if !crate::server::Server::sends_in_parts(view_as, commands, Command::Send(draft)) {
+            chat.refused(me, &id);
+        }
         return;
     }
     // Access may have been lost while the consent prompt was open.
     if let Some(post) = chat.submissions.iter_mut().find(|p| p.text.id == draft.id) {
         post.text = draft;
         let next = post.next().clone();
-        send_part(chat, commands, next);
+        send_part(chat, (view_as, commands), next);
     }
 }
 
+/// `server` is its role preview, if any, and its command sender.
 pub(super) fn send_part(
     chat: &mut Chat,
-    commands: &tokio::sync::mpsc::UnboundedSender<Command>,
+    (view_as, commands): (
+        Option<&super::view_as::ViewAs>,
+        &tokio::sync::mpsc::UnboundedSender<Command>,
+    ),
     draft: Draft,
 ) {
     let id = draft.id;
-    if !crate::server::Server::send_to(commands, Command::Send(draft)) {
+    if !crate::server::Server::sends_in_parts(view_as, commands, Command::Send(draft)) {
         failed(chat, id);
     }
 }
@@ -621,6 +634,7 @@ pub(super) fn view(ui: &mut Ui, home: &mut Home, index: usize, channel: Id, chat
     let mut older = can_page && !query.is_empty();
     let mut reply = (None, None);
     let mut posts = posts(&chat.messages);
+    posts.retain(|post| !chat.deleting(&post.msg.id));
     for post in posts
         .iter_mut()
         .filter(|post| matches!(post.msg.body, Body::Text(_)))
@@ -778,9 +792,7 @@ pub(super) fn view(ui: &mut Ui, home: &mut Home, index: usize, channel: Id, chat
                                             post.msg.person,
                                         );
                                         let button = person::profile_name(ui, &name);
-                                        if let Some(pick) =
-                                            person::profile(ui, &button, &target, false)
-                                        {
+                                        if let Some(pick) = person::profile(ui, &button, &target) {
                                             asked = Some(Asked::Pick(
                                                 id,
                                                 Pick::Profile(index, target.person, pick),
@@ -823,7 +835,7 @@ pub(super) fn view(ui: &mut Ui, home: &mut Home, index: usize, channel: Id, chat
                         let (replies, nested) = thread(&chat.messages, id);
                         let mut last: Option<&Msg> = None;
                         for msg in replies.iter() {
-                            if matches!(msg.body, Body::PollPart(_)) {
+                            if matches!(msg.body, Body::PollPart(_)) || chat.deleting(&msg.id) {
                                 continue;
                             }
                             let start = !last.is_some_and(|prev| {
@@ -970,7 +982,7 @@ pub(super) fn view(ui: &mut Ui, home: &mut Home, index: usize, channel: Id, chat
         chat.submissions.remove(i);
     }
     if let Some(draft) = retry {
-        send_part(chat, &server.commands, draft);
+        send_part(chat, (server.view_as.as_ref(), &server.commands), draft);
     }
     if let Some(written) = sent
         && let Some(post) = Submission::prepare(&new, written, channel, chat, me)
@@ -982,10 +994,13 @@ pub(super) fn view(ui: &mut Ui, home: &mut Home, index: usize, channel: Id, chat
     match reply {
         (Some(Command::Send(draft)), _) => outgoing.push(draft),
         (Some(command), _) => server.send(command),
-        (None, Some(false)) => home
+        (None, Some(Attach::Upload)) => home
             .files
             .ask(ui.ctx(), Ask::Attach(address.clone(), channel)),
-        (None, Some(true)) => home
+        (None, Some(Attach::Photo)) => home
+            .files
+            .take_photo(ui.ctx(), Ask::Attach(address.clone(), channel)),
+        (None, Some(Attach::Live)) => home
             .files
             .ask(ui.ctx(), Ask::Live(address.clone(), channel)),
         (None, None) => {}
@@ -1097,9 +1112,11 @@ pub(super) fn view(ui: &mut Ui, home: &mut Home, index: usize, channel: Id, chat
         None => {}
     }
     // A link gets its preview card, as in the chat; whatever follows waits behind it.
-    for draft in outgoing {
+    for mut draft in outgoing {
+        chat.vote(me, &mut draft, super::now_secs());
         if let Some(draft) = queue_preview(ui, &home.voice, &mut home.sending, &to, draft) {
-            dispatch(chat, &home.servers[index].commands, draft);
+            let server = &home.servers[index];
+            dispatch(chat, (server.view_as.as_ref(), &server.commands), me, draft);
         }
     }
     chat.new_post = new;

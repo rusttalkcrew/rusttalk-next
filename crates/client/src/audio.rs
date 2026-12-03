@@ -165,6 +165,9 @@ pub struct Settings {
     /// Make previews of other links when sending them (see `link_cards`): `None` asks
     /// each time until the person picks Always (`true`) or Never (`false`).
     pub create_link_previews: Option<bool>,
+    /// Send photos with their details (location, time, camera) rather than removing
+    /// them (see `photo_details`). This device only, never synced.
+    pub keep_photo_details: bool,
     /// Global shortcuts (see `hotkeys`). This device only: keyboards and desktops differ.
     pub hotkeys: crate::hotkeys::Bindings,
     /// Volumes and mutes per person and shared app, and the masters; this device only.
@@ -180,10 +183,23 @@ pub struct Settings {
     /// (see `profile`). Synced, like the overrides.
     pub display_name: String,
     pub bio: String,
+    /// The custom status (#774), the same on every server. Synced.
+    pub custom_status: crate::profile::CustomStatus,
+    /// Whether and how my local time shows on my profile (#779). Synced.
+    pub local_time: crate::profile::LocalTime,
+    /// My generated banner, or the default from my key (#782). Synced.
+    pub banner: crate::banner::Mine,
     /// Addresses of the servers where this person picked a name of their own.
     pub name_overrides: Vec<String>,
     /// Server addresses in the order the rail shows them (see `home::rail_order`). Synced.
     pub server_order: Vec<String>,
+    /// Folders in the rail (see `rail`). Synced.
+    pub server_folders: Vec<crate::rail::Folder>,
+    /// The folders open in the rail; this device only.
+    pub open_folders: Vec<String>,
+    /// This device's offset from UTC when it last published my local time; this device
+    /// only, so a device that stayed home doesn't overwrite one that travelled.
+    pub local_time_device: Option<i16>,
     /// What servers still have to be told about name and bio changes made here.
     pub profile_pending: crate::profile::Pending,
     /// The SIP account for phone calls into a voice room; its password is in the
@@ -265,6 +281,7 @@ impl Default for Settings {
             emoji_on_hover: false,
             link_previews: Default::default(),
             create_link_previews: None,
+            keep_photo_details: false,
             hotkeys: Default::default(),
             mix: Default::default(),
             terminal_warned: false,
@@ -272,8 +289,14 @@ impl Default for Settings {
             whats_new_seen: String::new(),
             display_name: String::new(),
             bio: String::new(),
+            custom_status: Default::default(),
+            local_time: Default::default(),
+            banner: Default::default(),
             name_overrides: Vec::new(),
             server_order: Vec::new(),
+            server_folders: Vec::new(),
+            open_folders: Vec::new(),
+            local_time_device: None,
             profile_pending: Default::default(),
             phone: Default::default(),
             phone_contacts: Vec::new(),
@@ -546,6 +569,7 @@ impl Audio {
             tracing::warn!(error = %format_args!("{error:#}"), "voice settings unreadable, using defaults");
             Settings::default()
         });
+        crate::photo_details::keep(settings.keep_photo_details);
         let off = AudioSourceOptions {
             echo_cancellation: false,
             noise_suppression: false,
@@ -675,6 +699,7 @@ impl Audio {
                 track.gain = settings.mix.gain(&track.stream);
             }
         }
+        crate::photo_details::keep(settings.keep_photo_details);
         *current = Arc::new(settings);
         drop(current);
         self.refresh();
@@ -1508,6 +1533,11 @@ fn save(shared: &Shared) {
 
 /// Devices to pick from; speaker monitors are hidden from the microphones.
 fn list(host: &Host) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+    // Unit tests list none: real devices differ per machine and arrive frames later,
+    // moving the items of a menu that is open (a click then misses).
+    if cfg!(test) {
+        return Default::default();
+    }
     let list = |devices: Result<_, cpal::Error>| -> Vec<DeviceInfo> {
         let devices: Vec<Device> = devices.map(Iterator::collect).unwrap_or_else(|error| {
             tracing::warn!(%error, "listing audio devices failed");

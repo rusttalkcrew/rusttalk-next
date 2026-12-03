@@ -1,222 +1,449 @@
-//! The order of servers in the rail, picked by dragging or from a server's menu (#737).
+//! The server rail's order and folders, as drawn and dragged (#737, #738). The model is
+//! in `rail`.
 //!
 //! `Home::servers` keeps its order, since views and dialogs point into it by index; the
-//! rail shows it sorted by `Settings::server_order`, which syncs between devices.
+//! rail shows it as `Settings::server_order` and `server_folders` say, synced between
+//! devices.
 
-use eframe::egui::{self, CursorIcon, Id as UiId, Rect, Response, Sense, Stroke, Ui};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, FontId, Id as UiId, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2, vec2,
+};
 use url::Url;
 
-use super::Home;
-
-/// More addresses than anyone joins servers; a synced value from elsewhere is cut here.
-const MAX_SAVED: usize = 500;
-
-/// Indices into `servers`: the saved ones in their saved order, then the rest as joined.
-pub(super) fn arrange(servers: &[&Url], saved: &[String]) -> Vec<usize> {
-    let saved = &saved[..saved.len().min(MAX_SAVED)];
-    let mut order: Vec<usize> = (0..servers.len()).collect();
-    order.sort_by_key(|index| {
-        let address = servers[*index].as_str();
-        (saved.iter().position(|saved| saved == address)).unwrap_or(usize::MAX)
-    });
-    order
-}
-
-/// The order to save once this device shows its servers as `shown`. Servers this device
-/// doesn't know (joined on another one) keep their saved places; the slots of the known
-/// ones take `shown` in turn, and known servers not saved yet go last.
-pub(super) fn merged(saved: &[String], shown: &[String]) -> Vec<String> {
-    let mut next = shown.iter();
-    let mut order: Vec<String> = (saved.iter().take(MAX_SAVED))
-        .filter_map(|address| match shown.contains(address) {
-            true => next.next().cloned(),
-            false => Some(address.clone()),
-        })
-        .collect();
-    order.extend(next.cloned());
-    order
-}
-
-/// `order` with the server at `from` put in `slot`, counted without it.
-pub(super) fn moved(order: &[usize], from: usize, slot: usize) -> Vec<usize> {
-    let mut order: Vec<usize> = order.iter().copied().filter(|i| *i != from).collect();
-    order.insert(slot.min(order.len()), from);
-    order
-}
+use super::{Home, RAIL_BUTTON, View};
+use crate::{
+    rail::{self, Entry, Folder, Item, Mark, Place, Row},
+    ui,
+};
 
 impl Home {
-    pub(super) fn rail_order(&self) -> Vec<usize> {
-        let addresses: Vec<&Url> = self.servers.iter().map(|s| &s.address).collect();
-        arrange(&addresses, &self.voice.audio.snapshot().server_order)
+    fn addresses(&self) -> Vec<&str> {
+        self.servers.iter().map(|s| s.address.as_str()).collect()
     }
 
-    /// Show the servers in this order here and on the other devices.
-    pub(super) fn set_rail_order(&mut self, order: &[usize]) {
-        let shown: Vec<String> = (order.iter())
-            .map(|index| self.servers[*index].address.to_string())
-            .collect();
+    pub(super) fn rail(&self) -> Vec<Entry> {
+        let settings = self.voice.audio.snapshot();
+        let order = &settings.server_order;
+        rail::layout(&self.addresses(), order, &settings.server_folders)
+    }
+
+    /// Show the rail like this here and on the other devices.
+    pub(super) fn save_rail(&mut self, entries: &[Entry]) {
         let mut settings = self.voice.audio.settings();
-        let saved = merged(&settings.server_order, &shown);
-        if settings.server_order == saved {
+        let saved = (&settings.server_order[..], &settings.server_folders[..]);
+        let (order, folders) = rail::save(entries, &self.addresses(), saved);
+        if settings.server_order == order && settings.server_folders == folders {
             return;
         }
-        settings.server_order = saved;
+        (settings.server_order, settings.server_folders) = (order, folders);
         self.voice.audio.set_settings(settings);
         self.publish_settings();
     }
 
-    /// Move the server one place up or down in the rail.
-    pub(super) fn step_server(&mut self, index: usize, up: bool) {
-        let order = self.rail_order();
-        let Some(at) = order.iter().position(|i| *i == index) else {
-            return;
-        };
-        let slot = if up { at.checked_sub(1) } else { Some(at + 1) };
-        if let Some(slot) = slot.filter(|slot| *slot < order.len()) {
-            self.set_rail_order(&moved(&order, index, slot));
+    /// Whether a new folder fits, so making one never pushes out a folder this device
+    /// doesn't show.
+    pub(super) fn folder_room(&self, entries: &[Entry]) -> bool {
+        let settings = self.voice.audio.snapshot();
+        let saved = (&settings.server_order[..], &settings.server_folders[..]);
+        rail::folder_room(entries, &self.addresses(), saved)
+    }
+
+    /// Move a server or folder one place up or down.
+    pub(super) fn rail_step(&mut self, item: &Item, up: bool) {
+        if let Some(entries) = rail::step(&self.rail(), item, up) {
+            self.save_rail(&entries);
         }
     }
 
-    /// Whether the server can move up and down from where it is.
-    pub(super) fn can_step(&self, index: usize) -> (bool, bool) {
-        let order = self.rail_order();
-        let at = order.iter().position(|i| *i == index);
-        (
-            at.is_some_and(|at| at > 0),
-            at.is_some_and(|at| at + 1 < order.len()),
-        )
+    /// Whether it can move up and down from where it is.
+    pub(super) fn can_step(&self, item: &Item) -> (bool, bool) {
+        let entries = self.rail();
+        let can = |up| rail::step(&entries, item, up).is_some();
+        (can(true), can(false))
     }
+
+    fn folder_open(&self, id: &str) -> bool {
+        (self.voice.audio.snapshot().open_folders.iter()).any(|open| open == id)
+    }
+
+    fn toggle_folder(&mut self, id: &str) {
+        let mut settings = self.voice.audio.settings();
+        let open = &mut settings.open_folders;
+        if open.iter().any(|open| open == id) {
+            open.retain(|open| open != id);
+        } else {
+            open.push(id.to_owned());
+        }
+        // Folders that are gone stay closed.
+        let folders = settings.server_folders.clone();
+        (settings.open_folders).retain(|open| folders.iter().any(|f| f.id == *open));
+        self.voice.audio.set_settings(settings);
+    }
+
+    pub(super) fn edit_folder(&mut self, id: &str, name: &str, color: &str) {
+        let mut settings = self.voice.audio.settings();
+        let Some(folder) = (settings.server_folders.iter_mut()).find(|f| f.id == id) else {
+            return;
+        };
+        folder.name = name.trim().chars().take(rail::MAX_NAME).collect();
+        folder.color = color.to_owned();
+        self.voice.audio.set_settings(settings);
+        self.publish_settings();
+    }
+
+    /// What the folder is called: its name, else its servers'.
+    fn folder_name(&self, folder: &Folder, members: &[usize]) -> String {
+        if !folder.name.trim().is_empty() {
+            return folder.name.chars().take(rail::MAX_NAME).collect();
+        }
+        let names: Vec<&str> = members.iter().map(|i| self.servers[*i].name()).collect();
+        if names.is_empty() {
+            t!("rail.folder").to_owned()
+        } else {
+            names.join(", ")
+        }
+    }
+}
+
+fn new_folder_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let nanos = now.map_or(0, |since| since.as_nanos() as u64);
+    format!("{nanos:x}-{:x}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn folder_color(ui: &Ui, folder: &Folder) -> Color32 {
+    (ui::ACCENTS.iter())
+        .find(|accent| accent.id == folder.color)
+        .map_or(ui::accent(ui).base, |accent| accent.base)
+}
+
+/// A folder's button and, while open, its servers under it on a tinted band.
+pub(super) fn folder(
+    ui: &mut Ui,
+    home: &mut Home,
+    folder: &Folder,
+    members: &[usize],
+    rows: &mut Vec<(Row, Response)>,
+) {
+    let open = home.folder_open(&folder.id);
+    let color = folder_color(ui, folder);
+    let band = ui.painter().add(Shape::Noop);
+    let selected = !open && members.iter().any(|i| home.view == View::Server(*i));
+    // Keyed by the folder, like server buttons, so a menu or drag stays with it.
+    let header = ui.push_id(&folder.id, |ui| {
+        folder_button(ui, home, members, open, selected, color)
+    });
+    let header = draggable(header.inner);
+    let name = home.folder_name(folder, members);
+    let header = super::rail_label(header, &name, false);
+    (header.ctx).accesskit_node_builder(header.id, |node| node.set_expanded(open));
+    if !open {
+        let marks = (members.iter())
+            .map(|index| home.server_marks(*index))
+            .fold((false, 0), |(unread, mentions), (u, m)| {
+                (unread || u, mentions + m)
+            });
+        super::rail_marks(ui, &header, selected, marks);
+    }
+    if header.clicked() {
+        home.toggle_folder(&folder.id);
+    }
+    ui::context_menu(&header, |m| folder_menu(m, home, folder, members));
+    let mut bottom = header.rect.bottom();
+    let top = header.rect.top();
+    let x = header.rect.x_range();
+    rows.push((Row::Header(folder.id.clone()), header));
+    if !open {
+        return;
+    }
+    for &index in members {
+        let button = super::server_button(ui, home, index);
+        bottom = button.rect.bottom();
+        rows.push((Row::Member(folder.id.clone(), index), button));
+    }
+    let rect = Rect::from_x_y_ranges(x, top..=bottom).expand(4.0);
+    let fill = color.gamma_multiply(0.22);
+    ui.painter()
+        .set(band, Shape::rect_filled(rect, RAIL_BUTTON / 3.0, fill));
+}
+
+/// Open: a folder in the folder's colour. Closed: up to four of its servers, small.
+fn folder_button(
+    ui: &mut Ui,
+    home: &Home,
+    members: &[usize],
+    open: bool,
+    selected: bool,
+    color: Color32,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(RAIL_BUTTON), Sense::click());
+    let c = ui::colors(ui);
+    let ctx = ui.ctx();
+    let hover = ctx.animate_bool_with_time(
+        response.id.with("hover"),
+        response.hovered(),
+        ui::HOVER_SECONDS,
+    );
+    let selected_t =
+        ctx.animate_bool_with_time(response.id.with("selected"), selected, ui::STATE_SECONDS);
+    let radius = super::rail_radius(hover.max(selected_t));
+    let painter = ui.painter();
+    if open {
+        painter.rect_filled(rect, radius, c.main.lerp_to_gamma(color, 0.16 * hover));
+        let font = FontId::proportional(24.0);
+        painter.text(rect.center(), Align2::CENTER_CENTER, "🗀", font, color);
+    } else {
+        let fill = color.gamma_multiply(0.35 + 0.15 * hover);
+        painter.rect_filled(rect, radius, fill);
+        let inner = rect.shrink(7.0);
+        let gap = 4.0;
+        let tile = (inner.width() - gap) / 2.0;
+        for (at, index) in members.iter().take(4).enumerate() {
+            let offset = vec2((at % 2) as f32, (at / 2) as f32) * (tile + gap);
+            let tile_rect = Rect::from_min_size(inner.min + offset, Vec2::splat(tile));
+            let server = &home.servers[*index];
+            match &server.dir.icon {
+                Some(icon) => super::paint_hovered(ui, tile_rect, icon, 5.0),
+                None => {
+                    painter.rect_filled(tile_rect, 5.0, c.main);
+                    let first: String = super::initials(server.name()).chars().take(1).collect();
+                    let font = FontId::proportional(10.0);
+                    painter.text(
+                        tile_rect.center(),
+                        Align2::CENTER_CENTER,
+                        first,
+                        font,
+                        c.text,
+                    );
+                }
+            }
+        }
+    }
+    super::paint_rail_outline(ui, rect, radius, hover, selected_t, false);
+    ui::focus_ring(ui, &response, radius as u8);
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn folder_menu(m: &mut ui::Menu, home: &mut Home, folder: &Folder, members: &[usize]) {
+    if m.item("⚙", t!("rail.folder_settings")).clicked() {
+        let name = folder.name.chars().take(rail::MAX_NAME).collect();
+        home.dialog = Some(super::Dialog::Folder(
+            folder.id.clone(),
+            name,
+            folder.color.clone(),
+        ));
+    }
+    let item = Item::Folder(folder.id.clone());
+    let (up, down) = home.can_step(&item);
+    if up && m.item("⬆", t!("home.move_server_up")).clicked() {
+        home.rail_step(&item, true);
+    }
+    if down && m.item("⬇", t!("home.move_server_down")).clicked() {
+        home.rail_step(&item, false);
+    }
+    m.separator();
+    if !members.is_empty() && m.item("🗁", t!("rail.remove_folder")).clicked() {
+        home.save_rail(&rail::ungroup(&home.rail(), &folder.id));
+    }
+}
+
+/// The rail items in a server's menu: move it up or down, into a folder or out of one.
+pub(super) fn server_menu(m: &mut ui::Menu, home: &mut Home, index: usize) {
+    let item = Item::Server(index);
+    let (up, down) = home.can_step(&item);
+    if up && m.item("⬆", t!("home.move_server_up")).clicked() {
+        home.rail_step(&item, true);
+    }
+    if down && m.item("⬇", t!("home.move_server_down")).clicked() {
+        home.rail_step(&item, false);
+    }
+    let entries = home.rail();
+    let current = rail::folder_of(&entries, index).map(|f| f.id.clone());
+    let others: Vec<(String, String)> = (entries.iter())
+        .filter_map(|entry| match entry {
+            Entry::Folder(folder, members) if Some(&folder.id) != current.as_ref() => {
+                Some((folder.id.clone(), home.folder_name(folder, members)))
+            }
+            _ => None,
+        })
+        .collect();
+    let room = home.folder_room(&entries);
+    let picked = m.submenu("🗀", t!("rail.move_to_folder"), |m| {
+        let mut picked = None;
+        for (id, name) in &others {
+            if m.item("🗀", name).clicked() {
+                picked = Some(Some(id.clone()));
+            }
+        }
+        if room && m.item("+", t!("rail.new_folder")).clicked() {
+            picked = Some(None);
+        }
+        picked
+    });
+    match picked.flatten() {
+        Some(Some(id)) => {
+            let place = Place::InFolder(id, None);
+            home.save_rail(&rail::apply(&entries, &item, &place));
+        }
+        Some(None) => {
+            let id = new_folder_id();
+            home.save_rail(&rail::new_folder(&entries, index, id.clone()));
+            home.toggle_folder(&id);
+        }
+        None => {}
+    }
+    if current.is_some() && m.item("🗁", t!("rail.remove_from_folder")).clicked() {
+        home.save_rail(&rail::out_of_folder(&entries, index));
+    }
+}
+
+/// The folder settings dialog: name and colour. True when saved.
+pub(super) fn folder_dialog(
+    ui: &mut Ui,
+    name: &mut String,
+    color: &mut String,
+    close: &mut bool,
+) -> bool {
+    ui.label(t!("rail.folder_name_help"));
+    let (_, entered) = super::name_field(ui, name);
+    ui.add_space(ui::SPACE_S);
+    ui.label(t!("rail.folder_color"));
+    ui.horizontal_wrapped(|ui| {
+        for accent in ui::ACCENTS {
+            let response = ui::swatch(ui, accent, *color == accent.id);
+            if response.clicked() {
+                *color = accent.id.to_owned();
+            }
+        }
+    });
+    super::text_footer(ui, t!("common.save"), entered, close)
 }
 
 fn drag_id() -> UiId {
     UiId::unique("server rail drag")
 }
 
+/// What is being dragged, by something that stays put while servers come and go.
+#[derive(Clone)]
+enum Dragging {
+    Server(Url),
+    Folder(String),
+}
+
 /// Let the rail button be dragged; touch screens scroll the rail instead and use the menu.
 pub(super) fn draggable(button: Response) -> Response {
-    if crate::ui::TOUCH {
+    if ui::TOUCH {
         button
     } else {
         button.interact(Sense::click_and_drag())
     }
 }
 
-/// After the rail's server buttons, in the shown order: follow a drag and, on release,
-/// save where it landed.
-pub(super) fn drag(ui: &Ui, home: &mut Home, buttons: &[(usize, Response)]) {
-    if let Some((index, _)) = buttons.iter().find(|(_, b)| b.drag_started()) {
-        let address = home.servers[*index].address.clone();
-        ui.data_mut(|data| data.insert_temp(drag_id(), address));
+/// After the rail's buttons, as shown: follow a drag and, on release, save where it landed.
+pub(super) fn drag(ui: &Ui, home: &mut Home, rows: &[(Row, Response)]) {
+    if let Some((row, _)) = rows.iter().find(|(_, button)| button.drag_started()) {
+        let dragging = match row {
+            Row::Top(index) | Row::Member(_, index) => {
+                Dragging::Server(home.servers[*index].address.clone())
+            }
+            Row::Header(id) => Dragging::Folder(id.clone()),
+        };
+        ui.data_mut(|data| data.insert_temp(drag_id(), dragging));
     }
-    let Some(address) = ui.data(|data| data.get_temp::<Url>(drag_id())) else {
+    let Some(dragging) = ui.data(|data| data.get_temp::<Dragging>(drag_id())) else {
         return;
     };
-    let found = (buttons.iter())
-        .find(|(index, _)| (home.servers.get(*index)).is_some_and(|s| s.address == address));
-    let Some((dragged, button)) = found else {
-        ui.data_mut(|data| data.remove::<Url>(drag_id()));
+    let found = rows.iter().find(|(row, _)| match (row, &dragging) {
+        (Row::Top(index) | Row::Member(_, index), Dragging::Server(address)) => {
+            (home.servers.get(*index)).is_some_and(|server| server.address == *address)
+        }
+        (Row::Header(id), Dragging::Folder(dragged)) => id == dragged,
+        _ => false,
+    });
+    let Some((row, button)) = found else {
+        ui.data_mut(|data| data.remove::<Dragging>(drag_id()));
         return;
     };
-    let others: Vec<Rect> = (buttons.iter())
-        .filter(|(index, _)| index != dragged)
-        .map(|(_, b)| b.rect)
+    let item = match row {
+        Row::Top(index) | Row::Member(_, index) => Item::Server(*index),
+        Row::Header(id) => Item::Folder(id.clone()),
+    };
+    // The others, without a dragged folder's servers.
+    let others: Vec<(Row, Rect)> = (rows.iter())
+        .filter(|(other, _)| other != row)
+        .filter(|(other, _)| !matches!((other, &item), (Row::Member(f, _), Item::Folder(id)) if f == id))
+        .map(|(other, button)| (other.clone(), button.rect))
         .collect();
+    let spans: Vec<(Row, f32, f32)> = (others.iter())
+        .map(|(row, rect)| (row.clone(), rect.top(), rect.bottom()))
+        .collect();
+    // A merge makes a folder; its real ID is picked on release.
+    let new_id = home.folder_room(&home.rail()).then_some("");
     let pointer = ui.ctx().pointer_interact_pos();
     // Let go outside the rail, as over the chat, nothing moves.
-    let inside = pointer.is_some_and(|at| ui.clip_rect().contains(at));
-    let slot = pointer.map_or(0, |at| {
-        others.iter().filter(|r| r.center().y < at.y).count()
-    });
+    let inside = pointer.filter(|at| ui.clip_rect().contains(*at));
     if button.drag_stopped() {
-        ui.data_mut(|data| data.remove::<Url>(drag_id()));
-        if inside {
-            let order: Vec<usize> = buttons.iter().map(|(index, _)| *index).collect();
-            home.set_rail_order(&moved(&order, *dragged, slot));
-        }
+        ui.data_mut(|data| data.remove::<Dragging>(drag_id()));
+        let Some(at) = inside else {
+            return;
+        };
+        let (place, _) = rail::place_at(&spans, &item, at.y, new_id);
+        let place = match place {
+            Place::Merge(target, _) => Place::Merge(target, new_folder_id()),
+            place => place,
+        };
+        home.save_rail(&rail::apply(&home.rail(), &item, &place));
         return;
     }
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-    let accent = crate::ui::accent(ui).base;
-    let y = match slot {
-        0 => others.first().map(|r| r.top() - 2.0),
-        n => others.get(n - 1).map(|r| r.bottom() + 2.0),
+    let accent = ui::accent(ui).base;
+    let stroke = Stroke::new(3.0, accent);
+    let mark = inside.map(|at| rail::place_at(&spans, &item, at.y, new_id).1);
+    match mark {
+        None => {}
+        Some(Mark::Line(y)) => {
+            ui.painter().hline(button.rect.x_range(), y, stroke);
+        }
+        Some(Mark::Onto(at)) => {
+            if let Some((_, rect)) = others.get(at) {
+                let rect = rect.expand(2.0);
+                let radius = RAIL_BUTTON / 3.0;
+                ui.painter()
+                    .rect_stroke(rect, radius, stroke, StrokeKind::Outside);
+            }
+        }
+    }
+    // A copy of the button under the pointer.
+    let label = match &item {
+        Item::Server(index) => super::initials(home.servers[*index].name()),
+        Item::Folder(_) => "🗀".to_owned(),
     };
-    if let Some(y) = y.filter(|_| inside) {
-        ui.painter()
-            .hline(button.rect.x_range(), y, Stroke::new(3.0, accent));
-    }
-    // A copy of the button under the pointer, with the server's initials.
-    if let Some(at) = pointer {
-        let size = button.rect.size();
-        let name = super::initials(home.servers[*dragged].name());
-        egui::Area::new(drag_id().with("ghost"))
-            .order(egui::Order::Tooltip)
-            .fixed_pos(at - size / 2.0)
-            .interactable(false)
-            .show(ui.ctx(), |ui| {
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                let painter = ui.painter();
-                painter.rect_filled(rect, size.x / 3.0, accent);
-                let font = egui::FontId::proportional(crate::ui::TEXT_BODY);
-                let white = egui::Color32::WHITE;
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    name,
-                    font,
-                    white,
-                );
-            });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn url(name: &str) -> Url {
-        Url::parse(&format!("https://{name}.example")).unwrap()
-    }
-
-    #[test]
-    fn saved_servers_come_first_in_their_order_then_the_rest() {
-        let (a, b, c, d) = (url("a"), url("b"), url("c"), url("d"));
-        let servers = [&a, &b, &c, &d];
-        assert_eq!(arrange(&servers, &[]), [0, 1, 2, 3]);
-        let saved = [c.to_string(), "https://gone.example/".into(), a.to_string()];
-        assert_eq!(arrange(&servers, &saved), [2, 0, 1, 3]);
-    }
-
-    #[test]
-    fn a_moved_server_lands_in_its_slot() {
-        assert_eq!(moved(&[0, 1, 2, 3], 3, 0), [3, 0, 1, 2]);
-        assert_eq!(moved(&[0, 1, 2, 3], 0, 2), [1, 2, 0, 3]);
-        assert_eq!(moved(&[0, 1, 2, 3], 1, 9), [0, 2, 3, 1]);
-    }
-
-    /// One device knows A, X and B; another only A and B and moves B first. X keeps
-    /// its saved place instead of dropping out of the order.
-    #[test]
-    fn a_device_keeps_the_places_of_servers_it_doesnt_know() {
-        let (a, x, b) = (url("a"), url("x"), url("b"));
-        let saved = [a.to_string(), x.to_string(), b.to_string()];
-        // The second device.
-        let servers = [&a, &b];
-        let order = arrange(&servers, &saved);
-        assert_eq!(order, [0, 1]);
-        let shown: Vec<String> = (moved(&order, 1, 0).iter())
-            .map(|index| servers[*index].to_string())
-            .collect();
-        let saved = merged(&saved, &shown);
-        assert_eq!(saved, [b.to_string(), x.to_string(), a.to_string()]);
-        // The first device shows it with X still in its slot.
-        assert_eq!(arrange(&[&a, &x, &b], &saved), [2, 1, 0]);
-        // A server not saved yet goes last.
-        let c = url("c");
-        let shown = [c.to_string(), a.to_string(), b.to_string()];
-        assert_eq!(
-            merged(&saved, &shown),
-            [c.to_string(), x.to_string(), a.to_string(), b.to_string()]
-        );
-    }
+    let Some(pointer) = pointer else {
+        return;
+    };
+    let size = button.rect.size();
+    egui::Area::new(drag_id().with("ghost"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pointer - size / 2.0)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, size.x / 3.0, accent);
+            let font = FontId::proportional(ui::TEXT_BODY);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                font,
+                Color32::WHITE,
+            );
+        });
 }

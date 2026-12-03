@@ -19,6 +19,8 @@ enum Key {
     Save([u8; 32], PathBuf),
     /// A channel drive share, by the files it still has to upload.
     Share(Id, Vec<PathBuf>),
+    /// A file being made ready to offer live, by channel and file.
+    Live(Id, PathBuf),
 }
 
 fn key(command: &Command) -> Option<Key> {
@@ -29,6 +31,7 @@ fn key(command: &Command) -> Option<Key> {
         Command::StickerFile(file, kind) => Key::StickerFile(file.id, *kind),
         Command::Save(file, path) => Key::Save(file.id, path.clone()),
         Command::ShareFiles(channel, paths) => Key::Share(*channel, paths.clone()),
+        Command::SendLive(channel, path) => Key::Live(*channel, path.clone()),
         _ => return None,
     })
 }
@@ -88,6 +91,28 @@ impl Retries {
         }
         refused
     }
+
+    /// Transfers stopped between connections (the route changed while reconnecting), to
+    /// ask again on the next one. Returns the ones tried too often, to refuse.
+    pub(super) fn stopped(&mut self, stopped: Vec<Command>) -> Vec<Command> {
+        let mut refused = Vec::new();
+        for command in stopped {
+            let Some(key) = key(&command) else {
+                refused.push(command);
+                continue;
+            };
+            match self.tries.iter_mut().find(|(tried, _)| *tried == key) {
+                Some((_, tries)) if *tries >= RETRIES => {
+                    refused.push(command);
+                    continue;
+                }
+                Some((_, tries)) => *tries += 1,
+                None => self.tries.push((key, 1)),
+            }
+            self.pending.push_back(command);
+        }
+        refused
+    }
 }
 
 #[cfg(test)]
@@ -95,6 +120,7 @@ mod tests {
     use rusttalk_core::client::BlobRef;
 
     use super::*;
+    use std::path::Path;
 
     fn card(id: u8) -> Command {
         Command::LinkCard(BlobRef::for_tests([id; 32]))
@@ -107,6 +133,21 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect()
+    }
+
+    /// A live file still being made ready when the connection dropped
+    /// (`Jobs::stop`) is offered again once it is back, not refused as offline.
+    #[test]
+    fn a_live_file_being_made_ready_is_offered_again() {
+        let mut retries = Retries::default();
+        let mut queued = VecDeque::new();
+        let live = || Command::SendLive([3; 32], PathBuf::from("holiday.jpg"));
+        assert!(retries.ended(vec![live()], &mut queued).is_empty());
+        retries.requeue(&mut queued);
+        assert!(matches!(
+            queued.pop_front(),
+            Some(Command::SendLive(channel, path)) if channel == [3; 32] && path == Path::new("holiday.jpg")
+        ));
     }
 
     #[test]
@@ -142,6 +183,20 @@ mod tests {
         );
         retries.requeue(&mut queued);
         assert_eq!(ids(queued.drain(..)), [1, 2]);
+    }
+
+    #[test]
+    fn transfers_stopped_between_connections_go_on_the_next_and_count() {
+        let mut retries = Retries::default();
+        let mut queued = VecDeque::from([card(9)]);
+        assert!(retries.stopped(vec![card(1), card(2)]).is_empty());
+        retries.requeue(&mut queued);
+        assert_eq!(ids(queued.drain(..)), [1, 2, 9]);
+        // Each stop is a try, so one that keeps stopping is still given up.
+        for _ in 1..RETRIES {
+            assert!(retries.stopped(vec![card(1)]).is_empty());
+        }
+        assert_eq!(ids(retries.stopped(vec![card(1)])), [1]);
     }
 
     #[test]

@@ -358,6 +358,28 @@ fn privacy_settings_have_sensitive_media() {
     }
 }
 
+/// Photo details (see `photo_details`) are removed unless Keep is chosen.
+#[test]
+fn privacy_settings_choose_photo_details() {
+    let _keep = crate::photo_details::KEEP_TEST.blocking_lock();
+    for size in [Vec2::new(1100.0, 700.0), Vec2::new(390.0, 844.0)] {
+        for dark in [true, false] {
+            let mut f = fixture(size, dark, Prefs::default());
+            f.home().settings = Some(Tab::Privacy);
+            f.h.run_steps(6);
+            f.h.get_by_label(t!("home.photo_details_keep"))
+                .scroll_to_me();
+            f.h.run_steps(10);
+            assert!(!f.home().voice.audio.settings().keep_photo_details);
+            f.screenshot("photo-details-settings", size, dark);
+            f.h.get_by_label(t!("home.photo_details_keep")).click();
+            f.h.run_steps(2);
+            assert!(f.home().voice.audio.settings().keep_photo_details);
+        }
+    }
+    crate::photo_details::keep(false);
+}
+
 #[test]
 fn sensitive_screenshots() {
     for size in [Vec2::new(1100.0, 700.0), Vec2::new(390.0, 844.0)] {

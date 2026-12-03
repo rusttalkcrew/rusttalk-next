@@ -152,12 +152,12 @@ apple-native-keyring-store = { version = "1", features = ["protected"] }
 # Keeps the settings folder, with the key file, out of iCloud and computer backups,
 # and opens the photo and file pickers (src/ios/picker.rs).
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSItemProvider", "NSNotification", "NSOperation", "NSProgress", "NSSet", "NSString", "NSURL", "NSUUID", "NSValue", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSItemProvider", "NSNotification", "NSOperation", "NSProgress", "NSRange", "NSSet", "NSString", "NSURL", "NSUUID", "NSValue", "block2"] }
 # The system clipboard (UIPasteboard) and drawing inside the safe area (src/ios.rs);
 # the versions winit, egui-winit and wgpu already use.
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CATransaction"] }
-objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "UIApplication", "UIColor", "UIGeometry", "UIKeyboardLayoutGuide", "UILayoutGuide", "UIPasteboard", "UIResponder", "UIScreen", "UITrackingLayoutGuide", "UIView", "UIViewController", "UIWindow"] }
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "UIApplication", "UIColor", "UIGeometry", "UIKeyboardLayoutGuide", "UILayoutGuide", "UIPasteboard", "UIResponder", "UIScreen", "UIScrollView", "UITextInput", "UITextInputTraits", "UITextView", "UITrackingLayoutGuide", "UIView", "UIViewController", "UIWindow"] }
 # The status bar's text colour (src/ios.rs); the version eframe already uses.
 winit = { version = "0.30", default-features = false }
 

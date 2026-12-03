@@ -185,6 +185,23 @@ The key signs `challenge || "rusttalk-server-v1"`. Clients verify both this
 proof and their TLS trust before sending device credentials. Self-signed TLS
 uses an explicit DER certificate pin in addition to the application key pin.
 
+### TLS key exchange
+
+Every app connection to a server (the HTTPS API, the event WebSocket and
+LiveKit signaling, with or without a certificate pin) uses rustls with the
+aws-lc-rs provider. The client offers the hybrid post-quantum group
+X25519MLKEM768 (X25519 combined with ML-KEM-768) first and plain X25519 as
+the fallback, so TLS negotiates the hybrid group where the server supports
+it and X25519 otherwise. Traffic recorded today then stays safe from a
+later quantum computer that could break X25519 alone. The Caddy in
+`deploy/docker-compose.yml` (built with Go 1.26) offers X25519MLKEM768 by
+default and terminates TLS for LiveKit signaling too. Older apps and
+servers keep working on X25519. Certificate checks are unchanged: a pin
+still checks the exact leaf certificate, otherwise the system's trust
+roots (Android and iOS: the bundled web roots). Call media (WebRTC DTLS)
+is not covered; its frames are end-to-end encrypted as described under
+Media encryption.
+
 Challenges expire in 60 seconds and are deleted on consumption. The API
 verifies device certificates in memory and checks stored revocations before
 minting a session. A token is 32 bytes from the OS random number generator.
@@ -318,9 +335,9 @@ object_id || epoch (8 bytes, big endian)
 The object type values are server name (1), description (2), icon (3),
 channel name (4), topic (5), category name (6), role name (7), display
 name (8), avatar (9), server emoji or sticker name (10), server emoji
-or sticker picture (11), role display (12), profile bio (13), emoji pack name (14)
-and system message destination (15). Server objects use the raw server ID. Channels
-and categories use their raw 32-byte IDs. Members (display name, avatar and bio) use the raw person ID.
+or sticker picture (11), role display (12), profile bio (13), emoji pack name (14),
+system message destination (15), timeout reason (16), profile status (17), local time (18) and banner (19). Server objects use the raw server ID. Channels
+and categories use their raw 32-byte IDs. Members (display name, avatar, bio, status, local time and banner) use the raw person ID.
 Server emoji, stickers and emoji packs use their raw 32-byte IDs.
 Role names use the role ID's UTF-8 bytes. New metadata uses the newest
 space epoch held by the client, and the API accepts writes only when

@@ -79,6 +79,7 @@ enum CameraInput {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    rusttalk_core::pinned_tls::install_crypto_provider();
     tracing_subscriber::registry()
         .with(
             Targets::new()
