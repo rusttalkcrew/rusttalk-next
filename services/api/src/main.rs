@@ -412,7 +412,7 @@ fn routes(app: App) -> Router {
         .route("/v1/members/{person}/avatar", get(metadata::avatar))
         .route(
             "/v1/members/{person}/banner-picture",
-            get(banner_picture::get),
+            get(banner_picture::get).delete(banner_picture::remove),
         )
         .route(
             "/v1/members/{person}/guestbook",

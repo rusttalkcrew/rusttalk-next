@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use rusttalk_core::{
-    auth::{decode_bytes, encode},
+    auth::{decode, decode_bytes, encode},
     keys::Metadata,
 };
 use serde::Deserialize;
@@ -20,7 +20,8 @@ use crate::{
     keys, limits,
     metadata::{checked, picture_hash, profile},
     payload,
-    store::WriteTx,
+    roles::{self, Permission},
+    store::{WriteTx, audit_details},
 };
 
 #[derive(Deserialize)]
@@ -65,6 +66,45 @@ pub async fn clear(State(app): State<App>, headers: HeaderMap) -> ApiResult<Stat
     let (tx, actor) = authenticate(&app, &headers).await?;
     app.limits.check(&actor, limits::Action::Delete)?;
     store(tx, &app, &actor.person, None).await
+}
+
+/// A moderator removes someone's banner picture: `delete_messages` and a strictly
+/// higher rank, audited as who and whose, never the picture. One's own goes like `clear`.
+pub async fn remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(person): Path<String>,
+) -> ApiResult<StatusCode> {
+    let person = decode::<32>(&person)?;
+    let (mut tx, actor) = authenticate(&app, &headers).await?;
+    app.limits.check(&actor, limits::Action::Delete)?;
+    let moderated = actor.person != person;
+    if moderated {
+        let authority = roles::authority(&mut tx, &actor.person).await?;
+        authority.require(Permission::DeleteMessages)?;
+        authority.outrank(&roles::authority(&mut tx, &person).await?)?;
+    }
+    let hash: Option<Option<String>> =
+        query_scalar("SELECT banner_picture_hash FROM members WHERE person_id = ?")
+            .bind(person.as_slice())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if hash.flatten().is_none() {
+        return Err(ApiError::not_found("banner_picture_not_found"));
+    }
+    if moderated {
+        audit_details(
+            &mut tx,
+            &actor.person,
+            "banner_picture_removed",
+            Some(&person),
+            None,
+            None,
+            actor.at,
+        )
+        .await?;
+    }
+    store(tx, &app, &person, None).await
 }
 
 /// Replace or delete `person`'s picture and tell everyone, if it changed.
@@ -239,6 +279,80 @@ mod tests {
                 .fetch_one(&app.db)
                 .await?;
         assert_eq!(stored, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn moderators_above_a_member_remove_their_banner_picture() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = app(dir.path(), 4).await?;
+        // 2 moderates, 3 is a member, 4 an admin.
+        for (who, role) in [(2, "moderator"), (3, "member"), (4, "admin")] {
+            query("INSERT INTO member_roles (person_id, role_id) VALUES (?, ?)")
+                .bind(person(who))
+                .bind(role)
+                .execute(&app.db)
+                .await?;
+        }
+        let server = space(&app).await?;
+        let key = rusttalk_core::keys::random_key()?;
+        let give = |who: u8| {
+            let ct = Metadata::BannerPicture
+                .seal(&server, &person(who), 1, &key, b"banner")
+                .unwrap();
+            set(State(app.clone()), as_person(who), upload(&encode(&ct)))
+        };
+        for who in [3, 4] {
+            give(who).await?;
+        }
+        let remove_as = |who: u8, whose: u8| {
+            remove(
+                State(app.clone()),
+                as_person(who),
+                Path(encode(&person(whose))),
+            )
+        };
+        for (who, whose, code) in [
+            (3, 4, "permission_denied"),
+            (2, 4, "role_hierarchy"),
+            (2, 1, "role_hierarchy"),
+            (2, 9, "banner_picture_not_found"),
+        ] {
+            let refused = remove_as(who, whose).await.unwrap_err();
+            assert_eq!(refused.code, code, "{who} removing {whose}'s");
+        }
+        let audited = || async {
+            query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'banner_picture_removed'
+                 AND actor_person_id = ? AND target_person_id = ? AND details IS NULL",
+            )
+            .bind(person(2))
+            .bind(person(3))
+            .fetch_one(&app.db)
+            .await
+        };
+        let mut changes = app.changes.subscribe();
+        assert_eq!(remove_as(2, 3).await?, StatusCode::NO_CONTENT);
+        assert_eq!(
+            get(State(app.clone()), as_person(1), Path(encode(&person(3))))
+                .await
+                .unwrap_err()
+                .code,
+            "banner_picture_not_found"
+        );
+        assert!(changes.try_recv().is_ok());
+        assert_eq!(audited().await?, 1);
+        assert_eq!(
+            remove_as(2, 3).await.unwrap_err().code,
+            "banner_picture_not_found"
+        );
+        // Their own goes without an audit entry.
+        assert_eq!(remove_as(4, 4).await?, StatusCode::NO_CONTENT);
+        let all: i64 =
+            query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'banner_picture_removed'")
+                .fetch_one(&app.db)
+                .await?;
+        assert_eq!(all, 1);
         Ok(())
     }
 
