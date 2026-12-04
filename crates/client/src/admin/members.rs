@@ -456,6 +456,7 @@ mod tests {
 
     fn member(byte: u8, name: &str, roles: &[&str]) -> Member {
         Member {
+            banner_picture: Default::default(),
             person: [byte; 32],
             name: Some(name.into()),
             devices: Vec::new(),

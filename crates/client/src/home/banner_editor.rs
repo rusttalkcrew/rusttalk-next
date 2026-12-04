@@ -106,6 +106,7 @@ pub fn dialog(ctx: &egui::Context, home: &mut Home) {
             open.draft = Mine::default();
         } else if open.draft.chosen || banner != shown(before, &me) {
             open.draft = Mine {
+                picture: None,
                 chosen: true,
                 banner: banner.clamped(),
             };
@@ -131,12 +132,14 @@ mod tests {
         let me = [5; 32];
         assert_eq!(shown(Mine::default(), &me), Banner::from_key(&me));
         let chosen = Mine {
+            picture: None,
             chosen: true,
             banner: Banner::default(),
         };
         assert_eq!(shown(chosen, &me), Banner::default());
         // A palette from a newer version picks a swatch this one has.
         let newer = Mine {
+            picture: None,
             chosen: true,
             banner: Banner {
                 palette: 200,

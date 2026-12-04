@@ -246,6 +246,8 @@ pub enum Command {
     SetLocalTime(Option<i16>),
     /// Store my generated banner here, or `None` for the default from my key.
     SetBanner(Option<crate::banner::Banner>),
+    /// Store my banner picture here (#813), or delete it with `None`.
+    SetBannerPicture(Option<Arc<Vec<u8>>>),
     /// Who may write in my guestbook here (#786).
     SetGuestbookMode(rusttalk_core::guestbook::Mode),
     /// Load the notes of this person's guestbook I may see.
@@ -1679,6 +1681,7 @@ fn refuse(ctx: &Ctx, url: &Url, command: Command) {
         | Command::SetCustomStatus(_)
         | Command::SetLocalTime(_)
         | Command::SetBanner(_)
+        | Command::SetBannerPicture(_)
         | Command::SetGuestbookMode(_)
         | Command::CheckGone(..)
         | Command::DropFriend(_)
@@ -3680,6 +3683,17 @@ async fn on_command(
             }
         }
         Command::SetBanner(_) => {}
+        Command::SetBannerPicture(picture) if client.has_space_key() => {
+            let result = match &picture {
+                Some(bytes) => client.set_banner_picture(bytes).await,
+                None => client.clear_banner_picture().await,
+            };
+            if let Err(error) = result {
+                tracing::warn!(error = %format_args!("{error:#}"), "setting banner picture failed");
+                ctx.send(Update::Failed(t!("net.banner_picture_failed").into()));
+            }
+        }
+        Command::SetBannerPicture(_) => {}
         Command::SetGuestbookMode(mode) => {
             if let Err(error) = client.set_guestbook_mode(mode).await {
                 tracing::warn!(error = %format_args!("{error:#}"), "setting guestbook mode failed");

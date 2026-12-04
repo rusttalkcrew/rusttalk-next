@@ -39,6 +39,7 @@ fn crowd(dir: &mut Directory) {
         let mut person = [0; 32];
         person[..8].copy_from_slice(&(n as u64 + 100).to_le_bytes());
         Member {
+            banner_picture: Default::default(),
             person,
             name: (n % 50 != 7).then(|| format!("Member {n:03}")),
             devices: Vec::new(),
@@ -151,6 +152,7 @@ fn member_groups_list_online_then_dnd_then_away_then_offline_by_name() {
         ..Default::default()
     };
     let member = |n: u8, name: &str, presence: Presence, admin: bool| Member {
+        banner_picture: Default::default(),
         person: [n; 32],
         name: Some(name.into()),
         devices: Vec::new(),
@@ -391,6 +393,7 @@ fn link_named(dir: &mut Directory) {
     let long = "Captain Extraordinarily Long Display Name Who Never Stops Typing Letters \
         Into The Name Field Of Every App Ever Made";
     let member = |person: Id, name: &str| Member {
+        banner_picture: Default::default(),
         person,
         name: crate::profile::received_name(Some(name.into())),
         devices: Vec::new(),

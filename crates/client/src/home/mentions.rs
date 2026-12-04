@@ -474,6 +474,7 @@ mod tests {
 
     fn directory() -> Directory {
         let member = |person, name: &str, role: &str| Member {
+            banner_picture: Default::default(),
             person,
             name: Some(name.into()),
             roles: vec![role.into()],

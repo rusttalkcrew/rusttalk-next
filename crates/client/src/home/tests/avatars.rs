@@ -94,6 +94,7 @@ fn demo_window(size: Vec2, dark: bool) -> Harness<'static, Option<Screen>> {
         server.dir.icon = icon;
         server.dir.members = vec![
             Member {
+                banner_picture: Default::default(),
                 person: me_id,
                 name: Some("Alex".into()),
                 devices: Vec::new(),
@@ -110,6 +111,7 @@ fn demo_window(size: Vec2, dark: bool) -> Harness<'static, Option<Screen>> {
                 timeout_until: None,
             },
             Member {
+                banner_picture: Default::default(),
                 person: ANN,
                 name: Some("Ann".into()),
                 devices: Vec::new(),
@@ -1569,4 +1571,66 @@ fn moderators_remove_notes_from_a_guestbook() {
             }
         }
     }
+}
+
+/// Banner pictures (#813): only servers that store them hear of one, and a device that
+/// didn't pick it takes the file from a server that shows it to upload it elsewhere.
+#[test]
+fn a_banner_picture_reaches_the_servers_that_store_them() {
+    use sha2::{Digest, Sha256};
+    let mut h = demo_window(Vec2::new(1100.0, 700.0), true);
+    h.run_steps(3);
+    let home = home_mut(&mut h);
+    let mut channels = Vec::new();
+    for (index, stores) in [(0, true), (1, false)] {
+        let (sent, commands) = tokio::sync::mpsc::unbounded_channel();
+        let server = &mut home.servers[index];
+        server.commands = sent;
+        server.dir.banner_pictures = stores;
+        channels.push(commands);
+    }
+    let pictures = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>| {
+        (std::iter::from_fn(|| commands.try_recv().ok()))
+            .filter_map(|c| match c {
+                Command::SetBannerPicture(bytes) => Some(bytes.map(|b| b.to_vec())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let file = b"a banner picture".to_vec();
+    home.set_banner_picture(Some(file.clone()));
+    assert_eq!(pictures(&mut channels[0]), [Some(file.clone())]);
+    assert!(pictures(&mut channels[1]).is_empty());
+    let digest: [u8; 32] = Sha256::digest(&file).into();
+    assert_eq!(home.voice.audio.settings().banner.picture, Some(digest));
+
+    // Another device: it never had the file, but the first server shows it to me.
+    home.banner_picture = None;
+    let shown = crate::server::Picture::new(
+        digest,
+        vec![(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]), 0)],
+        std::sync::Arc::new(file.clone()),
+    );
+    let me = home.servers[0].dir.me;
+    for member in home.servers[0].dir.members.edit().iter_mut() {
+        if member.person == me {
+            member.banner_picture = BannerPicture::Shown(shown.clone());
+        }
+    }
+    // The second server learns to store them and still shows none.
+    home.servers[1].dir.banner_pictures = true;
+    let mut settings = home.voice.audio.settings();
+    let second = home.servers[1].address.to_string();
+    settings
+        .profile_pending
+        .banner_picture
+        .insert(second, Some(digest));
+    home.voice.audio.set_settings(settings);
+    home.profile_loaded(1);
+    assert_eq!(pictures(&mut channels[1]), [Some(file)]);
+    // The first already shows it: nothing to send, and nothing left pending.
+    home.profile_loaded(0);
+    assert!(pictures(&mut channels[0]).is_empty());
+    let address = home.servers[0].address.to_string();
+    assert!(!(home.voice.audio.settings().profile_pending.banner_picture).contains_key(&address));
 }

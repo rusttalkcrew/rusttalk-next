@@ -539,6 +539,7 @@ mod tests {
 
     fn member(person: Id, name: &str) -> Member {
         Member {
+            banner_picture: Default::default(),
             person,
             name: Some(name.into()),
             devices: Vec::new(),

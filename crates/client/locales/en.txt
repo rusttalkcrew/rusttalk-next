@@ -1229,6 +1229,7 @@ net.bio_failed = Couldn't save your bio. Try again.
 net.status_failed = Couldn't save your status. Try again.
 net.local_time_failed = Couldn't save your local time. Try again.
 net.banner_failed = Couldn't save your banner. Try again.
+net.banner_picture_failed = Couldn't save your banner picture. Try again.
 
 # crates/client/src/emoji/picker.rs
 picker.recent = Frequently used

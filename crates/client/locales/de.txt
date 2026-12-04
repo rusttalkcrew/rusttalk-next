@@ -1225,6 +1225,7 @@ net.bio_failed = „Über mich“ konnte nicht gespeichert werden. Versuche es n
 net.status_failed = Dein Status konnte nicht gespeichert werden. Versuche es noch einmal.
 net.local_time_failed = Deine Ortszeit konnte nicht gespeichert werden. Versuche es noch einmal.
 net.banner_failed = Dein Banner konnte nicht gespeichert werden. Versuche es noch einmal.
+net.banner_picture_failed = Dein Bannerbild konnte nicht gespeichert werden. Versuche es noch einmal.
 
 # crates/client/src/emoji/picker.rs
 picker.recent = Häufig benutzt

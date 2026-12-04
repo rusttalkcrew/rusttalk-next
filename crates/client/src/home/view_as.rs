@@ -361,6 +361,7 @@ mod tests {
                 },
             ],
             members: vec![Member {
+                banner_picture: Default::default(),
                 person: ME,
                 name: Some("Me".into()),
                 devices: Vec::new(),
