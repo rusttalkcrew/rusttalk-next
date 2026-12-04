@@ -242,6 +242,7 @@ home.emoji_picker = Emojikiezer
 home.sticker_picker = Stickers
 home.send = Versturen
 home.sending = Versturen…
+home.mentions_you = Noemt jou
 home.not_sent = Niet verstuurd
 home.message_hint = Bericht aan {channel}
 home.message_hint_short = Bericht
