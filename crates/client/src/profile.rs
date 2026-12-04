@@ -324,7 +324,7 @@ impl Settings {
         if let Some(offset) = self.local_time.published(device_offset()) {
             (self.profile_pending.local_time).insert(server.to_string(), Some(offset));
         }
-        if let Some(banner) = self.banner.published() {
+        if let Some(banner) = self.banner.published().filter(|_| self.banner.sendable()) {
             (self.profile_pending.banner).insert(server.to_string(), Some(banner));
         }
         if sendable(self.guestbook_mode) && self.guestbook_mode != Default::default() {
@@ -361,8 +361,12 @@ impl Settings {
         for value in pending.local_time.values_mut() {
             *value = offset;
         }
-        for value in pending.banner.values_mut() {
-            *value = self.banner.published();
+        if self.banner.sendable() {
+            for value in pending.banner.values_mut() {
+                *value = self.banner.published();
+            }
+        } else {
+            pending.banner.clear();
         }
         if sendable(self.guestbook_mode) {
             for value in pending.guestbook_mode.values_mut() {
@@ -805,6 +809,22 @@ mod tests {
         adopted.adopt_pending();
         assert!(!adopted.banner.chosen);
         assert_eq!(adopted.profile_pending.banner[b.as_str()], None);
+        // A style from a newer device: the rest of the settings still sync, and
+        // nothing is sent, so the newer device's choice stands (#811).
+        let mut other = me.clone();
+        other.bio = "Hi".into();
+        let mut synced = crate::device_sync::synced(&other);
+        synced.insert(
+            "banner".into(),
+            serde_json::json!({"chosen": true, "banner": {"style": "spirals"}}),
+        );
+        let mut adopted = crate::device_sync::adopt(&me, &synced);
+        assert_eq!(adopted.bio, "Hi");
+        assert_eq!(adopted.banner.banner.style, Style::Unknown);
+        adopted.adopt_pending();
+        assert!(adopted.profile_pending.banner.is_empty());
+        adopted.joined(&server(4), "Ann");
+        assert!(adopted.profile_pending.banner.is_empty());
     }
 
     #[test]
