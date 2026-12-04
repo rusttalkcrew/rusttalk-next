@@ -68,15 +68,32 @@ fn cover_uv(size: Vec2, area: Vec2) -> Rect {
 
 /// A banner in `rect`: the uploaded picture when there is one, else the drawn `banner`.
 pub fn paint(ui: &Ui, rect: Rect, picture: Option<&Picture>, banner: &Banner) {
+    paint_rounded(
+        ui,
+        rect,
+        picture,
+        banner,
+        egui::CornerRadius::same(ui::RADIUS_S),
+    );
+}
+
+/// `paint` with its own corners, for a banner along a card's rounded edge.
+pub fn paint_rounded(
+    ui: &Ui,
+    rect: Rect,
+    picture: Option<&Picture>,
+    banner: &Banner,
+    corners: egui::CornerRadius,
+) {
     let Some(picture) = picture else {
-        crate::banner::paint(ui.painter(), rect, banner);
+        crate::banner::paint(ui.painter(), rect, banner, corners);
         return;
     };
     let [width, height] = picture.first.0.size;
     let uv = cover_uv(vec2(width as f32, height as f32), rect.size());
     egui::Image::new(&super::frame_when(ui, picture, false))
         .uv(uv)
-        .corner_radius(ui::RADIUS_S)
+        .corner_radius(corners)
         .paint_at(ui, rect);
 }
 
