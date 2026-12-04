@@ -118,16 +118,21 @@ impl<'a> Person<'a> {
     /// The menu: Message and Poke, details, friends, volume in a call, then what a
     /// moderator may do. Only what applies to this person here is shown.
     pub fn menu(&self, m: &mut ui::Menu) -> Option<Pick> {
+        self.items(m, false)
+    }
+
+    /// `menu`, without what the `card` has buttons for.
+    fn items(&self, m: &mut ui::Menu, card: bool) -> Option<Pick> {
         let mut pick = None;
         let other = !self.me();
         let known = self.member().is_some();
         if other && known {
-            pick = pick.or(self.talk_items(m));
+            pick = pick.or(self.talk_items(m, card));
         }
         if known && m.item("ℹ", t!("common.details")).clicked() {
             pick = pick.or(Some(Pick::Details));
         }
-        if !other && m.item("✏", t!("settings.edit_profile")).clicked() {
+        if !other && !card && m.item("✏", t!("settings.edit_profile")).clicked() {
             pick = pick.or(Some(Pick::EditProfile));
         }
         if other && known {
@@ -187,9 +192,9 @@ impl<'a> Person<'a> {
             && rank < dir.perms.rank
     }
 
-    fn talk_items(&self, m: &mut ui::Menu) -> Option<Pick> {
+    fn talk_items(&self, m: &mut ui::Menu, card: bool) -> Option<Pick> {
         let mut pick = None;
-        if m.item("💬", t!("home.message")).clicked() {
+        if !card && m.item("💬", t!("home.message")).clicked() {
             pick = Some(Pick::Message);
         }
         if self.relation != Relation::Blocked && m.item("👉", t!("pokes.poke")).clicked() {
@@ -282,41 +287,26 @@ impl<'a> Person<'a> {
                 pick = Some(Pick::Guestbook);
             }
         }
-        ui.add_space(ui::SPACE_M);
-        ui.horizontal(|ui| {
-            if self.me() {
-                if ui::secondary(ui, t!("settings.edit_profile")).clicked() {
-                    pick = Some(Pick::EditProfile);
+        // Message (Edit profile on your own), and the rest of the menu behind More.
+        if self.me() || member.is_some() {
+            ui.add_space(ui::SPACE_M);
+            ui.horizontal(|ui| {
+                let more = Vec2::splat(ui::CONTROL_HEIGHT);
+                let wide = ui.available_width() - more.x - ui.spacing().item_spacing.x;
+                let (label, main, action) = if self.me() {
+                    (t!("settings.edit_profile"), false, Pick::EditProfile)
+                } else {
+                    (t!("home.message"), true, Pick::Message)
+                };
+                if ui::wide_button(ui, label, main, wide).clicked() {
+                    pick = Some(action);
                 }
-            } else if member.is_some() {
-                if ui::primary(ui, t!("home.message")).clicked() {
-                    pick = Some(Pick::Message);
+                let tip = t!("person.more", name = name);
+                let button = ui::icon_button(ui, "…", &tip, ui::Look::Plain, more);
+                if let Some(choice) = ui::nested_menu(&button, |m| self.items(m, true)).flatten() {
+                    pick = Some(choice);
                 }
-                if self.relation != Relation::Blocked
-                    && ui::secondary(ui, t!("pokes.poke")).clicked()
-                {
-                    pick = Some(Pick::Poke);
-                }
-            }
-        });
-        // On a line of its own: with Message and Poke it doesn't fit the card.
-        if !self.me() && member.is_some() && self.relation != Relation::Blocked && self.can_ask {
-            ui.add_space(ui::SPACE_S);
-            if ui::secondary(ui, t!("voice_request.ask")).clicked() {
-                pick = Some(Pick::AskToJoin);
-            }
-        }
-        if !self.me() && member.is_some() {
-            ui.add_space(ui::SPACE_S);
-            let blocked = self.relation == Relation::Blocked;
-            let (label, act) = if blocked {
-                (t!("friends.unblock"), Act::Unblock)
-            } else {
-                (t!("friends.block"), Act::Block)
-            };
-            if ui::secondary(ui, label).clicked() {
-                pick = Some(Pick::Befriend(act));
-            }
+            });
         }
         if pick.is_some() {
             ui.close();
@@ -1126,12 +1116,23 @@ mod tests {
             harness.run_steps(4);
         };
         open_card(&mut harness);
+        harness
+            .get_by_label(&t!("person.more", name = "Ann"))
+            .click();
+        harness.run_steps(4);
+        // Message has its own button on the card, so the menu leaves it out.
+        let messages = harness.query_all_by_label(t!("home.message")).count();
+        assert_eq!(messages, 1);
         harness.get_by_label(t!("friends.block")).click();
         harness.run_steps(4);
         let home = harness.state().as_ref().unwrap();
         assert!(home.is_blocked(&ANN));
         assert!(home.voice.audio.mix().person(&ANN).voice.muted);
         open_card(&mut harness);
+        harness
+            .get_by_label(&t!("person.more", name = "Ann"))
+            .click();
+        harness.run_steps(4);
         assert!(shown(&harness, t!("friends.unblock")));
         assert!(!shown(&harness, t!("pokes.poke")));
         harness.get_by_label(t!("friends.unblock")).click();

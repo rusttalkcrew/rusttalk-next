@@ -319,6 +319,7 @@ common.save = Speichern
 home.my_name_help = Leute auf diesem Server sehen dich unter diesem Namen statt deines Standardnamens.
 home.use_default_name = Meinen Standardnamen verwenden ({name})
 person.about = Über mich
+person.more = Mehr zu {name}
 person.key_colors = Schlüsselfarben für {fingerprint}
 person.key_colors_hint = Aus ihrem Schlüssel erzeugt. Gleicher Name, aber andere Leiste heißt: andere Person. Ersetzt keine echte Schlüsselprüfung. Klicken, um die ID zu kopieren.
 person.local_time = {time} bei {name}

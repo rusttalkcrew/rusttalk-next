@@ -2413,3 +2413,4 @@ banner.position = Positie
 banner.picture_note = Je afbeelding wordt getoond in plaats van de getekende banner. Verwijder haar om weer een te tekenen.
 banner.picture_failed = Die afbeelding kan niet worden gebruikt. Probeer een andere.
 settings.banner_picture_help = Je afbeelding, op elke server die bannerafbeeldingen toont.
+person.more = Meer voor {name}
