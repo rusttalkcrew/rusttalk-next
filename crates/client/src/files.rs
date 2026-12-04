@@ -251,6 +251,8 @@ pub enum Ask {
     Live(Url, Id),
     /// A new profile picture, for every server.
     Picture,
+    /// A new banner picture, for every server (#813).
+    BannerPicture,
     /// A new server icon.
     Icon(Url),
     /// Pictures for new server emoji or (`true`) stickers, to check before uploading.
@@ -647,6 +649,7 @@ impl Files {
                 | Ask::Share(..)
                 | Ask::Live(..)
                 | Ask::Picture
+                | Ask::BannerPicture
                 | Ask::Icon(_)
                 | Ask::Emoji(..)
                 | Ask::EmojiZip(_) => None,
@@ -661,7 +664,11 @@ impl Files {
             );
             let pictures = matches!(
                 ask,
-                Ask::Picture | Ask::Icon(_) | Ask::Emoji(..) | Ask::PagePictures(..)
+                Ask::Picture
+                    | Ask::BannerPicture
+                    | Ask::Icon(_)
+                    | Ask::Emoji(..)
+                    | Ask::PagePictures(..)
             );
             let zip = matches!(ask, Ask::EmojiZip(_));
             let test = *TEST_ANSWER.lock().unwrap_or_else(|e| e.into_inner());

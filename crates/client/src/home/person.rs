@@ -210,7 +210,8 @@ impl<'a> Person<'a> {
             .unwrap_or_else(|| crate::banner::Banner::from_key(&self.person));
         let size = eframe::egui::vec2(ui.available_width(), BANNER_HEIGHT);
         let (rect, _) = ui.allocate_exact_size(size, eframe::egui::Sense::hover());
-        crate::banner::paint(ui.painter(), rect, &banner);
+        let picture = member.and_then(|m| m.banner_picture.shown());
+        super::banner_editor::paint(ui, rect, picture, &banner);
         ui.add_space(ui::SPACE_S);
         ui.horizontal(|ui| {
             member_face(ui, member, &self.person, &name, 56.0, true);
