@@ -424,6 +424,19 @@ pub fn menu_with_id<R>(
     show(Popup::menu(anchor).id(id).gap(4.0), MENU_WIDTH, add)
 }
 
+/// A `menu` inside another popup, like a profile card. egui keeps one popup open per
+/// window, so this one keeps its own open state and the card stays open under it.
+pub fn nested_menu<R>(anchor: &Response, add: impl FnOnce(&mut Menu) -> R) -> Option<R> {
+    let id = Popup::default_response_id(anchor);
+    let state = id.with("nested open");
+    let ctx = anchor.ctx.clone();
+    let mut open = ctx.data(|data| data.get_temp(state)).unwrap_or(false) != anchor.clicked();
+    let popup = Popup::menu(anchor).id(id).gap(4.0).open_bool(&mut open);
+    let picked = show(popup, MENU_WIDTH, add);
+    ctx.data_mut(|data| data.insert_temp(state, open));
+    picked
+}
+
 /// A wider `menu`, for rows with a line of help.
 pub fn menu_wide<R>(anchor: &Response, add: impl FnOnce(&mut Menu) -> R) -> Option<R> {
     show(Popup::menu(anchor).gap(4.0), MENU_WIDE, add)

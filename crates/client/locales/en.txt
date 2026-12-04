@@ -325,6 +325,7 @@ common.save = Save
 home.my_name_help = People in this server see you by this name instead of your default name.
 home.use_default_name = Use my default name ({name})
 person.about = About me
+person.more = More for {name}
 person.key_colors = Key colours for {fingerprint}
 person.key_colors_hint = Made from their key. Same name but a different strip means a different person. It is not a full key check. Click to copy their ID.
 person.local_time = {time} for {name}

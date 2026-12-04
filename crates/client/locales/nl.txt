@@ -2416,3 +2416,4 @@ banner.remove_theirs = Banner verwijderen
 banner.picture_removed = Bannerafbeelding verwijderd.
 audit.banner_picture_removed = {actor} heeft de bannerafbeelding van {target} verwijderd
 settings.banner_picture_help = Je afbeelding, op elke server die bannerafbeeldingen toont.
+person.more = Meer voor {name}

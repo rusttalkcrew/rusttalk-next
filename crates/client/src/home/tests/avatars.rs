@@ -669,13 +669,13 @@ fn message_author_name_and_picture_open_the_same_profile() {
             h.run_steps(3);
             h.key_press(Key::Enter);
             h.run_steps(3);
-            h.get_by_label(t!("pokes.poke"));
+            h.get_by_label(&t!("person.more", name = "Ann"));
 
             capture(&mut h, "after");
 
             h.key_press(Key::Escape);
             h.run_steps(3);
-            assert!(h.query_by_label(t!("pokes.poke")).is_none());
+            assert!(h.query_by_label(&t!("person.more", name = "Ann")).is_none());
             let button = h
                 .query_all_by_role_and_label(egui::Role::Button, "Ann")
                 .find(|n| n.rect() == avatar)
@@ -683,7 +683,7 @@ fn message_author_name_and_picture_open_the_same_profile() {
             button.click_secondary();
             h.run_steps(3);
             h.get_by_label(t!("common.reply"));
-            assert!(h.query_by_label(t!("pokes.poke")).is_none());
+            assert!(h.query_by_label(&t!("person.more", name = "Ann")).is_none());
 
             h.key_press(Key::Escape);
             h.run_steps(3);
@@ -692,7 +692,7 @@ fn message_author_name_and_picture_open_the_same_profile() {
                 .unwrap()
                 .click();
             h.run_steps(3);
-            h.get_by_label(t!("pokes.poke"));
+            h.get_by_label(&t!("person.more", name = "Ann"));
         }
     }
 }
@@ -722,7 +722,7 @@ fn dm_and_forum_author_buttons_open_profile_actions() {
         .expect("DM author avatar")
         .click();
     dm.run_steps(3);
-    dm.get_by_label(t!("pokes.poke"));
+    dm.get_by_label(&t!("person.more", name = "Ann"));
 
     let mut forum = demo_window(size, true);
     let home = home_mut(&mut forum);
@@ -739,7 +739,7 @@ fn dm_and_forum_author_buttons_open_profile_actions() {
         .expect("forum post author")
         .click();
     forum.run_steps(3);
-    forum.get_by_label(t!("pokes.poke"));
+    forum.get_by_label(&t!("person.more", name = "Ann"));
     forum.key_press(Key::Escape);
     forum.run_steps(3);
     forum.get_by_label_contains("1 reply").click();
@@ -990,7 +990,9 @@ fn a_local_time_shows_on_the_card_and_in_settings() {
                 .expect("Ann")
                 .click();
             h.run_steps(4);
-            assert!(h.query_by_label_contains("for Ann").is_some());
+            // The time line, not the More for Ann button.
+            h.get_by_label_contains("🕒 ");
+            assert!(h.query_all_by_label_contains("for Ann").count() == 2);
             save(&mut h, "-card");
             h.key_press(Key::Escape);
             home_mut(&mut h).settings = Some(Tab::Profile);

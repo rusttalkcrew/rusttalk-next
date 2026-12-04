@@ -2416,3 +2416,4 @@ banner.remove_theirs = バナー画像を削除
 banner.picture_removed = バナー画像を削除しました。
 audit.banner_picture_removed = {actor} が {target} のバナー画像を削除しました
 settings.banner_picture_help = あなたの画像。バナー画像に対応したすべてのサーバーに表示されます。
+person.more = {name} のその他
