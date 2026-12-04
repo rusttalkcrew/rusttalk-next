@@ -1,4 +1,5 @@
 mod auth;
+mod banner_picture;
 mod calendar;
 mod channels;
 mod dms;
@@ -410,6 +411,10 @@ fn routes(app: App) -> Router {
         .route("/v1/members", get(metadata::members))
         .route("/v1/members/{person}/avatar", get(metadata::avatar))
         .route(
+            "/v1/members/{person}/banner-picture",
+            get(banner_picture::get),
+        )
+        .route(
             "/v1/members/{person}/guestbook",
             get(guestbook::list).put(guestbook::write),
         )
@@ -562,6 +567,10 @@ fn routes(app: App) -> Router {
             Router::new()
                 .route("/v1/space", put(metadata::update_space))
                 .route("/v1/me/profile", put(metadata::update_profile))
+                .route(
+                    "/v1/me/banner-picture",
+                    put(banner_picture::set).delete(banner_picture::clear),
+                )
                 .route("/v1/emoji", post(emoji::add))
                 .layer(RequestBodyLimitLayer::new(metadata::IMAGE_BODY_LIMIT)),
         )
