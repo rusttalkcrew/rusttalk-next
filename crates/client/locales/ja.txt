@@ -2407,3 +2407,10 @@ audit.guestbook_note_removed = {actor} が {owner} のゲストブックから {
 
 # crates/client/src/home.rs: banner picture (#813), machine translated
 net.banner_picture_failed = バナー画像を保存できませんでした。もう一度お試しください。
+banner.upload_picture = 画像をアップロード
+banner.remove_picture = 画像を削除
+banner.position = 位置
+banner.picture_note = 描画されたバナーの代わりに画像が表示されます。削除すると再び描画できます。
+banner.picture_failed = その画像は使用できません。別の画像をお試しください。
+settings.banner_picture_help = あなたの画像。バナー画像に対応したすべてのサーバーに表示されます。
+person.more = {name} のその他

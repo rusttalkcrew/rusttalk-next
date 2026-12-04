@@ -915,7 +915,10 @@ fn banner_row(ui: &mut Ui, home: &mut Home) {
     use crate::home::banner_editor;
     let me = *home.identity.certificate.person_id();
     let mine = home.voice.audio.snapshot().banner;
-    let help = if mine.chosen {
+    let picture = home.my_banner_picture();
+    let help = if picture.is_some() {
+        t!("settings.banner_picture_help")
+    } else if mine.chosen {
         t!("settings.banner_help")
     } else {
         t!("settings.banner_default")
@@ -924,7 +927,7 @@ fn banner_row(ui: &mut Ui, home: &mut Home) {
     ui::setting_row(ui, t!("settings.banner"), help, |ui| {
         edit = ui::secondary(ui, t!("settings.banner_edit")).clicked();
     });
-    banner_editor::preview(ui, &banner_editor::shown(mine, &me), 48.0);
+    banner_editor::preview(ui, picture.as_ref(), &banner_editor::shown(mine, &me), 48.0);
     if edit {
         banner_editor::open(home);
     }

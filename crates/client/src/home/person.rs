@@ -3,7 +3,8 @@
 //! that can be done with them there, so they behave the same everywhere.
 
 use eframe::egui::{
-    Color32, CursorIcon, Label, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo, ecolor::Hsva,
+    Color32, CornerRadius, CursorIcon, Label, Rect, Response, Role, Sense, Ui, UiBuilder, Vec2,
+    WidgetInfo, ecolor::Hsva, pos2,
 };
 use rusttalk_core::presence::Presence;
 use sha2::{Digest, Sha256};
@@ -23,7 +24,12 @@ use crate::{
 /// The owner's role rank on the server; nobody outranks it.
 const OWNER_RANK: i64 = 1000;
 /// How tall the generated banner on top of a profile card is (#782).
-const BANNER_HEIGHT: f32 = 64.0;
+const BANNER_HEIGHT: f32 = 104.0;
+const STRIP_HEIGHT: f32 = 6.0;
+/// The card's face, how far it reaches up over the banner, and its ring.
+const FACE: f32 = 72.0;
+const FACE_OVERLAP: f32 = 38.0;
+const FACE_RING: f32 = 5.0;
 
 /// What was picked on someone's card or in their menu.
 pub enum Pick {
@@ -112,16 +118,21 @@ impl<'a> Person<'a> {
     /// The menu: Message and Poke, details, friends, volume in a call, then what a
     /// moderator may do. Only what applies to this person here is shown.
     pub fn menu(&self, m: &mut ui::Menu) -> Option<Pick> {
+        self.items(m, false)
+    }
+
+    /// `menu`, without what the `card` has buttons for.
+    fn items(&self, m: &mut ui::Menu, card: bool) -> Option<Pick> {
         let mut pick = None;
         let other = !self.me();
         let known = self.member().is_some();
         if other && known {
-            pick = pick.or(self.talk_items(m));
+            pick = pick.or(self.talk_items(m, card));
         }
         if known && m.item("ℹ", t!("common.details")).clicked() {
             pick = pick.or(Some(Pick::Details));
         }
-        if !other && m.item("✏", t!("settings.edit_profile")).clicked() {
+        if !other && !card && m.item("✏", t!("settings.edit_profile")).clicked() {
             pick = pick.or(Some(Pick::EditProfile));
         }
         if other && known {
@@ -181,9 +192,9 @@ impl<'a> Person<'a> {
             && rank < dir.perms.rank
     }
 
-    fn talk_items(&self, m: &mut ui::Menu) -> Option<Pick> {
+    fn talk_items(&self, m: &mut ui::Menu, card: bool) -> Option<Pick> {
         let mut pick = None;
-        if m.item("💬", t!("home.message")).clicked() {
+        if !card && m.item("💬", t!("home.message")).clicked() {
             pick = Some(Pick::Message);
         }
         if self.relation != Relation::Blocked && m.item("👉", t!("pokes.poke")).clicked() {
@@ -208,25 +219,19 @@ impl<'a> Person<'a> {
         // Their own banner, or the one from their key: no card is empty.
         let banner = (member.and_then(|m| m.banner))
             .unwrap_or_else(|| crate::banner::Banner::from_key(&self.person));
-        let size = eframe::egui::vec2(ui.available_width(), BANNER_HEIGHT);
-        let (rect, _) = ui.allocate_exact_size(size, eframe::egui::Sense::hover());
-        crate::banner::paint(ui.painter(), rect, &banner);
+        let picture = member.and_then(|m| m.banner_picture.shown());
+        self.header(ui, member, &name, picture, &banner);
         ui.add_space(ui::SPACE_S);
-        ui.horizontal(|ui| {
-            member_face(ui, member, &self.person, &name, 56.0, true);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let roles = member.map_or(&[][..], |m| &m.roles);
-                let mut text = ui::bold(&name).size(ui::TEXT_TITLE);
-                if let Some(color) = dir.name_color(roles) {
-                    text = text.color(color);
-                }
-                ui.add(Label::new(text).truncate());
-                ui.add(Label::new(ui::caption(status_text(presence))).truncate());
-            });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let roles = member.map_or(&[][..], |m| &m.roles);
+            let mut text = ui::bold(&name).size(ui::TEXT_TITLE);
+            if let Some(color) = dir.name_color(roles) {
+                text = text.color(color);
+            }
+            ui.add(Label::new(text).truncate());
+            ui.add(Label::new(ui::caption(status_text(presence))).truncate());
         });
-        ui.add_space(ui::SPACE_S);
-        fingerprint_strip(ui, &self.person);
         let now = unix_now();
         if let Some(status) = member.and_then(|m| m.status.as_ref()?.live(now)) {
             ui.add_space(ui::SPACE_S);
@@ -282,46 +287,73 @@ impl<'a> Person<'a> {
                 pick = Some(Pick::Guestbook);
             }
         }
-        ui.add_space(ui::SPACE_M);
-        ui.horizontal(|ui| {
-            if self.me() {
-                if ui::secondary(ui, t!("settings.edit_profile")).clicked() {
-                    pick = Some(Pick::EditProfile);
+        // Message (Edit profile on your own), and the rest of the menu behind More.
+        if self.me() || member.is_some() {
+            ui.add_space(ui::SPACE_M);
+            ui.horizontal(|ui| {
+                let more = Vec2::splat(ui::CONTROL_HEIGHT);
+                let wide = ui.available_width() - more.x - ui.spacing().item_spacing.x;
+                let (label, main, action) = if self.me() {
+                    (t!("settings.edit_profile"), false, Pick::EditProfile)
+                } else {
+                    (t!("home.message"), true, Pick::Message)
+                };
+                if ui::wide_button(ui, label, main, wide).clicked() {
+                    pick = Some(action);
                 }
-            } else if member.is_some() {
-                if ui::primary(ui, t!("home.message")).clicked() {
-                    pick = Some(Pick::Message);
+                let tip = t!("person.more", name = name);
+                let button = ui::icon_button(ui, "…", &tip, ui::Look::Plain, more);
+                if let Some(choice) = ui::nested_menu(&button, |m| self.items(m, true)).flatten() {
+                    pick = Some(choice);
                 }
-                if self.relation != Relation::Blocked
-                    && ui::secondary(ui, t!("pokes.poke")).clicked()
-                {
-                    pick = Some(Pick::Poke);
-                }
-            }
-        });
-        // On a line of its own: with Message and Poke it doesn't fit the card.
-        if !self.me() && member.is_some() && self.relation != Relation::Blocked && self.can_ask {
-            ui.add_space(ui::SPACE_S);
-            if ui::secondary(ui, t!("voice_request.ask")).clicked() {
-                pick = Some(Pick::AskToJoin);
-            }
-        }
-        if !self.me() && member.is_some() {
-            ui.add_space(ui::SPACE_S);
-            let blocked = self.relation == Relation::Blocked;
-            let (label, act) = if blocked {
-                (t!("friends.unblock"), Act::Unblock)
-            } else {
-                (t!("friends.block"), Act::Block)
-            };
-            if ui::secondary(ui, label).clicked() {
-                pick = Some(Pick::Befriend(act));
-            }
+            });
         }
         if pick.is_some() {
             ui.close();
         }
         pick
+    }
+
+    /// The banner and key strip across the whole card, past its padding, and their
+    /// face over the banner's lower edge.
+    fn header(
+        &self,
+        ui: &mut Ui,
+        member: Option<&Member>,
+        name: &str,
+        picture: Option<&crate::server::Picture>,
+        banner: &crate::banner::Banner,
+    ) {
+        let content = ui.available_rect_before_wrap();
+        let x = content.left() - ui::SPACE_L..=content.right() + ui::SPACE_L;
+        let top = content.top() - ui::SPACE_L;
+        let banner_rect = Rect::from_x_y_ranges(x.clone(), top..=top + BANNER_HEIGHT);
+        let strip = Rect::from_x_y_ranges(
+            x,
+            banner_rect.bottom()..=banner_rect.bottom() + STRIP_HEIGHT,
+        );
+        let face_at = pos2(content.left(), strip.bottom() - FACE_OVERLAP);
+        let face = Rect::from_min_size(face_at, Vec2::splat(FACE));
+        let below = pos2(content.right(), face.bottom() + FACE_RING);
+        ui.allocate_rect(Rect::from_min_max(content.min, below), Sense::hover());
+        let bleed = banner_rect.union(strip);
+        let mut edge = ui.new_child(UiBuilder::new().max_rect(bleed));
+        edge.set_clip_rect(bleed.intersect(ui.ctx().content_rect()));
+        let round = ui::RADIUS_WINDOW.saturating_sub(1);
+        let corners = CornerRadius {
+            nw: round,
+            ne: round,
+            sw: 0,
+            se: 0,
+        };
+        super::banner_editor::paint_rounded(&edge, banner_rect, picture, banner, corners);
+        strip_in(&mut edge, strip, &self.person);
+        let ring = ui::avatar_radius(FACE) + FACE_RING;
+        let fill = ui::colors(ui).raised;
+        ui.painter().rect_filled(face.expand(FACE_RING), ring, fill);
+        ui.scope_builder(UiBuilder::new().max_rect(face), |ui| {
+            member_face(ui, member, &self.person, name, FACE, true);
+        });
     }
 }
 
@@ -347,9 +379,8 @@ fn strip_colors(person: &Id) -> [Color32; STRIP_SEGMENTS] {
 
 /// A thin strip of `strip_colors` across the card, labelled with the key's
 /// fingerprint for screen readers. A click copies their full person ID.
-fn fingerprint_strip(ui: &mut Ui, person: &Id) {
-    let size = Vec2::new(ui.available_width(), 6.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+fn strip_in(ui: &mut Ui, rect: Rect, person: &Id) {
+    let response = ui.interact(rect, ui.unique_id().with("key strip"), Sense::click());
     let colors = strip_colors(person);
     let width = rect.width() / STRIP_SEGMENTS as f32;
     let painter = ui.painter();
@@ -1085,12 +1116,23 @@ mod tests {
             harness.run_steps(4);
         };
         open_card(&mut harness);
+        harness
+            .get_by_label(&t!("person.more", name = "Ann"))
+            .click();
+        harness.run_steps(4);
+        // Message has its own button on the card, so the menu leaves it out.
+        let messages = harness.query_all_by_label(t!("home.message")).count();
+        assert_eq!(messages, 1);
         harness.get_by_label(t!("friends.block")).click();
         harness.run_steps(4);
         let home = harness.state().as_ref().unwrap();
         assert!(home.is_blocked(&ANN));
         assert!(home.voice.audio.mix().person(&ANN).voice.muted);
         open_card(&mut harness);
+        harness
+            .get_by_label(&t!("person.more", name = "Ann"))
+            .click();
+        harness.run_steps(4);
         assert!(shown(&harness, t!("friends.unblock")));
         assert!(!shown(&harness, t!("pokes.poke")));
         harness.get_by_label(t!("friends.unblock")).click();
