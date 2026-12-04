@@ -160,6 +160,15 @@ impl<'a> Person<'a> {
             admin::member_menu(m, &mut choice, perms, timed_out);
             pick = pick.or(choice.map(Pick::Moderate));
         }
+        let picture = (self.member())
+            .is_some_and(|m| !matches!(m.banner_picture, crate::server::BannerPicture::None));
+        if perms.delete_messages && picture {
+            m.separator();
+            let item = ui::Item::new("🖼", t!("banner.remove_theirs")).danger();
+            if m.add(item).clicked() {
+                pick = pick.or(Some(Pick::Moderate(Moderate::RemoveBannerPicture)));
+            }
+        }
         pick
     }
 
@@ -699,6 +708,45 @@ mod tests {
         *harness.state_mut() = Some(home);
         harness.run_steps(4);
         (harness, sent, other_sent)
+    }
+
+    #[test]
+    fn moderators_remove_a_banner_picture_only_where_there_is_one() {
+        let (mut harness, mut sent, _) = kick_harness(false);
+        let home = harness.state_mut().as_mut().unwrap();
+        home.servers[0].dir.perms.delete_messages = true;
+        for member in home.servers[0].dir.members.edit().iter_mut() {
+            if member.person == BOB {
+                member.banner_picture = crate::server::BannerPicture::Loading;
+            }
+        }
+        harness.run_steps(2);
+        let open = |harness: &mut Harness<'static, Option<Home>>, name: &str| {
+            harness
+                .get_by_role_and_label(eframe::egui::accesskit::Role::Button, name)
+                .click_secondary();
+            harness.run_steps(4);
+        };
+        open(&mut harness, "Ann");
+        assert!(harness.query_by_label(t!("banner.remove_theirs")).is_none());
+        harness.key_press(eframe::egui::Key::Escape);
+        harness.run_steps(3);
+        open(&mut harness, "Bob");
+        harness.get_by_label(t!("banner.remove_theirs")).click();
+        harness.run_steps(3);
+        let removed: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|c| match c {
+                Command::Admin(Admin::RemoveBannerPicture(person)) => Some(person),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removed, [BOB]);
+        // Without delete_messages there's no such item.
+        let home = harness.state_mut().as_mut().unwrap();
+        home.servers[0].dir.perms.delete_messages = false;
+        harness.run_steps(2);
+        open(&mut harness, "Bob");
+        assert!(harness.query_by_label(t!("banner.remove_theirs")).is_none());
     }
 
     fn choose_kick(harness: &mut Harness<'static, Option<Home>>, name: &str) {

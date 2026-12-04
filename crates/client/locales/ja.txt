@@ -2412,4 +2412,7 @@ banner.remove_picture = 画像を削除
 banner.position = 位置
 banner.picture_note = 描画されたバナーの代わりに画像が表示されます。削除すると再び描画できます。
 banner.picture_failed = その画像は使用できません。別の画像をお試しください。
+banner.remove_theirs = バナー画像を削除
+banner.picture_removed = バナー画像を削除しました。
+audit.banner_picture_removed = {actor} が {target} のバナー画像を削除しました
 settings.banner_picture_help = あなたの画像。バナー画像に対応したすべてのサーバーに表示されます。

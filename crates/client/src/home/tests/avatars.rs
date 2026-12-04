@@ -1745,6 +1745,21 @@ fn the_banner_editor_uploads_shows_and_removes_a_picture() {
             save(&mut h, "card");
             h.key_press(egui::Key::Escape);
             h.run_steps(3);
+            // Moderators above Ann can remove it from her menu.
+            for server in &mut home_mut(&mut h).servers {
+                server.dir.perms.delete_messages = true;
+                server.dir.perms.rank = 1000;
+            }
+            h.run_steps(2);
+            h.query_all_by_role_and_label(egui::Role::Button, "Ann")
+                .min_by(|a, b| a.rect().width().total_cmp(&b.rect().width()))
+                .expect("Ann")
+                .click_secondary();
+            h.run_steps(4);
+            assert!(h.query_by_label(t!("banner.remove_theirs")).is_some());
+            save(&mut h, "moderate");
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
 
             // Settings → Profile previews mine.
             let home = home_mut(&mut h);

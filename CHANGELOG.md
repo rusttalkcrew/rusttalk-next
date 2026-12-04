@@ -24,7 +24,7 @@ Unreleased under the new version and date.
 - Your reactions, poll votes, edits and deletes show at once, also on far-away servers, and go back if they fail.
 - Profile cards have a guestbook: others leave you a short note, and you choose whether notes need your approval first, show right away, or the guestbook is closed (Settings → Profile). Each server has its own guestbook. Moderators can remove notes.
 - Pick your own profile banner in Settings → Profile: style, colours, mood and shape size, with Shuffle and a way back to the default.
-- Or upload a picture as your banner: move it into place in the banner editor. It's re-encoded on your device, encrypted like your avatar, and shown on every server that supports it.
+- Or upload a picture as your banner: move it into place in the banner editor. It's re-encoded on your device, encrypted like your avatar, and shown on every server that supports it. Moderators above you can remove it from a server.
 - Profile cards now have a banner on top. Everyone gets one made from their key, so no two look the same. It's drawn by the app, not uploaded.
 - Show your local time on your profile card, if you want: others see the time where you are and how far ahead or behind it is. It's off by default and only shares your offset from UTC.
 - Set a custom status with an emoji and a short text from the status menu. It can clear itself after 30 minutes, 1 or 4 hours or at midnight, and shows on your profile card, in the member list and in the bottom bar.

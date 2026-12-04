@@ -502,6 +502,8 @@ pub enum Moderate {
     Roles,
     Timeout,
     EndTimeout,
+    /// Remove their uploaded banner picture (#813).
+    RemoveBannerPicture,
     Kick,
     Ban,
 }
@@ -534,6 +536,10 @@ pub fn moderate(home: &mut Home, index: usize, person: Id, choice: Moderate) {
         Moderate::Timeout => return timeout::open(home, index, person),
         Moderate::EndTimeout => {
             return home.servers[index].send(Command::Admin(Admin::EndTimeout(person)));
+        }
+        Moderate::RemoveBannerPicture => {
+            let remove = Admin::RemoveBannerPicture(person);
+            return home.servers[index].send(Command::Admin(remove));
         }
         _ => {}
     }
@@ -636,7 +642,10 @@ fn action(server: &Server, person: &Id, choice: Moderate) -> MemberAction {
                 .map(|m| m.roles.clone())
                 .unwrap_or_default(),
         ),
-        Moderate::Kick | Moderate::Timeout | Moderate::EndTimeout => {
+        Moderate::Kick
+        | Moderate::Timeout
+        | Moderate::EndTimeout
+        | Moderate::RemoveBannerPicture => {
             unreachable!("handled in `moderate`")
         }
         Moderate::Ban => MemberAction::Ban {
@@ -1545,6 +1554,11 @@ fn sentence(server: &Server, entry: &AuditEntry) -> String {
         "emoji_pack_changed" => t!("audit.emoji_pack_changed", actor = actor),
         "device_certificate_changed" => t!("audit.device_certificate_changed", actor = actor),
         "owner_claimed" => t!("audit.owner_claimed", actor = actor),
+        "banner_picture_removed" => t!(
+            "audit.banner_picture_removed",
+            actor = actor,
+            target = target
+        ),
         // Whose note from whose guestbook; the server never records what it said.
         "guestbook_note_removed" => {
             let owner = (entry.details["owner"].as_str())
