@@ -343,6 +343,7 @@ pub(crate) async fn profile(
         Ciphertext,
         Ciphertext,
         Ciphertext,
+        Option<String>,
         bool,
         bool,
         bool,
@@ -352,7 +353,7 @@ pub(crate) async fn profile(
         Option<i64>,
     );
     let row: Option<ProfileRow> = query_as(
-        "SELECT display_name_ct, avatar_hash, bio_ct, status_ct, local_time_ct, banner_ct, hide_offline, avatar_initialized, voice_muted,
+        "SELECT display_name_ct, avatar_hash, bio_ct, status_ct, local_time_ct, banner_ct, banner_picture_hash, hide_offline, avatar_initialized, voice_muted,
                 guestbook_mode, guestbook_rev,
                 (SELECT COUNT(*) FROM guestbook_notes g WHERE g.owner_id = m.person_id AND g.approved AND m.guestbook_mode <> 'off'),
                 (SELECT ends_at FROM timeouts t WHERE t.person_id = m.person_id AND ends_at > ?)
@@ -370,6 +371,7 @@ pub(crate) async fn profile(
             status,
             local_time,
             banner,
+            banner_picture_hash,
             hide_offline,
             avatar_initialized,
             voice_muted,
@@ -385,6 +387,7 @@ pub(crate) async fn profile(
                 status_ct: encoded(status),
                 local_time_ct: encoded(local_time),
                 banner_ct: encoded(banner),
+                banner_picture_hash,
                 hide_offline,
                 avatar_initialized,
                 voice_muted,
@@ -414,6 +417,8 @@ pub struct Member {
     local_time_ct: Option<String>,
     /// Always present (null without one), so clients can tell this server stores it.
     banner_ct: Option<String>,
+    /// Always present (null without one), so clients can tell this server stores it.
+    banner_picture_hash: Option<String>,
     /// Their guestbook at a glance (#786).
     guestbook: rusttalk_core::guestbook::State,
     role_ids: Vec<String>,
@@ -427,8 +432,8 @@ pub struct Member {
     timeout_until: Option<i64>,
 }
 
-/// Person, display name, avatar hash, bio, status, local time, banner, `hide_offline`, `voice_muted`, `avatar_initialized`
-/// and a running timeout's end.
+/// Person, display name, avatar hash, bio, status, local time, banner, banner picture hash,
+/// `hide_offline`, `voice_muted`, `avatar_initialized` and a running timeout's end.
 type MemberRow = (
     Vec<u8>,
     Ciphertext,
@@ -437,6 +442,7 @@ type MemberRow = (
     Ciphertext,
     Ciphertext,
     Ciphertext,
+    Option<String>,
     bool,
     bool,
     bool,
@@ -449,7 +455,7 @@ type MemberRow = (
 pub async fn members(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Vec<Member>>> {
     let (mut tx, _) = authenticate_read(&app, &headers).await?;
     let rows: Vec<MemberRow> = query_as(
-        "SELECT person_id, display_name_ct, avatar_hash, bio_ct, status_ct, local_time_ct, banner_ct, hide_offline, voice_muted, avatar_initialized,
+        "SELECT person_id, display_name_ct, avatar_hash, bio_ct, status_ct, local_time_ct, banner_ct, banner_picture_hash, hide_offline, voice_muted, avatar_initialized,
                 guestbook_mode, guestbook_rev,
                 (SELECT COUNT(*) FROM guestbook_notes g WHERE g.owner_id = m.person_id AND g.approved AND m.guestbook_mode <> 'off'),
                 (SELECT ends_at FROM timeouts t WHERE t.person_id = m.person_id AND ends_at > ?)
@@ -484,6 +490,7 @@ pub async fn members(State(app): State<App>, headers: HeaderMap) -> ApiResult<Js
                     status,
                     local_time,
                     banner,
+                    banner_picture_hash,
                     hide_offline,
                     voice_muted,
                     avatar_initialized,
@@ -506,6 +513,7 @@ pub async fn members(State(app): State<App>, headers: HeaderMap) -> ApiResult<Js
                         status_ct: encoded(status),
                         local_time_ct: encoded(local_time),
                         banner_ct: encoded(banner),
+                        banner_picture_hash,
                         guestbook: crate::guestbook::state(
                             &guestbook_mode,
                             guestbook_rev,

@@ -222,6 +222,9 @@ pub struct MemberProfile {
     /// Their generated banner's settings (#782), sealed as [`Metadata::Banner`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banner_ct: Option<String>,
+    /// A hash of their uploaded banner picture (#813), to fetch it only when it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_picture_hash: Option<String>,
     /// Their guestbook at a glance (#786). Absent from older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guestbook: Option<crate::guestbook::State>,
@@ -485,12 +488,16 @@ pub enum Metadata {
     Banner,
     /// A note in a member's guestbook (#786), under `guestbook::note_id`.
     GuestbookNote,
+    /// A member's uploaded banner picture (#813), re-encoded by their app.
+    BannerPicture,
 }
 
 impl Metadata {
     fn limit(self) -> usize {
         match self {
-            Self::ServerIcon | Self::Avatar | Self::EmojiImage => IMAGE_CIPHERTEXT,
+            Self::ServerIcon | Self::Avatar | Self::EmojiImage | Self::BannerPicture => {
+                IMAGE_CIPHERTEXT
+            }
             // W05 roles already have a 512-byte storage limit.
             Self::RoleName => 512,
             _ => SMALL_METADATA + HEADER + TAG,
