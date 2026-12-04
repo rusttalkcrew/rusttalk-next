@@ -64,6 +64,7 @@ fn window() -> (Harness<'static, Option<Home>>, UnboundedReceiver<Command>) {
         channels: vec![channel(1, "general", false), channel(2, "Lounge", true)],
     }];
     server.dir.members = vec![Member {
+        banner_picture: Default::default(),
         person: ANN,
         name: Some("Ann".into()),
         devices: Vec::new(),

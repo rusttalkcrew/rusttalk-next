@@ -32,6 +32,18 @@ pub struct Pending {
     pub banner: BTreeMap<String, Option<crate::banner::Banner>>,
     /// Who may write in my guestbook there.
     pub guestbook_mode: BTreeMap<String, rusttalk_core::guestbook::Mode>,
+    /// The SHA-256 of the banner picture to store there, `None` to delete it (#813).
+    pub banner_picture: BTreeMap<String, Option<[u8; 32]>>,
+}
+
+/// What a server shows of my banner picture, for [`Settings::reported_banner_picture`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShownPicture {
+    None,
+    /// Listed but not decoded yet: wait rather than upload again.
+    Loading,
+    /// Decoded, with the SHA-256 of the file.
+    Picture([u8; 32]),
 }
 
 /// A mode a newer device picked reads as unknown here: kept, but never sent, since this
@@ -263,11 +275,29 @@ impl Settings {
         mine: crate::banner::Mine,
         servers: impl Iterator<Item = &'a Url>,
     ) -> Option<crate::banner::Banner> {
+        // The picture has a call of its own; the editor only passes it along.
+        let mine = crate::banner::Mine {
+            picture: self.banner.picture,
+            ..mine
+        };
         self.banner = mine;
         for server in servers {
             (self.profile_pending.banner).insert(server.to_string(), mine.published());
         }
         mine.published()
+    }
+
+    /// The person uploaded a banner picture with this SHA-256, or removed it: every
+    /// server gets it.
+    pub fn set_banner_picture<'a>(
+        &mut self,
+        picture: Option<[u8; 32]>,
+        servers: impl Iterator<Item = &'a Url>,
+    ) {
+        self.banner.picture = picture;
+        for server in servers {
+            (self.profile_pending.banner_picture).insert(server.to_string(), picture);
+        }
     }
 
     /// The person picked who may write in their guestbook: every server gets it.
@@ -327,6 +357,9 @@ impl Settings {
         if let Some(banner) = self.banner.published() {
             (self.profile_pending.banner).insert(server.to_string(), Some(banner));
         }
+        if let Some(picture) = self.banner.picture {
+            (self.profile_pending.banner_picture).insert(server.to_string(), Some(picture));
+        }
         if sendable(self.guestbook_mode) && self.guestbook_mode != Default::default() {
             (self.profile_pending.guestbook_mode).insert(server.to_string(), self.guestbook_mode);
         }
@@ -340,6 +373,7 @@ impl Settings {
         self.profile_pending.local_time.remove(server.as_str());
         self.profile_pending.banner.remove(server.as_str());
         self.profile_pending.guestbook_mode.remove(server.as_str());
+        self.profile_pending.banner_picture.remove(server.as_str());
     }
 
     /// After taking over synced values from another device: what this device still
@@ -363,6 +397,9 @@ impl Settings {
         }
         for value in pending.banner.values_mut() {
             *value = self.banner.published();
+        }
+        for value in pending.banner_picture.values_mut() {
+            *value = self.banner.picture;
         }
         if sendable(self.guestbook_mode) {
             for value in pending.guestbook_mode.values_mut() {
@@ -443,6 +480,32 @@ impl Settings {
                 None
             }
             None => None,
+        }
+    }
+
+    /// Like [`Self::reported_status`] for my banner picture as `server` shows it: the
+    /// SHA-256 to upload, `None` to delete it, or nothing to do. `stored` is false on
+    /// servers that don't store banner pictures.
+    pub fn reported_banner_picture(
+        &mut self,
+        server: &Url,
+        shown: ShownPicture,
+        stored: bool,
+    ) -> Option<Option<[u8; 32]>> {
+        let key = server.as_str();
+        let want = *self.profile_pending.banner_picture.get(key)?;
+        let done = match (want, shown) {
+            (None, ShownPicture::None) => true,
+            (Some(want), ShownPicture::Picture(theirs)) => want == theirs,
+            _ => false,
+        };
+        if done || !stored {
+            self.profile_pending.banner_picture.remove(key);
+            return None;
+        }
+        match (want, shown) {
+            (Some(_), ShownPicture::Loading) => None,
+            _ => Some(want),
         }
     }
 
@@ -768,6 +831,60 @@ mod tests {
     }
 
     #[test]
+    fn banner_pictures_reach_every_server_and_wait_for_what_they_show() {
+        use ShownPicture::{Loading, None as Nothing, Picture};
+        let (a, b, old) = (server(1), server(2), server(3));
+        let (mine, other) = ([7; 32], [8; 32]);
+        let mut me = Settings::default();
+        me.set_banner_picture(Some(mine), [&a, &b, &old].into_iter());
+        assert_eq!(
+            me.reported_banner_picture(&a, Nothing, true),
+            Some(Some(mine))
+        );
+        assert_eq!(
+            me.reported_banner_picture(&a, Picture(other), true),
+            Some(Some(mine))
+        );
+        // Uploaded, but not decoded here yet: wait instead of uploading again.
+        assert_eq!(me.reported_banner_picture(&a, Loading, true), None);
+        assert_eq!(me.reported_banner_picture(&a, Picture(mine), true), None);
+        assert!(!me.profile_pending.banner_picture.contains_key(a.as_str()));
+        // A server without banner pictures is skipped.
+        assert_eq!(me.reported_banner_picture(&old, Nothing, false), None);
+        assert!(!me.profile_pending.banner_picture.contains_key(old.as_str()));
+        // Removing it deletes it until the server shows none.
+        me.set_banner_picture(None, [&a].into_iter());
+        assert_eq!(me.reported_banner_picture(&a, Loading, true), Some(None));
+        assert_eq!(me.reported_banner_picture(&a, Nothing, true), None);
+        // A new server is told; choosing a banner style keeps the picture.
+        me.set_banner_picture(Some(mine), std::iter::empty());
+        me.joined(&server(4), "Ann");
+        assert_eq!(
+            me.profile_pending.banner_picture[server(4).as_str()],
+            Some(mine)
+        );
+        me.set_banner(crate::banner::Mine::default(), std::iter::empty());
+        assert_eq!(me.banner.picture, Some(mine));
+        me.left(&server(4));
+        assert!(
+            !me.profile_pending
+                .banner_picture
+                .contains_key(server(4).as_str())
+        );
+        // Removed on another device: what is still to send here is the removal.
+        let mut there = me.clone();
+        there.banner.picture = None;
+        let synced = crate::device_sync::synced(&there);
+        let mut adopted = crate::device_sync::adopt(&me, &synced);
+        adopted.adopt_pending();
+        assert_eq!(adopted.banner.picture, None);
+        assert_eq!(adopted.profile_pending.banner_picture[b.as_str()], None);
+        // Settings from before pictures still read.
+        let old: crate::banner::Mine = serde_json::from_str(r#"{"chosen":true}"#).unwrap();
+        assert_eq!(old.picture, None);
+    }
+
+    #[test]
     fn banners_reach_every_server_and_the_default_syncs() {
         use crate::banner::{Banner, Mine, Style};
         let (a, b, old) = (server(1), server(2), server(3));
@@ -777,6 +894,7 @@ mod tests {
             ..Banner::default()
         };
         let chosen = Mine {
+            picture: None,
             chosen: true,
             banner: stars,
         };

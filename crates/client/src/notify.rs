@@ -937,6 +937,7 @@ mod tests {
         use crate::server::{Body, Directory, Dm, MENTION_EVERYONE, Member, Msg, Role};
         let (me, ada, bob, channel, dm) = ([1; 32], [2; 32], [3; 32], [4; 32], [5; 32]);
         let member = |person, role: &str| Member {
+            banner_picture: Default::default(),
             person,
             name: Some("Jamie".into()),
             roles: vec![role.into()],

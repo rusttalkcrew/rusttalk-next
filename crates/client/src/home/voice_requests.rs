@@ -423,6 +423,7 @@ mod tests {
         server.status = Status::Online;
         server.dir.me = ME;
         let member = |person, name: &str| Member {
+            banner_picture: Default::default(),
             person,
             name: Some(name.into()),
             devices: Vec::new(),

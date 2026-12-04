@@ -1215,6 +1215,7 @@ mod tests {
     #[test]
     fn a_partly_failed_save_keeps_only_what_failed() {
         let member = |person| Member {
+            banner_picture: Default::default(),
             person,
             name: None,
             roles: vec!["member".into()],
