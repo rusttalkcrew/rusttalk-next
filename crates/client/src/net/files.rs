@@ -1165,7 +1165,7 @@ async fn share_stored(client: &mut KeyClient<'_>, channel: Id, file: &Attachment
         tokio::time::sleep(wait).await;
     };
     // The channel just got a new key: take it and try once more.
-    if code(shared.as_ref().err()) == Some("epoch_changed") && client.sync().await.is_ok() {
+    if code(shared.as_ref().err()) == Some("epoch_changed") && client.sync_now().await.is_ok() {
         shared = client.share_file(&channel, file).await;
     }
     if let Err(error) = shared {

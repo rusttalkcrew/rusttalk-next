@@ -11,6 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- When people leave a busy server, the apps still online no longer all race to make the new keys, so people joining get their keys reliably.
 - Profile cards show the banner across the whole top with a bigger picture over its edge, and Message beside a … menu with everything else.
 - Upload a picture as your profile banner: move it into place in the banner editor. It's re-encoded on your device, encrypted like your avatar, and shown on every server that supports it. Moderators above you can remove it from a server.
 - Profile banners can be animated GIFs too: they play on profile cards, or only under the pointer with Animated emoji set to On hover.

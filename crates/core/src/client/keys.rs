@@ -23,6 +23,7 @@ use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{MessageBody, Server, chat::Opened};
@@ -67,9 +68,10 @@ pub enum Step {
     Update(Update),
     /// Call `sync_queued`, then ask again.
     Sync,
-    /// The pause before wrapping keys for other devices is over (see `defer_wraps`):
-    /// call `sync`, then ask again. Nothing queued waits on it, so a failure needn't end
-    /// the connection; the wraps are tried again later.
+    /// The pause before wrapping keys for other devices, or the wait for this device's
+    /// turn to rotate a key, is over (see `defer_wraps`): call `sync`, then ask again.
+    /// Nothing queued waits on it, so a failure needn't end the connection; the work is
+    /// tried again later.
     Wrap,
 }
 
@@ -119,6 +121,37 @@ pub struct Verified {
 /// Wraps between refreshes of the still-missing set.
 const WRAP_BATCH: usize = 20;
 
+/// The window that shared key work (a rotation, or wraps for a device) is spread over,
+/// one turn per device, and the fewest turns it is cut into: 250 ms apart in small groups.
+const TURN_MAX: Duration = Duration::from_secs(3);
+const TURNS: u32 = 12;
+
+/// How long this device waits before taking shared key work. Every member ranks the
+/// devices by the same hash of `task`, so the first online one acts and the rest find the
+/// work done instead of all racing it. The turns are spread evenly over `TURN_MAX`, so if
+/// the first devices in line are offline, the next ones still go one after another.
+fn turn_delay<'a>(task: &[u8], me: &str, devices: impl Iterator<Item = &'a str>) -> Duration {
+    let place = |device: &str| -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"rusttalk-key-turn-v1")
+            .chain_update(task)
+            .chain_update(device)
+            .finalize()
+            .into()
+    };
+    let mine = place(me);
+    let (mut ahead, mut others) = (0u32, 0u32);
+    for device in devices.filter(|d| *d != me) {
+        others = others.saturating_add(1);
+        ahead = ahead.saturating_add(u32::from(place(device) < mine));
+    }
+    TURN_MAX * ahead / others.saturating_add(1).max(TURNS)
+}
+
+fn turn_task(kind: &[u8], scope: Scope, epoch: i64, device: &str) -> Vec<u8> {
+    [kind, &scope.id, &epoch.to_le_bytes(), device.as_bytes()].concat()
+}
+
 /// An authenticated client with a live event stream and an in-memory epoch key store.
 pub struct KeyClient<'a> {
     pub(super) server: &'a Server,
@@ -157,6 +190,10 @@ pub struct KeyClient<'a> {
     defer_wraps: bool,
     /// When the deferred wrap pause ends.
     wrap_at: Option<std::time::Instant>,
+    /// This device's turn for the rotation of a scope's epoch, and whether a sync left it
+    /// for `next_step` to wake up for (with `defer_wraps`).
+    rotate_at: Option<(Scope, i64, std::time::Instant)>,
+    rotate_held: bool,
     /// Key links opened in each pinned DM, sent by one of its two people: the epoch
     /// each was sent in, and the link.
     pub(super) links: HashMap<[u8; 32], Vec<(i64, KeyLink)>>,
@@ -222,18 +259,34 @@ impl<'a> KeyClient<'a> {
         events: EventStream,
         earlier: &Verified,
     ) -> Result<Self> {
+        Self::start_with(server, identity, session, dms, events, earlier, false).await
+    }
+
+    /// `start`, deferring wraps and rotation turns from the first sync on (see
+    /// `defer_wraps`), so a reconnect doesn't wait for this device's turn to rotate.
+    async fn start_with(
+        server: &'a Server,
+        identity: &'a DeviceIdentity,
+        session: &Session,
+        dms: Option<HashMap<[u8; 32], DmPin>>,
+        events: EventStream,
+        earlier: &Verified,
+        defer_wraps: bool,
+    ) -> Result<Self> {
         let mut client = Self::from_stream(server, identity, session, dms, events)?;
+        client.defer_wraps = defer_wraps;
         if earlier.owner == Some(client.owner()) {
             client.carried = Some(earlier.keys.clone());
             client.verified = earlier.certificates.clone();
         }
-        client.sync_inner(true).await?;
+        client.sync_inner(true, false).await?;
         Ok(client)
     }
 
-    /// From now on, wrapping keys for other devices waits for a timer `next_step` returns
-    /// `Step::Wrap` for, instead of pausing inside `sync`, so a loop polling `next_step`
-    /// keeps handling everything else meanwhile.
+    /// From now on, wrapping keys for other devices and waiting for this device's turn to
+    /// rotate a key wait for a timer `next_step` returns `Step::Wrap` for, instead of
+    /// pausing inside `sync`, so a loop polling `next_step` keeps handling everything else
+    /// meanwhile.
     pub fn defer_wraps(&mut self) {
         self.defer_wraps = true;
     }
@@ -312,6 +365,8 @@ impl<'a> KeyClient<'a> {
             rekey_failures: 0,
             defer_wraps: false,
             wrap_at: None,
+            rotate_at: None,
+            rotate_held: false,
             links: HashMap::new(),
             devices: HashMap::new(),
             devices_generation: next_devices_generation(),
@@ -360,10 +415,17 @@ impl<'a> KeyClient<'a> {
     async fn resume(&mut self, session: &Session, events: EventStream) -> Result<()> {
         let pins = (!self.pins_lost).then(|| self.dms.clone());
         let earlier = self.verified();
-        let mut next =
-            Self::start(self.server, self.identity, session, pins, events, &earlier).await?;
-        next.defer_wraps = self.defer_wraps;
-        *self = next;
+        let defer = self.defer_wraps;
+        let next = Self::start_with(
+            self.server,
+            self.identity,
+            session,
+            pins,
+            events,
+            &earlier,
+            defer,
+        );
+        *self = next.await?;
         Ok(())
     }
 
@@ -473,23 +535,50 @@ impl<'a> KeyClient<'a> {
 
     /// Reconcile the current directory, missing envelopes and rotations. SQLite decides races.
     pub async fn sync(&mut self) -> Result<()> {
-        self.sync_inner(false).await
+        self.sync_inner(false, false).await
+    }
+
+    /// `sync` for a caller that needs a scope's current key right away: a rotation
+    /// waiting for this device's turn happens now instead, as it did before devices took
+    /// turns. Should another device rotate at the same time, the server keeps one epoch
+    /// and answers the other with `epoch_changed`; the loser takes the winner's key.
+    pub async fn sync_now(&mut self) -> Result<()> {
+        self.sync_inner(false, true).await
     }
 
     /// `sync`; `connecting` skips the pause before wrapping, as the needs found then
-    /// are old and the other members had their turn.
-    async fn sync_inner(&mut self, connecting: bool) -> Result<()> {
+    /// are old and the other members had their turn. `urgent` skips the rotation turn.
+    async fn sync_inner(&mut self, connecting: bool, urgent: bool) -> Result<()> {
         // The deferred pause is over: this sync wraps right away.
         let paused = (self.wrap_at).is_some_and(|at| at <= std::time::Instant::now());
-        let result = self.reconcile(connecting, paused).await;
         if paused {
+            self.wrap_at = None;
+        }
+        // This sync looks at any held rotation again, and holds it again if its turn
+        // hasn't come.
+        let held = std::mem::take(&mut self.rotate_held);
+        let result = self.reconcile(connecting, paused, urgent).await;
+        if result.is_err() {
+            let now = std::time::Instant::now();
+            let retry = now + backoff(1);
+            // A failed sync keeps a held rotation: held until its turn, or, the turn
+            // come, tried again a little later, so it isn't lost on a quiet server.
+            let rotation_due = match self.rotate_at {
+                Some((_, _, at)) if held && !self.rotate_held => {
+                    self.rotate_held = at > now;
+                    at <= now
+                }
+                _ => false,
+            };
             // A failed sync tries the wraps again a little later, so they aren't lost.
-            self.wrap_at = (result.is_err()).then(|| std::time::Instant::now() + backoff(1));
+            if paused || rotation_due {
+                self.wrap_at = Some(self.wrap_at.map_or(retry, |at| at.min(retry)));
+            }
         }
         result
     }
 
-    async fn reconcile(&mut self, connecting: bool, paused: bool) -> Result<()> {
+    async fn reconcile(&mut self, connecting: bool, paused: bool, urgent: bool) -> Result<()> {
         let mut waited = false;
         let mut attempted = HashSet::new();
         loop {
@@ -666,11 +755,44 @@ impl<'a> KeyClient<'a> {
             }
             refetch |= self.rekey_dms().await?;
 
+            // A rotation the server asked for reaches every online reader at once: take turns.
+            let scheduled = (self.scopes.iter())
+                .filter(|s| s.rotate && s.epoch > 0 && !missing.contains(&s.scope))
+                .map(|s| (s.scope, s.epoch))
+                .min_by_key(|(scope, _)| scope.id);
+            let mut hold = false;
+            if let Some((scope, epoch)) = scheduled {
+                let now = std::time::Instant::now();
+                let due = match self.rotate_at {
+                    Some((s, e, at)) if (s, e) == (scope, epoch) => at,
+                    _ => {
+                        let task = turn_task(b"rotate", scope, epoch, "");
+                        let at = now + self.turn_delay(&task, None);
+                        self.rotate_at = Some((scope, epoch, at));
+                        at
+                    }
+                };
+                if due > now && !urgent {
+                    if !self.defer_wraps {
+                        tokio::time::sleep_until(due.into()).await;
+                        continue;
+                    }
+                    // `next_step` returns `Step::Wrap` when the turn comes; that sync rotates.
+                    self.rotate_held = true;
+                    hold = true;
+                }
+            } else {
+                self.rotate_at = None;
+            }
+
             let states: Vec<_> = (self.scopes.iter())
                 .map(|state| (state.scope, state.epoch, state.rotate))
                 .collect();
             let mut retry = false;
             for (scope, epoch, rotate) in states {
+                if hold && rotate && epoch > 0 && !missing.contains(&scope) {
+                    continue;
+                }
                 if rotate || (epoch == 0 && self.is_owner().await?) {
                     if self.create_protected_epochs
                         && scope.kind == Kind::Channel
@@ -713,8 +835,14 @@ impl<'a> KeyClient<'a> {
                         !held.excluded.contains(&keys::certificate_id(device))
                     })
             });
-            if !pending.is_empty() && !connecting && !paused {
-                let pause = wrap_pause()?;
+            // Every online holder sees the same needs: each waits its turn, so one wraps
+            // and the others find little or nothing left.
+            let pause = if pending.is_empty() || connecting || paused {
+                Duration::ZERO
+            } else {
+                self.wrap_turn(&pending)
+            };
+            if !pause.is_zero() {
                 if self.defer_wraps {
                     // The sync after the pause fetches the needs again.
                     (self.wrap_at).get_or_insert(std::time::Instant::now() + pause);
@@ -1016,6 +1144,33 @@ impl<'a> KeyClient<'a> {
     pub fn devices_generation(&self) -> u64 {
         self.devices_generation
             .max(REVOKED_AT.load(Ordering::Acquire))
+    }
+
+    /// How long to wait before wrapping `pending`. The epoch's creator goes at once; every
+    /// other holder waits at least one turn, so it can't tie with the creator.
+    fn wrap_turn(&self, pending: &[keys::KeyNeed]) -> Duration {
+        let Some(first) =
+            (pending.iter()).min_by_key(|need| (&need.device, need.scope.id, need.epoch))
+        else {
+            return Duration::ZERO;
+        };
+        let mine = self.identity.certificate.signing_key().to_bytes();
+        if (self.keys.get(&(first.scope, first.epoch)))
+            .is_some_and(|held| held.sender_device == mine)
+        {
+            return Duration::ZERO;
+        }
+        let task = turn_task(b"wrap", first.scope, first.epoch, &first.device);
+        TURN_MAX / TURNS + self.turn_delay(&task, Some(&first.device))
+    }
+
+    /// This device's place in the turn order for `task`, among the known devices but `skip`.
+    fn turn_delay(&self, task: &[u8], skip: Option<&str>) -> Duration {
+        let me = encode(self.identity.certificate.signing_key().as_bytes());
+        let others = (self.devices.keys())
+            .map(String::as_str)
+            .filter(|device| Some(*device) != skip);
+        turn_delay(task, &me, others)
     }
 
     pub(super) fn device(&self, id: &str) -> Option<&DeviceCertificate> {
@@ -1466,7 +1621,11 @@ impl<'a> KeyClient<'a> {
             if self.closed {
                 return Ok(None);
             }
-            let wrap_at = self.wrap_at;
+            let held = (self.rotate_at).filter(|_| self.rotate_held);
+            let wrap_at = [self.wrap_at, held.map(|(_, _, at)| at)]
+                .into_iter()
+                .flatten()
+                .min();
             let wrap_due = async move {
                 match wrap_at {
                     Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -1533,7 +1692,7 @@ impl<'a> KeyClient<'a> {
             }
         }
         if !self.key_fresh(scope) {
-            self.sync().await?;
+            self.sync_now().await?;
             // The queued events stay queued; this sync already covered them.
             self.stale = false;
         }
@@ -1860,7 +2019,7 @@ impl<'a> KeyClient<'a> {
 
     /// Create an invite with the current space key and optional name snapshot.
     pub async fn invite(&mut self, uses: u32, ttl_seconds: u32) -> Result<(String, InviteLink)> {
-        self.sync().await?;
+        self.sync_now().await?;
         let (epoch, key) = self.current_space()?;
         let link_key = keys::random_key()?;
         let server = self.server.known_server();
@@ -1996,16 +2155,6 @@ fn delay_due(
     for (_, next) in rekeyed.values_mut() {
         *next = (*next).max(until);
     }
-}
-
-/// How long to wait before wrapping. Every online member sees the same need; a random
-/// pause lets one wrap and the rest skip. With `defer_wraps` it only sets when the
-/// deferred sync runs, so a smarter order (say, per device) can replace it here.
-fn wrap_pause() -> Result<Duration> {
-    let [a, b, ..] = *keys::random_key()?;
-    Ok(Duration::from_millis(
-        u64::from(u16::from_le_bytes([a, b])) % 3001,
-    ))
 }
 
 /// The wait before the next recovery attempt: 15 s, doubling up to 16 min.
@@ -2179,6 +2328,43 @@ mod tests {
     use super::*;
     use crate::identity::DeviceIdentity;
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+    #[test]
+    fn exactly_one_device_takes_each_key_task_first() {
+        let devices: Vec<String> = (0..40).map(|n| format!("device-{n}")).collect();
+        let delays = |devices: &[String], task: &[u8]| -> Vec<Duration> {
+            (devices.iter())
+                .map(|me| turn_delay(task, me, devices.iter().map(String::as_str)))
+                .collect()
+        };
+        let scope = Scope {
+            kind: Kind::Channel,
+            id: [7; 32],
+        };
+        let task = turn_task(b"rotate", scope, 3, "");
+        let rotate = delays(&devices, &task);
+        assert_eq!(rotate.iter().filter(|d| d.is_zero()).count(), 1);
+        assert_eq!(rotate, delays(&devices, &task));
+        // Every device gets its own turn inside the window: when the first 12 in line
+        // are offline, the next ones still go one after another, not all at once.
+        let mut sorted = rotate.clone();
+        sorted.sort();
+        assert!(sorted[39] < TURN_MAX);
+        let online = &sorted[12..];
+        assert!(online.windows(2).all(|w| w[1] - w[0] >= TURN_MAX / 40));
+        // A small group takes 250 ms turns.
+        let mut small = delays(&devices[..4], &task);
+        small.sort();
+        assert_eq!(small, [0, 250, 500, 750].map(Duration::from_millis));
+        // Another epoch or task picks another order, so no device always goes first.
+        let firsts: HashSet<_> = (1..20)
+            .map(|epoch| {
+                let order = delays(&devices, &turn_task(b"wrap", scope, epoch, "device-0"));
+                order.iter().position(Duration::is_zero)
+            })
+            .collect();
+        assert!(firsts.len() > 1);
+    }
 
     async fn socket_pair() -> (
         WebSocketStream<tokio::io::DuplexStream>,
