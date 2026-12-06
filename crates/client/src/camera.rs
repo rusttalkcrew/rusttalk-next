@@ -396,9 +396,15 @@ fn launch(
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let stop = cancelled.clone();
     let starter = thread::spawn(move || {
-        // The previous capture may still hold the device.
+        // The previous capture may still hold the device. On Windows and macOS a
+        // read can outlast Stop, so abandon that worker instead of blocking here.
         if let Some(previous) = previous {
+            #[cfg(target_os = "linux")]
             let _ = previous.join();
+            #[cfg(not(target_os = "linux"))]
+            if previous.is_finished() {
+                let _ = previous.join();
+            }
         }
         let _runtime = runtime.enter();
         let started = list_cameras().and_then(|cameras| {

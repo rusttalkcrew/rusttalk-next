@@ -13,8 +13,8 @@ use livekit::webrtc::{
 };
 pub use rusttalk_core::screen::{
     Cancelled, NoAccess, Preview, ScreenCapture as Capture, ScreenOptions as Options,
-    ScreenSource as Target, ScreenSourceKind as Kind, focused_window, list_sources as targets,
-    start, start_into, thumbnail,
+    ScreenSource as Target, ScreenSourceKind as Kind, focused_window, list_devices as devices,
+    list_sources as targets, start, start_into, thumbnail,
 };
 use rusttalk_core::screen::{frame_bytes, frame_to_rgba_into};
 
