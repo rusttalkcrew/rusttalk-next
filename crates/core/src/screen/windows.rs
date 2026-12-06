@@ -1,6 +1,6 @@
 use std::sync::mpsc::SyncSender;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use tokio::sync::watch;
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
@@ -27,25 +27,25 @@ pub enum Target {
 pub fn list_sources() -> Result<Vec<ScreenSource>> {
     let mut sources = Vec::new();
     for (i, monitor) in Monitor::enumerate()?.into_iter().enumerate() {
-        sources.push(ScreenSource {
-            name: monitor
+        sources.push(ScreenSource::screen(
+            monitor
                 .name()
                 .ok()
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| format!("Monitor {}", i + 1)),
-            kind: ScreenSourceKind::Monitor,
-            target: Target::Monitor(monitor),
-        });
+            ScreenSourceKind::Monitor,
+            Target::Monitor(monitor),
+        ));
     }
     for window in Window::enumerate()? {
         if let Ok(name) = window.title()
             && !name.trim().is_empty()
         {
-            sources.push(ScreenSource {
+            sources.push(ScreenSource::screen(
                 name,
-                kind: ScreenSourceKind::Window,
-                target: Target::Window(window),
-            });
+                ScreenSourceKind::Window,
+                Target::Window(window),
+            ));
         }
     }
     Ok(sources)
@@ -68,10 +68,12 @@ pub fn focused_window() -> Result<Option<ScreenSource>> {
         // The lock screen, a UAC prompt or the taskbar: never guess another window.
         _ => None,
     };
-    Ok(window.map(|window| ScreenSource {
-        name: window.title().unwrap_or_default(),
-        kind: ScreenSourceKind::Window,
-        target: Target::Window(window),
+    Ok(window.map(|window| {
+        ScreenSource::screen(
+            window.title().unwrap_or_default(),
+            ScreenSourceKind::Window,
+            Target::Window(window),
+        )
     }))
 }
 
@@ -161,7 +163,7 @@ pub async fn open(
         } else {
             MinimumUpdateIntervalSettings::Default
         };
-        let control = match source.target {
+        let control = match source.target.context("no screen to capture")? {
             Target::Monitor(monitor) => start(monitor, cursor, interval, output),
             Target::Window(window) => start(window, cursor, interval, output),
         }?;
@@ -210,13 +212,13 @@ impl GraphicsCaptureApiHandler for Snap {
 pub fn thumbnail(source: &ScreenSource, max_width: u32) -> Result<Thumbnail> {
     use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsIconic};
     // A minimized window never sends a frame: don't wait for one.
-    if let Target::Window(window) = source.target
+    if let Some(Target::Window(window)) = source.target
         && unsafe { IsIconic(HWND(window.as_raw_hwnd())) }.as_bool()
     {
         anyhow::bail!("window is minimized");
     }
     let (output, picture) = std::sync::mpsc::sync_channel(1);
-    let control = match source.target {
+    let control = match source.target.context("no screen to capture")? {
         Target::Monitor(monitor) => snap(monitor, (output, max_width)),
         Target::Window(window) => snap(window, (output, max_width)),
     }?;

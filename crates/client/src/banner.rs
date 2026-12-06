@@ -23,6 +23,10 @@ pub enum Style {
     Rings,
     Stars,
     Pixels,
+    /// A style from a newer app, so my synced settings still read (#811). Drawn as
+    /// Waves and never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 pub const STYLES: [Style; 4] = [Style::Waves, Style::Rings, Style::Stars, Style::Pixels];
@@ -68,9 +72,14 @@ impl Banner {
         .clamped()
     }
 
-    /// In range: a known palette and sliders up to `SLIDER_MAX`.
+    /// In range: a known style and palette, and sliders up to `SLIDER_MAX`.
     pub fn clamped(self) -> Self {
+        let style = match self.style {
+            Style::Unknown => Style::Waves,
+            known => known,
+        };
         Self {
+            style,
             palette: (usize::from(self.palette) % palettes()) as u8,
             wild: self.wild.min(SLIDER_MAX),
             coarse: self.coarse.min(SLIDER_MAX),
@@ -86,6 +95,7 @@ impl Banner {
     pub fn received(clear: &[u8]) -> Option<Self> {
         serde_json::from_slice::<Self>(clear)
             .ok()
+            .filter(|banner| banner.style != Style::Unknown)
             .map(Self::clamped)
     }
 }
@@ -107,6 +117,12 @@ impl Mine {
     /// What servers should store: the chosen banner, or none for the default.
     pub fn published(self) -> Option<Banner> {
         self.chosen.then(|| self.banner.clamped())
+    }
+
+    /// Whether this app can tell servers about it: not a style a newer device picked,
+    /// which that device keeps sending.
+    pub fn sendable(self) -> bool {
+        !self.chosen || self.banner.style != Style::Unknown
     }
 }
 
@@ -146,7 +162,7 @@ fn shapes(rect: Rect, banner: &Banner) -> Vec<Shape> {
     };
     let mut out = vec![Shape::rect_filled(rect, ui::RADIUS_S, back)];
     match banner.style {
-        Style::Waves => {
+        Style::Waves | Style::Unknown => {
             let bands = 3 + (wild * 5.0) as usize;
             let amplitude = h * (0.06 + 0.22 * wild);
             let frequency = TAU / w * (1.0 + 3.0 * (1.0 - coarse));
@@ -271,6 +287,18 @@ mod tests {
         assert!(usize::from(wild.palette) < palettes());
         assert_eq!(Banner::received(br#"{"style":"spirals"}"#), None);
         assert_eq!(Banner::received(b"\xff"), None);
+    }
+
+    #[test]
+    fn a_style_from_a_newer_app_reads_as_waves_and_isnt_sent() {
+        let newer: Mine =
+            serde_json::from_str(r#"{"chosen":true,"banner":{"style":"spirals","seed":3}}"#)
+                .unwrap();
+        assert_eq!(newer.banner.style, Style::Unknown);
+        assert_eq!(newer.banner.seed, 3);
+        assert!(!newer.sendable());
+        assert_eq!(newer.banner.clamped().style, Style::Waves);
+        assert!(Mine::default().sendable());
     }
 
     #[test]
