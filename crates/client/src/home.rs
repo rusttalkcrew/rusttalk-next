@@ -2289,6 +2289,7 @@ impl Home {
             Update::Phone(generation, event) => {
                 call::phone::update(&mut self.voice.phone, generation, event)
             }
+            Update::ScreenSwitched(worked) => call::screen_switched(&mut self.voice, worked),
             Update::Sharing(on) => {
                 // A late result after Stop or leaving doesn't turn the chip back on.
                 if self.voice.sharing != call::Sharing::Off || !on {
