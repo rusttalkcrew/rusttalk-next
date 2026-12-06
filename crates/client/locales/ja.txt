@@ -2405,3 +2405,6 @@ settings.guestbook_waiting = {server}で{count}件が承認待ち
 settings.guestbook_review = 確認
 guestbook.remove = モデレーターとして削除
 audit.guestbook_note_removed = {actor} が {owner} のゲストブックから {target} のメッセージを削除しました
+
+# crates/client/src/home.rs: banner picture (#813), machine translated
+net.banner_picture_failed = バナー画像を保存できませんでした。もう一度お試しください。

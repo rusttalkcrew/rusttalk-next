@@ -107,6 +107,10 @@ impl Banner {
 pub struct Mine {
     pub chosen: bool,
     pub banner: Banner,
+    /// A SHA-256 of my uploaded banner picture (#813), shown instead of `banner`. The
+    /// picture itself doesn't sync; each device gets it from a server that has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<[u8; 32]>,
 }
 
 impl Mine {

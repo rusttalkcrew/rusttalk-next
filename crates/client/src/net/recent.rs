@@ -381,6 +381,7 @@ impl Listing {
                 .members
                 .into_iter()
                 .map(|(person, name, hide_offline)| Member {
+                    banner_picture: Default::default(),
                     person,
                     // Saved by an app from before names with links were hidden.
                     name: crate::profile::received_name(name),

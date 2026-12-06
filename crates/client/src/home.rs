@@ -1,5 +1,6 @@
 //! The signed-in window: server rail, channels, chat and members.
 
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -50,8 +51,8 @@ use crate::{
     reorder,
     screen::Video,
     server::{
-        Body, Channel, ChannelKind, Chat, CustomEmoji, Directory, Id, Member, Msg, Picture, Server,
-        Status, member_name,
+        BannerPicture, Body, Channel, ChannelKind, Chat, CustomEmoji, Directory, Id, Member, Msg,
+        Picture, Server, Status, member_name,
     },
     sounds::Cue,
     sticker_files::{self, Inline, Kind},
@@ -230,6 +231,8 @@ pub struct Home {
     status_checked: f64,
     /// This device's offset from UTC at the last check, `None` before the first.
     device_offset: Option<i16>,
+    /// My banner picture as chosen on this device, until a server has it (#813).
+    banner_picture: Option<Arc<Vec<u8>>>,
     /// How long the whole computer has been without input, so using other apps counts.
     system_idle: crate::idle::SystemIdle,
     pub layout: layout::Layout,
@@ -547,6 +550,7 @@ impl Home {
             active_at: 0.0,
             status_checked: f64::NEG_INFINITY,
             device_offset: None,
+            banner_picture: None,
             system_idle: crate::idle::SystemIdle::start(),
             layout,
             notify: Notify::open(&data_dir, notify::unix_now()),
@@ -1007,6 +1011,22 @@ impl Home {
             if let Some(banner) = settings.reported_banner(&server.address, mine.banner, stored) {
                 server.send(Command::SetBanner(banner));
             }
+            let shown = match &mine.banner_picture {
+                BannerPicture::None => crate::profile::ShownPicture::None,
+                BannerPicture::Loading => crate::profile::ShownPicture::Loading,
+                BannerPicture::Shown(picture) => crate::profile::ShownPicture::Picture(picture.key),
+            };
+            let stored = server.dir.banner_pictures;
+            match settings.reported_banner_picture(&server.address, shown, stored) {
+                Some(None) => server.send(Command::SetBannerPicture(None)),
+                // Without the picture here yet, it waits until a server shows it to me.
+                Some(Some(want)) => {
+                    if let Some(bytes) = self.own_banner_picture(want) {
+                        self.servers[index].send(Command::SetBannerPicture(Some(bytes)));
+                    }
+                }
+                None => {}
+            }
             let theirs = mine.guestbook.map(|state| state.mode);
             if let Some(mode) = settings.reported_guestbook_mode(&server.address, theirs) {
                 server.send(Command::SetGuestbookMode(mode));
@@ -1059,6 +1079,43 @@ impl Home {
                 .map(|server| (server, Command::SetBanner(banner)))
                 .collect()
         });
+    }
+
+    /// Upload my banner picture (#813), a still PNG or JPEG of `BANNER_PICTURE_SIZE`, or
+    /// remove it with `None`, on every server that stores them, and sync the choice.
+    // The banner editor calls it from the next PR of the stack.
+    #[allow(dead_code)]
+    pub fn set_banner_picture(&mut self, bytes: Option<Vec<u8>>) {
+        let bytes = bytes.map(Arc::new);
+        let digest = bytes
+            .as_ref()
+            .map(|bytes| Sha256::digest(bytes.as_slice()).into());
+        self.banner_picture = bytes.clone();
+        let stores: Vec<url::Url> = (self.servers.iter())
+            .filter(|server| server.dir.banner_pictures)
+            .map(|server| server.address.clone())
+            .collect();
+        self.change_profile(|settings, servers| {
+            settings.set_banner_picture(digest, servers.iter());
+            (servers.into_iter())
+                .filter(|server| stores.contains(server))
+                .map(|server| (server, Command::SetBannerPicture(bytes.clone())))
+                .collect()
+        });
+    }
+
+    /// The file of my banner picture with this SHA-256: as chosen here, or as any
+    /// server shows it to me.
+    fn own_banner_picture(&self, digest: [u8; 32]) -> Option<Arc<Vec<u8>>> {
+        let chosen = (self.banner_picture.iter())
+            .find(|bytes| <[u8; 32]>::from(Sha256::digest(bytes.as_slice())) == digest);
+        chosen.cloned().or_else(|| {
+            (self.servers.iter())
+                .filter_map(|server| server.member(&server.dir.me))
+                .filter_map(|me| me.banner_picture.shown())
+                .find(|picture| picture.key == digest)
+                .map(|picture| picture.bytes.clone())
+        })
     }
 
     /// Show my local time or not, or pick its offset, on every server and my other devices.
@@ -6174,6 +6231,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
         me,
         members: (people.into_iter())
             .map(|person| Member {
+                banner_picture: Default::default(),
                 person,
                 name: Some(home.peer_name(&person)),
                 devices: Vec::new(),
@@ -9179,6 +9237,7 @@ mod tests {
                 );
                 let dir = Directory {
                     members: vec![Member {
+                        banner_picture: Default::default(),
                         person: ME,
                         name: Some("Synthetic member".into()),
                         devices: Vec::new(),
@@ -9268,6 +9327,7 @@ mod tests {
         );
         let dir = Directory {
             members: vec![Member {
+                banner_picture: Default::default(),
                 person: ME,
                 name: Some("Synthetic member".into()),
                 devices: Vec::new(),
@@ -9485,6 +9545,7 @@ mod tests {
         server.status = Status::Online;
         server.dir.me = ME;
         let member = |person, name: &str| Member {
+            banner_picture: Default::default(),
             person,
             name: Some(name.into()),
             devices: Vec::new(),
@@ -10262,6 +10323,7 @@ mod tests {
         // Their custom name is there, but sealed under an epoch this device lacks.
         server.dir.my_name_hidden = true;
         server.dir.members = vec![Member {
+            banner_picture: Default::default(),
             person: me,
             name: None,
             devices: Vec::new(),
