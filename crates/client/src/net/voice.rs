@@ -2222,6 +2222,7 @@ fn change_screen(ctx: &Ctx, live: &mut Live, target: screen::Target, remote_cont
     });
     if let Err(picker) = live.swap.begin(picker) {
         picker.abort();
+        ctx.send(Update::ScreenSwitched(false));
         ctx.send(Update::Sharing(true));
     }
 }
@@ -2235,7 +2236,10 @@ pub(super) fn screen_changed(
     let Some(live) = &mut state.voice else {
         return;
     };
-    match live.swap.finish(result) {
+    let outcome = live.swap.finish(result);
+    let worked = matches!(outcome, screen::Outcome::Swapped(_)) && live.screen.is_some();
+    ctx.send(Update::ScreenSwitched(worked));
+    match outcome {
         screen::Outcome::Swapped((new, chosen)) => {
             if let Some((_, capture, options)) = &mut live.screen {
                 tracing::info!("changed the shared screen");
