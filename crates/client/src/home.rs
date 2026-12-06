@@ -62,6 +62,8 @@ use crate::{
 const FIELD_WIDTH: f32 = 280.0;
 /// Show the character count once a message gets this long.
 const COUNT_FROM: usize = 1_800;
+/// How long before the same banner picture is uploaded to a server again (#813).
+const BANNER_RESEND: std::time::Duration = std::time::Duration::from_secs(30);
 /// The buttons in the message bar.
 const COMPOSER_BUTTON: f32 = ui::ICON_BUTTON + 4.0;
 /// Above and below a line of text in the message bar, centring it on the buttons
@@ -234,6 +236,10 @@ pub struct Home {
     device_offset: Option<i16>,
     /// My banner picture as chosen on this device, until a server has it (#813).
     banner_picture: Option<Picture>,
+    /// The banner picture last uploaded to each server, and when. Every directory update
+    /// checks the banner again, so this keeps 256 KiB from going out on each one while the
+    /// upload is on its way, or again and again while it keeps failing.
+    banner_sent: HashMap<url::Url, ([u8; 32], std::time::Instant)>,
     /// How long the whole computer has been without input, so using other apps counts.
     system_idle: crate::idle::SystemIdle,
     pub layout: layout::Layout,
@@ -553,6 +559,7 @@ impl Home {
             status_checked: f64::NEG_INFINITY,
             device_offset: None,
             banner_picture: None,
+            banner_sent: HashMap::new(),
             system_idle: crate::idle::SystemIdle::start(),
             layout,
             notify: Notify::open(&data_dir, notify::unix_now()),
@@ -1023,9 +1030,14 @@ impl Home {
                 Some(None) => server.send(Command::SetBannerPicture(None)),
                 // Without the picture here yet, it waits until a server shows it to me.
                 Some(Some(want)) => {
-                    if let Some(picture) = self.own_banner_picture(want) {
+                    let address = self.servers[index].address.clone();
+                    let recent = (self.banner_sent.get(&address))
+                        .is_some_and(|(sent, at)| *sent == want && at.elapsed() < BANNER_RESEND);
+                    if let Some(picture) = self.own_banner_picture(want).filter(|_| !recent) {
                         let bytes = Some(picture.bytes.clone());
                         self.servers[index].send(Command::SetBannerPicture(bytes));
+                        let now = std::time::Instant::now();
+                        self.banner_sent.insert(address, (want, now));
                     }
                 }
                 None => {}
