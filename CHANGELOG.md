@@ -11,6 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Call someone straight from your DM with them: the 📞 button in the DM, or Call in their menu. It rings with Accept and Decline, the call shows above the chat, and it ends when either of you hangs up. Settings → Privacy → "Allow calls from" picks who can ring you. Calls are end-to-end encrypted like voice channels; the server learns that you two called, not what was said.
 - Avatars, server icons, emoji and banner pictures are checked against the hash the server announced, so a server can't pass off an older picture as the current one.
 - When people leave a busy server, the apps still online no longer all race to make the new keys, so people joining get their keys reliably.
 - Profile cards show the banner across the whole top with a bigger picture over its edge, and Message beside a … menu with everything else.

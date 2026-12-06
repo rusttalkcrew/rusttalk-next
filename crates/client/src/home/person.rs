@@ -37,6 +37,8 @@ pub enum Pick {
     Poke,
     /// Ask them into the voice channel you are in.
     AskToJoin,
+    /// Call them in your DM (#829).
+    Call,
     Details,
     EditProfile,
     Befriend(Act),
@@ -214,6 +216,15 @@ impl<'a> Person<'a> {
             && m.item("📞", t!("voice_request.ask")).clicked()
         {
             pick = Some(Pick::AskToJoin);
+        }
+        // A DM's room is the call's: only once there is a DM with them here.
+        let dm = (self.server.dir.dms.iter()).any(|dm| dm.peer == self.person);
+        if self.relation != Relation::Blocked
+            && dm
+            && !self.me()
+            && m.item("📞", t!("dm_call.call")).clicked()
+        {
+            pick = Some(Pick::Call);
         }
         pick
     }
@@ -499,6 +510,7 @@ pub fn apply(home: &mut Home, index: usize, person: Id, pick: Pick, now: f64) {
         Pick::Message => home.open_dm(person, now),
         Pick::Poke => home.dialog = Some(Dialog::Poke(person, String::new())),
         Pick::AskToJoin => home.ask_to_join(index, person, now),
+        Pick::Call => home.call(person, now),
         Pick::Details => home.dialog = Some(Dialog::Member(index, person)),
         Pick::EditProfile => home.settings = Some(Tab::Profile),
         Pick::Befriend(act) => home.befriend(person, act, now),

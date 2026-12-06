@@ -1,6 +1,6 @@
-//! Asking someone to join your voice channel (#294): what rings, until when, and who
-//! is muted. Requests and answers are encrypted DM messages, like pokes; all of this
-//! lives in memory only.
+//! Asking someone to join your voice channel (#294), or calling them in a DM (#829):
+//! what rings, until when, and who is muted. Requests and answers are encrypted DM
+//! messages, like pokes; all of this lives in memory only.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -32,6 +32,10 @@ pub struct Incoming {
     pub channel_name: String,
     pub until: i64,
     pub check: JoinCheck,
+    /// A call: `channel` is the DM it came in, and the caller waits in its room.
+    pub call: bool,
+    /// The caller was seen in the call's room, so their leaving it hangs up.
+    pub present: bool,
 }
 
 /// Only a click can authorize starting a call. An automatic reply acknowledges
@@ -50,6 +54,8 @@ pub struct Outgoing {
     pub name: String,
     pub state: State,
     until: i64,
+    /// A call: the server and DM whose room this device waits in.
+    pub call: Option<(Url, Id)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +75,10 @@ pub struct Requests {
     recent: HashMap<Id, VecDeque<i64>>,
     /// The request on top and since when, in the window's clock.
     top: Option<(Id, f64)>,
+    /// The DM call where the other person was seen, and since when they are gone from it.
+    pub with: Option<(Url, Id, Option<f64>)>,
+    /// When a call last rang, in the window's clock: it rings again every few seconds.
+    pub rang: f64,
 }
 
 impl Requests {
@@ -128,7 +138,7 @@ impl Requests {
         (self.outgoing.iter()).any(|sent| sent.person == *person && sent.state == State::Waiting)
     }
 
-    pub fn asked(&mut self, id: Id, person: Id, name: String, now: i64) {
+    pub fn asked(&mut self, id: Id, person: Id, name: String, now: i64, call: Option<(Url, Id)>) {
         self.outgoing.retain(|sent| sent.person != person);
         self.outgoing.push(Outgoing {
             id,
@@ -136,6 +146,7 @@ impl Requests {
             name,
             state: State::Waiting,
             until: now + SHOWN + GRACE,
+            call,
         });
     }
 
@@ -194,6 +205,8 @@ mod tests {
             channel_name: String::new(),
             until: 0,
             check: JoinCheck::Idle,
+            call: false,
+            present: false,
         }
     }
 
@@ -227,7 +240,7 @@ mod tests {
     fn only_the_person_asked_answers_and_silence_becomes_no_answer() {
         let mut requests = Requests::default();
         let (asked, other) = ([1; 32], [2; 32]);
-        requests.asked(asked, ANN, String::new(), 100);
+        requests.asked(asked, ANN, String::new(), 100, None);
         requests.answered(&BEN, &asked, VoiceAnswer::Joining, 101);
         requests.answered(&ANN, &other, VoiceAnswer::Joining, 101);
         assert!(requests.waiting(&ANN));
@@ -238,7 +251,7 @@ mod tests {
             State::Answered(VoiceAnswer::Later)
         );
 
-        requests.asked(other, BEN, String::new(), 200);
+        requests.asked(other, BEN, String::new(), 200, None);
         requests.expire(200 + SHOWN + GRACE);
         assert_eq!(requests.outgoing[0].state, State::NoAnswer);
         requests.expire(200 + SHOWN + GRACE + NOTICE);

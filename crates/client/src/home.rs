@@ -20,7 +20,7 @@ use rusttalk_core::{
     client::{Attachment, FriendSignal, MAX_TEXT_CHARS, voice::LiveFileEvent},
     identity::{DeviceIdentity, fingerprint},
     index::https_url,
-    messages::{PollPart, reaction_vote},
+    messages::{PollPart, VoiceRequest, reaction_vote},
     presence::{Presence, Status as Choice},
     terminal::Feed,
 };
@@ -112,6 +112,7 @@ const TOOLBAR_BUTTON: Vec2 = Vec2::new(30.0, 26.0);
 
 pub(crate) mod banner_editor;
 mod custom_status;
+mod dm_call;
 pub(crate) mod embed;
 pub(crate) mod events;
 pub(crate) mod focus;
@@ -4800,8 +4801,44 @@ fn allow_dms(ui: &mut Ui, home: &mut Home) {
     }
 }
 
+/// Who may call this person in a DM, under who may message them.
+fn allow_calls(ui: &mut Ui, home: &mut Home) {
+    use crate::friends::AllowCalls;
+    let audio = home.voice.audio.clone();
+    let mut settings = audio.settings();
+    ui.add_space(ui::SPACE_M);
+    ui::caption_label(ui, t!("dm_call.allow_from"));
+    ui.add_space(ui::SPACE_XS);
+    let changed = ui::segmented(
+        ui,
+        &mut settings.allow_calls,
+        &[
+            (
+                AllowCalls::Everyone,
+                t!("dm_call.allow_everyone"),
+                t!("dm_call.allow_everyone_help"),
+            ),
+            (
+                AllowCalls::Friends,
+                t!("home.allow_dms_friends"),
+                t!("dm_call.allow_friends_help"),
+            ),
+            (
+                AllowCalls::Nobody,
+                t!("dm_call.allow_nobody"),
+                t!("dm_call.allow_nobody_help"),
+            ),
+        ],
+    );
+    if changed {
+        audio.set_settings(settings);
+        home.publish_settings();
+    }
+}
+
 pub fn privacy_tab(ui: &mut Ui, home: &mut Home, keystore: &mut crate::keystore::Keystore) {
     allow_dms(ui, home);
+    allow_calls(ui, home);
     blocked_people(ui, home);
     let audio = home.voice.audio.clone();
     let mut settings = audio.settings();
@@ -6136,6 +6173,11 @@ fn dm_pane(ui: &mut Ui, home: &mut Home, peer: Id) {
     if let Some((index, pick)) = dm_title(ui, home, peer) {
         person::apply(home, index, peer, pick, ui.input(|input| input.time));
     }
+    if let Some((index, channel)) = home.dm_call(&peer)
+        && home.voice.in_call(&home.servers[index], &channel)
+    {
+        dm_call::stage(ui, home, index, channel);
+    }
     let mut chat = std::mem::take(&mut home.threads.entry(peer).or_default().chat);
     let act = if gallery::shown(ui.ctx(), peer) {
         toast_line(ui, &mut home.toast);
@@ -6491,13 +6533,24 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
             && !matches!(msg.body, Body::Notice { .. })
             && !revealed.contains(&(msg.person, msg.id))
     };
+    // A call in this DM leaves a line; other voice requests ring only.
+    let call_rooms: Vec<Id> = match at {
+        At::Dm(peer) => (servers.iter())
+            .flat_map(|server| &server.dir.dms)
+            .filter(|dm| dm.peer == peer)
+            .map(|dm| dm.channel)
+            .collect(),
+        At::Channel(index, channel) => (servers[index].dir.dms.iter())
+            .filter(|dm| dm.channel == channel)
+            .map(|dm| dm.channel)
+            .collect(),
+    };
+    let call_line = |body: &Body| matches!(body, Body::VoiceRequest(VoiceRequest::Ask(room, _)) if call_rooms.contains(room));
     for (at, msg) in chat.messages.iter().enumerate() {
         if matches!(msg.body, Body::Friend(signal, _) if !friends::shown(signal))
             || chat.deleting(&msg.id)
-            || matches!(
-                msg.body,
-                Body::Poke(_) | Body::PollPart(_) | Body::VoiceRequest(_)
-            )
+            || matches!(msg.body, Body::Poke(_) | Body::PollPart(_))
+            || (matches!(msg.body, Body::VoiceRequest(_)) && !call_line(&msg.body))
         {
             continue;
         }
@@ -6511,7 +6564,10 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
             || !last.is_some_and(|prev| {
                 prev.person == msg.person
                     && prev.backfilled == msg.backfilled
-                    && !matches!(prev.body, Body::Notice { .. } | Body::Friend(..))
+                    && !matches!(
+                        prev.body,
+                        Body::Notice { .. } | Body::Friend(..) | Body::VoiceRequest(_)
+                    )
                     && msg.at - prev.at < 300
                     && msg.reply_to.is_none()
                     && !hidden(&chat.revealed, prev)
@@ -7114,6 +7170,7 @@ fn dm_title(ui: &mut Ui, home: &Home, peer: Id) -> Option<(usize, person::Pick)>
     let name = home.peer_name(&peer);
     let index = home.menu_server(&peer);
     let mut pick = None;
+    let call = dm_call::Button::of(home, &peer);
     Panel::top("chat-title")
         .frame(Frame::new().inner_margin(Margin {
             left: 4,
@@ -7154,6 +7211,9 @@ fn dm_title(ui: &mut Ui, home: &Home, peer: Id) -> Option<(usize, person::Pick)>
                     );
                     pick = pick.take().or(card.flatten());
                     gallery::button(ui, peer);
+                    if call.show(ui, &name, size) {
+                        pick = Some(person::Pick::Call);
+                    }
                 });
             });
         });
@@ -8000,6 +8060,17 @@ fn message(
                 .sense(Sense::hover()),
             )
             .on_hover_text(detail);
+        });
+        ui.add_space(ui::SPACE_XS);
+        return None;
+    }
+    if let Body::VoiceRequest(_) = msg.body {
+        ui.add_space(ui::SPACE_XS);
+        ui.horizontal(|ui| {
+            ui.weak("📞");
+            let line = t!("dm_call.line", name = names(&msg.person));
+            ui.label(emoji::text(line).weak().italics());
+            message_time(ui, msg);
         });
         ui.add_space(ui::SPACE_XS);
         return None;

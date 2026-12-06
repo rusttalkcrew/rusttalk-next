@@ -452,7 +452,7 @@ pub fn join_now(home: &mut Home, index: usize, channel: Id) {
         return;
     }
     cancel_invitation_join(home);
-    home.servers[index].open = Some(channel);
+    show_room(home, index, channel);
     if home.voice.in_call(&home.servers[index], &channel) {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
@@ -480,6 +480,17 @@ pub fn join_now(home: &mut Home, index: usize, channel: Id) {
     }
 }
 
+/// Whether this device is in, or about to join, `channel` on server `index`.
+pub(crate) fn joining(home: &Home, index: usize, channel: &Id) -> bool {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if (home.voice.pending_join.as_ref()).is_some_and(|(server, pending, _)| {
+        *server == home.servers[index].address && pending == channel
+    }) {
+        return true;
+    }
+    home.voice.in_call(&home.servers[index], channel)
+}
+
 pub(crate) fn join_ready(home: &mut Home, index: usize, channel: Id, _now: f64) -> bool {
     home.voice.sounds.switching();
     leave(home);
@@ -489,9 +500,16 @@ pub(crate) fn join_ready(home: &mut Home, index: usize, channel: Id, _now: f64) 
         home.toast = Some((t!("voice.unavailable").into(), _now + 6.0));
         return false;
     }
-    home.servers[index].open = Some(channel);
+    show_room(home, index, channel);
     connect(home, index, channel);
     true
+}
+
+/// A voice channel opens on its server; a DM call shows in the DM, which is open already.
+fn show_room(home: &mut Home, index: usize, channel: Id) {
+    if home.servers[index].is_voice(&channel) {
+        home.servers[index].open = Some(channel);
+    }
 }
 
 fn connect(home: &mut Home, index: usize, channel: Id) {

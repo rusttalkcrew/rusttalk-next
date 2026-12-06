@@ -42,6 +42,18 @@ pub enum AllowDms {
     Friends,
 }
 
+/// Who may call this person in a DM (#829). Enforced here, like `AllowDms`: a call
+/// from anyone else never rings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowCalls {
+    /// Anyone whose DMs show.
+    #[default]
+    Everyone,
+    Friends,
+    Nobody,
+}
+
 /// Where a DM with someone goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sort {

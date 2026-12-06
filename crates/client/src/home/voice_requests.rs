@@ -1,4 +1,5 @@
-//! Asking someone to join your voice channel (#294): sending, receiving and the pop-up.
+//! Asking someone to join your voice channel (#294), and calls in a DM (#829):
+//! sending, receiving and the pop-up.
 
 use std::time::Duration;
 
@@ -25,10 +26,13 @@ enum Choice {
     Mute,
 }
 
-/// Whether this device is in a call on `server`, so it can ask people there over.
+/// Whether this device is in a voice channel on `server`, so it can ask people there over.
 pub fn calling(voice: &call::Voice, server: &Server) -> bool {
-    (voice.call.as_ref())
-        .is_some_and(|call| call.server == server.address && call.state == CallState::Connected)
+    (voice.call.as_ref()).is_some_and(|call| {
+        call.server == server.address
+            && call.state == CallState::Connected
+            && server.is_voice(&call.channel)
+    })
 }
 
 impl Home {
@@ -50,13 +54,13 @@ impl Home {
         let sent = notify::unix_now();
         self.send_request(index, person, *id, VoiceRequest::Ask(channel, sent));
         let name = self.servers[index].member_name(&person);
-        self.requests.asked(*id, person, name, sent);
+        self.requests.asked(*id, person, name, sent, None);
         self.servers[index].send(Command::Ring);
         self.voice.audio.ring();
     }
 
     /// Only on the channel's own server, which the other person needs anyway.
-    fn send_request(&self, index: usize, person: Id, id: Id, request: VoiceRequest) {
+    pub(super) fn send_request(&self, index: usize, person: Id, id: Id, request: VoiceRequest) {
         self.servers[index].send(Command::Send(Draft {
             forum_post: false,
             id,
@@ -116,6 +120,11 @@ impl Home {
         if self.dm_sort(&peer) != crate::friends::Sort::Shown {
             return;
         }
+        // A call rings in the DM it came in; nothing else can make this one ring.
+        let call = channel == dm;
+        if call && !self.calls_from(&peer) {
+            return;
+        }
         let server = &self.servers[index];
         let prefs = self.notify.prefs();
         let rule = prefs.effective(&server.address, &dm, true, now);
@@ -123,8 +132,10 @@ impl Home {
             return;
         }
         // Only channels this person can open are in their list.
-        let Some(found) = server.channel(&channel).filter(|found| found.voice) else {
-            return;
+        let channel_name = match server.channel(&channel).filter(|found| found.voice) {
+            Some(found) => found.name.clone(),
+            None if call => String::new(),
+            None => return,
         };
         if self.voice.in_call(server, &channel) {
             return;
@@ -135,12 +146,19 @@ impl Home {
             name: server.member_name(&peer),
             server: server.address.clone(),
             channel,
-            channel_name: found.name.clone(),
+            channel_name,
             until: 0,
             check: JoinCheck::Idle,
+            call,
+            present: false,
         };
-        let title = t!("voice_request.asks_you", name = incoming.name);
-        let body = format!("🔊 {}", incoming.channel_name);
+        let (title, body) = if call {
+            let title = t!("dm_call.calling_you", name = incoming.name);
+            (title, format!("📞 {}", server.name()))
+        } else {
+            let title = t!("voice_request.asks_you", name = incoming.name);
+            (title, format!("🔊 {}", incoming.channel_name))
+        };
         let target = (server.address.clone(), channel);
         if !self.requests.take(incoming, sent, now) {
             return;
@@ -185,8 +203,7 @@ impl Home {
             if request.check != JoinCheck::Idle {
                 return;
             }
-            if !self.servers[index].is_voice(&request.channel)
-                || request.until <= notify::unix_now()
+            if !self.servers[index].is_room(&request.channel) || request.until <= notify::unix_now()
             {
                 self.requests.close(&request.person, &request.id);
                 return;
@@ -244,7 +261,7 @@ impl Home {
         if !allowed
             || request.until <= notify::unix_now()
             || self.servers[index].status != Status::Online
-            || !self.servers[index].is_voice(&request.channel)
+            || !self.servers[index].is_room(&request.channel)
         {
             self.toast = Some((t!("home.waiting_try_again").into(), now + 6.0));
             return;
@@ -264,7 +281,11 @@ impl Home {
             *reply,
             VoiceRequest::Answer(id, VoiceAnswer::Joining),
         );
-        self.view = View::Server(index);
+        self.view = if request.call {
+            View::Direct(Some(request.person))
+        } else {
+            View::Server(index)
+        };
         self.layout.list = false;
     }
 }
@@ -274,6 +295,7 @@ impl Home {
 pub fn popup(ctx: &egui::Context, home: &mut Home) -> bool {
     let (now, time) = (notify::unix_now(), ctx.input(|input| input.time));
     home.requests.expire(now);
+    home.calls_frame(time);
     let request = home.requests.incoming.first().cloned();
     if let Some(request) = &request
         && let Some(index) = home.index(&request.server)
@@ -291,7 +313,7 @@ pub fn popup(ctx: &egui::Context, home: &mut Home) -> bool {
     let armed = (request.as_ref())
         .is_some_and(|request| time - home.requests.on_top_since(request.id, time) >= ARM);
 
-    let (mut choice, mut dismissed) = (None, None);
+    let (mut choice, mut dismissed, mut cancelled) = (None, None, false);
     ui::toast(ctx, "voice-request", |ui| {
         if let Some(request) = &request {
             choice = card(ui, request, armed);
@@ -301,8 +323,13 @@ pub fn popup(ctx: &egui::Context, home: &mut Home) -> bool {
                 ui.separator();
             }
             let name = &sent.name;
+            let call = sent.call.is_some();
             let text = match sent.state {
+                State::Waiting if call => t!("dm_call.calling", name = name),
                 State::Waiting => t!("voice_request.asking", name = name),
+                State::Answered(VoiceAnswer::Joining) if call => {
+                    t!("dm_call.answered", name = name)
+                }
                 State::Answered(VoiceAnswer::Joining) => t!("voice_request.joining", name = name),
                 State::Answered(VoiceAnswer::Declined) => t!("voice_request.declined", name = name),
                 State::Answered(VoiceAnswer::Later) => {
@@ -311,8 +338,10 @@ pub fn popup(ctx: &egui::Context, home: &mut Home) -> bool {
                 State::NoAnswer => t!("voice_request.no_answer", name = name),
             };
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                // A request can't be taken back, so only its outcome closes.
-                if sent.state != State::Waiting
+                // A request can't be taken back, so only its outcome closes; a call hangs up.
+                if sent.state == State::Waiting && call {
+                    cancelled |= ui::secondary(ui, t!("dm_call.cancel")).clicked();
+                } else if sent.state != State::Waiting
                     && ui::small_close(ui, t!("common.dismiss")).clicked()
                 {
                     dismissed = Some(sent.id);
@@ -326,6 +355,9 @@ pub fn popup(ctx: &egui::Context, home: &mut Home) -> bool {
     if let Some(id) = dismissed {
         home.requests.outgoing.retain(|sent| sent.id != id);
     }
+    if cancelled {
+        call::leave(home);
+    }
     if let (Some(request), Some(choice)) = (&request, choice) {
         match choice {
             Choice::Answer(answer) => home.answer(request, answer, time),
@@ -335,8 +367,11 @@ pub fn popup(ctx: &egui::Context, home: &mut Home) -> bool {
     true
 }
 
-/// Who asks and where, the three answers and, below them, muting.
+/// Who asks and where, the three answers and, below them, muting. A call has two.
 fn card(ui: &mut Ui, request: &Incoming, armed: bool) -> Option<Choice> {
+    if request.call {
+        return call_card(ui, request, armed);
+    }
     let title = t!("voice_request.asks_you", name = request.name);
     ui.add(Label::new(ui::bold(title)).wrap());
     let channel = format!("🔊 {}", request.channel_name);
@@ -364,8 +399,29 @@ fn card(ui: &mut Ui, request: &Incoming, armed: bool) -> Option<Choice> {
     choice
 }
 
+fn call_card(ui: &mut Ui, request: &Incoming, armed: bool) -> Option<Choice> {
+    ui.add(Label::new(ui::bold(t!("dm_call.calling_you", name = request.name))).wrap());
+    ui.add_space(ui::SPACE_S);
+    let mut choice = None;
+    ui.add_enabled_ui(armed, |ui| {
+        ui.horizontal(|ui| {
+            if ui::primary(ui, t!("dm_call.accept")).clicked() {
+                choice = Some(Choice::Answer(VoiceAnswer::Joining));
+            }
+            if ui::secondary(ui, t!("voice_request.decline")).clicked() {
+                choice = Some(Choice::Answer(VoiceAnswer::Declined));
+            }
+        });
+        ui.separator();
+        if ui::secondary(ui, t!("voice_request.mute")).clicked() {
+            choice = Some(Choice::Mute);
+        }
+    });
+    choice
+}
+
 #[cfg(test)]
-mod tests {
+pub(in crate::home) mod tests {
     use eframe::egui::Vec2;
     use egui_kittest::{Harness, kittest::Queryable};
     use rusttalk_core::presence::Presence;
@@ -379,10 +435,10 @@ mod tests {
     const ANN: Id = [7; 32];
     const DM: Id = [9; 32];
 
-    pub(super) type Screen = (Home, crate::update::Updater, crate::keystore::Keystore);
+    pub(in crate::home) type Screen = (Home, crate::update::Updater, crate::keystore::Keystore);
 
     /// Me in the Lounge on an online server, Ann outside it, and what the window sent.
-    pub(super) fn window(
+    pub(in crate::home) fn window(
         size: Vec2,
         dark: bool,
     ) -> (Harness<'static, Option<Screen>>, UnboundedReceiver<Command>) {
@@ -495,7 +551,9 @@ mod tests {
         (harness, sent)
     }
 
-    pub(super) fn home<'a>(harness: &'a mut Harness<'static, Option<Screen>>) -> &'a mut Home {
+    pub(in crate::home) fn home<'a>(
+        harness: &'a mut Harness<'static, Option<Screen>>,
+    ) -> &'a mut Home {
         &mut harness.state_mut().as_mut().unwrap().0
     }
 
@@ -671,7 +729,7 @@ mod tests {
         let other_ask = message(ANN, VoiceRequest::Ask(LOUNGE, now));
         let answer = VoiceRequest::Answer([3; 32], VoiceAnswer::Later);
         let mine = *home.identity.certificate.person_id();
-        home.requests.asked([3; 32], ANN, String::new(), now);
+        home.requests.asked([3; 32], ANN, String::new(), now, None);
         home.apply(
             &ctx,
             crate::net::Update::Cached(

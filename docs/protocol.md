@@ -844,6 +844,25 @@ of them hear the ring.
 Apps before voice requests show both messages as ones they can't open, notify
 for them as new messages and ignore the data packet.
 
+### Calls in a DM
+
+A call between two people is a voice call in their DM's own room, on one server
+they share (#829): the one the DM is shown from, else any online one. The
+caller joins that room through the voice routes below and sends a voice request
+that names the DM itself as its channel, in that DM. A request naming the DM it
+came in is a call; one naming any other DM rings nowhere. The callee's app
+follows the voice request rules above, plus "Allow calls from" (Everyone, Friends,
+Nobody, kept on the device and synced like "Allow DMs from"). It offers Accept
+(answers Joining and joins the room) and Decline, without "I'll come later". It
+stops ringing once the caller was seen in the room and left it.
+
+The caller's app hangs up after a decline, "I'll come later" or no answer while
+it is alone in the room, and once the other person has been gone from the room
+for 3 seconds. Apps keep a call's request in the DM's history as a "called" line;
+answers stay hidden. Apps before calls drop such a request, since the DM is not
+a voice channel they can open; servers before calls refuse the DM's token with
+`400 not_a_voice_channel`.
+
 ### Polls
 
 A poll is a message in a channel or DM whose format 3 kind byte says poll (see
@@ -1021,7 +1040,12 @@ loss of sharing permission, or loss of publication. Older clients cannot grant
 consent and their sound is never exported by a conforming bridge.
 
 These routes require a bearer header and channel `read` access. They apply
-to voice channels only.
+to voice channels, and the token and participants routes also to DMs (#829).
+A DM's only readers are its two people, so nobody else, the owner included,
+gets its token or roster. A DM call has the default bitrate and no member
+limit, and both people may speak and share their camera and screen, unless a
+moderator muted their voice or they are in a timeout (`403 timed_out`). Moving
+and removing people apply to voice channels only.
 
 | Method and path | Body | Success |
 | --- | --- | --- |

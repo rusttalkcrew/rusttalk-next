@@ -105,6 +105,13 @@ voice channel may suggest it. LiveKit sees a `rusttalk.ring` packet to each
 device in the asker's room, so it learns that someone there rang and when, not
 whom they asked. The packet is sealed with a key from the room's media key.
 Who is muted stays in the app's memory and is not stored or synced.
+A call in a DM is a voice request too, so its ring hides in the same way. To
+carry the call, though, the server hands out a token for the DM's room and LiveKit
+connects both people, so the server and LiveKit learn that the two of them called,
+when, and for how long, as they learn who sits in a voice channel. They don't
+hear it: the call's media is end-to-end encrypted with the DM's key. Only the
+two people get the room's token or its roster. Server statistics count a DM
+call like any other room.
 Polls, votes and ending a poll are encrypted messages too: servers see a
 message's size and time, not the question, the answers or who picked what.
 A vote is a small message posted soon after a poll, and its size grows with
