@@ -10,6 +10,8 @@ use crate::keys::{IMAGE_PLAINTEXT, Metadata};
 use super::{KeyClient, files::decode_limited};
 
 const EDGE: u32 = 512;
+/// Every banner picture (#813) is exactly this big: apps crop and scale to it first.
+pub const BANNER_PICTURE_SIZE: [u32; 2] = [960, 240];
 const MAX_FRAMES: usize = 100;
 const MAX_DECODED: usize = 32 * 1024 * 1024;
 
@@ -51,6 +53,31 @@ impl KeyClient<'_> {
         Ok(true)
     }
 
+    /// Validate, encrypt and replace this member's banner picture (#813).
+    pub async fn set_banner_picture(&self, bytes: &[u8]) -> Result<()> {
+        decode_banner_picture(bytes)?;
+        let banner_picture_ct = self.encrypt_metadata(
+            Metadata::BannerPicture,
+            self.identity.certificate.person_id(),
+            bytes,
+        )?;
+        self.request(Method::PUT, "/v1/me/banner-picture")
+            .json(&json!({ "banner_picture_ct": banner_picture_ct }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Delete this member's banner picture, so their generated banner shows again.
+    pub async fn clear_banner_picture(&self) -> Result<()> {
+        self.request(Method::DELETE, "/v1/me/banner-picture")
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     /// Validate, encrypt and replace the server icon.
     pub async fn set_server_icon(&self, bytes: &[u8]) -> Result<()> {
         decode_profile_image(bytes)?;
@@ -62,6 +89,27 @@ impl KeyClient<'_> {
             .error_for_status()?;
         Ok(())
     }
+}
+
+/// Decode a banner picture: a still PNG or JPEG of exactly [`BANNER_PICTURE_SIZE`].
+/// Anything else is refused, so a hostile one can't make the app decode more.
+pub fn decode_banner_picture(bytes: &[u8]) -> Result<Frame> {
+    ensure!(
+        bytes.len() <= IMAGE_PLAINTEXT,
+        "encoded image must fit in 256 KiB once encrypted"
+    );
+    let [width, height] = BANNER_PICTURE_SIZE;
+    let image = decode_limited(
+        bytes,
+        &[ImageFormat::Png, ImageFormat::Jpeg],
+        width,
+        u64::from(4 * width * height),
+    )?;
+    ensure!(
+        (image.width(), image.height()) == (width, height),
+        "banner picture has the wrong size"
+    );
+    Ok(Frame::new(image.into_rgba8()))
 }
 
 /// Decode a PNG, JPEG or animated GIF into RGBA frames with their frame delays.
@@ -130,6 +178,33 @@ mod tests {
         }))?;
         drop(encoder);
         Ok(bytes)
+    }
+
+    fn encoded(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
+        let image = DynamicImage::ImageRgb8(image::RgbImage::new(width, height));
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, format).unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn only_still_banner_pictures_of_the_one_size_decode() -> Result<()> {
+        let [width, height] = BANNER_PICTURE_SIZE;
+        for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+            let frame = decode_banner_picture(&encoded(width, height, format))?;
+            assert_eq!(frame.buffer().dimensions(), (width, height));
+            assert!(decode_banner_picture(&encoded(width + 1, height, format)).is_err());
+            assert!(decode_banner_picture(&encoded(height, width, format)).is_err());
+            assert!(decode_banner_picture(&encoded(width, height - 1, format)).is_err());
+        }
+        assert!(decode_banner_picture(&gif(width, height, 1)?).is_err());
+        let png = encoded(width, height, ImageFormat::Png);
+        assert!(decode_banner_picture(&png[..png.len() / 2]).is_err());
+        assert!(decode_banner_picture(b"not a picture").is_err());
+        let mut padded = png.clone();
+        padded.resize(IMAGE_PLAINTEXT + 1, 0);
+        assert!(decode_banner_picture(&padded).is_err());
+        Ok(())
     }
 
     #[test]
