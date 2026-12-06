@@ -1049,6 +1049,16 @@ struct Missing {
     key: [u8; 32],
     path: String,
     field: &'static str,
+    /// The hash the directory announced, which the fetched ciphertext must match.
+    hash: String,
+}
+
+/// Whether `ct` is the ciphertext the directory announced, by the server's short hash.
+/// Otherwise a server could serve an older picture under a newer hash, and it would stay
+/// cached under that hash.
+fn matches_hash(ct: &str, hash: &str) -> bool {
+    rusttalk_core::auth::decode_bytes(ct)
+        .is_ok_and(|bytes| encode(&Sha256::digest(&bytes)[..16]) == hash)
 }
 
 /// No banner pictures asked for, where only the decoded pictures and keys matter.
@@ -1120,6 +1130,7 @@ fn known_pictures(
                 key,
                 path,
                 field,
+                hash: (hash.strip_prefix("banner-picture/").unwrap_or(&hash)).to_owned(),
             }),
         }
     }
@@ -1197,11 +1208,13 @@ async fn find_pictures(
     let mut fetched = Vec::new();
     for (picture, reply) in replies {
         match reply {
-            Ok(reply) => {
-                if let Some(ct) = reply[picture.field].as_str() {
+            Ok(reply) => match reply[picture.field].as_str() {
+                Some(ct) if matches_hash(ct, &picture.hash) => {
                     fetched.push((picture, ct.to_owned()));
                 }
-            }
+                Some(_) => tracing::warn!(path = picture.path, "picture does not match its hash"),
+                None => {}
+            },
             Err(error) => {
                 tracing::warn!(error = %format_args!("{error:#}"), "picture could not be fetched");
             }
@@ -1368,6 +1381,27 @@ fn changes(before: &Directory, after: &Directory) -> Vec<(Id, &'static str, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_must_match_the_hash_it_was_announced_with() {
+        let ct = encode(&[7; 64]);
+        let hash = encode(&Sha256::digest([7; 64])[..16]);
+        assert!(matches_hash(&ct, &hash));
+        // An older picture served under the newer hash is dropped, not cached.
+        assert!(!matches_hash(&encode(&[8; 64]), &hash));
+        assert!(!matches_hash("not base64!", &hash));
+        // Banners are keyed apart from avatars, but checked against the server's hash.
+        let row = json!({"person_id": encode(&[1; 32]), "banner_picture_hash": hash});
+        let (_, missing, _) = known_pictures(
+            [0; 32],
+            &json!([row]),
+            &Value::Null,
+            &Value::Null,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(missing[0].hash, hash);
+    }
 
     #[test]
     fn report_recipients_come_from_the_shown_roles_and_one_owner() {

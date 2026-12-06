@@ -2002,8 +2002,8 @@ async fn serve(
                     }
                     send_parked(ctx, url, client, state).await;
                 }
-                // Only wraps for other devices wait on this: a failure is tried again
-                // later, and keys it learned apply right away.
+                // Only wraps for other devices and this device's rotation turns wait on
+                // this: a failure is tried again later, and keys it learned apply right away.
                 Ok(Some(Step::Wrap)) => {
                     let synced = client.sync().await;
                     apply_keys(ctx, url, client, state);

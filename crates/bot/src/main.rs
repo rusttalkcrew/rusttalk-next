@@ -15,7 +15,7 @@ use rusttalk_core::{
     auth::{InviteLink, decode},
     camera,
     client::{
-        KeyClient, Server,
+        KeyClient, Server, Step,
         voice::{RoomEvent, TrackSource},
     },
     identity::DeviceIdentity,
@@ -237,8 +237,18 @@ async fn run(args: Args) -> Result<()> {
             }
             loop {
                 tokio::select! {
-                    event = keys.next_event() => {
-                        ensure!(event?.is_some(), "API event stream closed: {:?}", keys.close_reason);
+                    // `next_step`, not `next_event`: room events would cancel a key sync
+                    // waiting its turn to rotate, so it runs here, where they can't.
+                    step = keys.next_step() => {
+                        match step?.with_context(|| format!("API event stream closed: {:?}", keys.close_reason))? {
+                            Step::Sync => keys.sync_queued().await?,
+                            Step::Wrap => {
+                                if let Err(error) = keys.sync().await {
+                                    tracing::warn!(error = %format_args!("{error:#}"), "wrapping keys failed");
+                                }
+                            }
+                            Step::Update(_) => (),
+                        }
                         if let Err(error) = room.sync_key(&keys) {
                             tracing::warn!(%error, "voice key update pending");
                         }
