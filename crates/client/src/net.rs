@@ -129,6 +129,11 @@ impl Drop for Queued {
     }
 }
 
+/// Decode a banner picture (#813) the way pictures from servers are.
+pub fn banner_picture(bytes: &[u8]) -> Option<crate::server::Picture> {
+    directory::decoded(rusttalk_core::keys::Metadata::BannerPicture, bytes)
+}
+
 /// Wait, at most `limit`, until no message is on its way; how many still are.
 #[cfg(target_os = "android")]
 pub fn wait_for_sends(limit: Duration) -> usize {

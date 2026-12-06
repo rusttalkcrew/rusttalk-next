@@ -1,6 +1,5 @@
 //! The signed-in window: server rail, channels, chat and members.
 
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -232,7 +231,7 @@ pub struct Home {
     /// This device's offset from UTC at the last check, `None` before the first.
     device_offset: Option<i16>,
     /// My banner picture as chosen on this device, until a server has it (#813).
-    banner_picture: Option<Arc<Vec<u8>>>,
+    banner_picture: Option<Picture>,
     /// How long the whole computer has been without input, so using other apps counts.
     system_idle: crate::idle::SystemIdle,
     pub layout: layout::Layout,
@@ -1021,8 +1020,9 @@ impl Home {
                 Some(None) => server.send(Command::SetBannerPicture(None)),
                 // Without the picture here yet, it waits until a server shows it to me.
                 Some(Some(want)) => {
-                    if let Some(bytes) = self.own_banner_picture(want) {
-                        self.servers[index].send(Command::SetBannerPicture(Some(bytes)));
+                    if let Some(picture) = self.own_banner_picture(want) {
+                        let bytes = Some(picture.bytes.clone());
+                        self.servers[index].send(Command::SetBannerPicture(bytes));
                     }
                 }
                 None => {}
@@ -1083,14 +1083,18 @@ impl Home {
 
     /// Upload my banner picture (#813), a still PNG or JPEG of `BANNER_PICTURE_SIZE`, or
     /// remove it with `None`, on every server that stores them, and sync the choice.
-    // The banner editor calls it from the next PR of the stack.
-    #[allow(dead_code)]
     pub fn set_banner_picture(&mut self, bytes: Option<Vec<u8>>) {
-        let bytes = bytes.map(Arc::new);
-        let digest = bytes
-            .as_ref()
-            .map(|bytes| Sha256::digest(bytes.as_slice()).into());
-        self.banner_picture = bytes.clone();
+        let picture = match bytes.as_deref().map(crate::net::banner_picture) {
+            Some(None) => {
+                self.error = Some(t!("banner.picture_failed").into());
+                return;
+            }
+            Some(picture) => picture,
+            None => None,
+        };
+        let digest = picture.as_ref().map(|picture| picture.key);
+        let bytes = picture.as_ref().map(|picture| picture.bytes.clone());
+        self.banner_picture = picture;
         let stores: Vec<url::Url> = (self.servers.iter())
             .filter(|server| server.dir.banner_pictures)
             .map(|server| server.address.clone())
@@ -1104,17 +1108,20 @@ impl Home {
         });
     }
 
-    /// The file of my banner picture with this SHA-256: as chosen here, or as any
-    /// server shows it to me.
-    fn own_banner_picture(&self, digest: [u8; 32]) -> Option<Arc<Vec<u8>>> {
-        let chosen = (self.banner_picture.iter())
-            .find(|bytes| <[u8; 32]>::from(Sha256::digest(bytes.as_slice())) == digest);
+    /// My banner picture as I chose it, if this app has it yet.
+    pub fn my_banner_picture(&self) -> Option<Picture> {
+        self.own_banner_picture(self.voice.audio.snapshot().banner.picture?)
+    }
+
+    /// My banner picture with this SHA-256: as chosen here, or as any server shows it to me.
+    fn own_banner_picture(&self, digest: [u8; 32]) -> Option<Picture> {
+        let chosen = (self.banner_picture.iter()).find(|picture| picture.key == digest);
         chosen.cloned().or_else(|| {
             (self.servers.iter())
                 .filter_map(|server| server.member(&server.dir.me))
                 .filter_map(|me| me.banner_picture.shown())
                 .find(|picture| picture.key == digest)
-                .map(|picture| picture.bytes.clone())
+                .cloned()
         })
     }
 
@@ -2657,6 +2664,15 @@ pub fn show(
             }
             continue;
         }
+        if let Ask::BannerPicture = ask {
+            if let Some(path) = paths.into_iter().next() {
+                match crate::crop::open_banner(&path) {
+                    Ok(image) => banner_editor::picked(home, image),
+                    Err(problem) => home.error = Some(problem.into()),
+                }
+            }
+            continue;
+        }
         if let Ask::AttachDm(peer) = ask {
             let max = home.max_files(At::Dm(peer));
             let chat = &mut home.threads.entry(peer).or_default().chat;
@@ -2728,7 +2744,7 @@ pub fn show(
                     admin::start_import(home, &path, ui.ctx());
                 }
             }
-            Ask::Picture | Ask::AttachDm(_) => {}
+            Ask::Picture | Ask::BannerPicture | Ask::AttachDm(_) => {}
             Ask::Accept(_, id, _) => {
                 let Some(path) = paths.into_iter().next() else {
                     continue;

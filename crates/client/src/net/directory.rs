@@ -1281,7 +1281,7 @@ pub(crate) fn frame_image(frame: image::Frame) -> (ColorImage, u32) {
 
 /// Decode a picture the way its kind allows: banner pictures only as
 /// [`decode_banner_picture`] takes them, the rest as [`picture`] does.
-fn decoded(kind: Metadata, bytes: &[u8]) -> Option<Picture> {
+pub(super) fn decoded(kind: Metadata, bytes: &[u8]) -> Option<Picture> {
     if !matches!(kind, Metadata::BannerPicture) {
         return picture(bytes);
     }

@@ -45,6 +45,9 @@ const ANIMATION_BUDGET: usize = 256 * 1024 * 1024;
 /// Animations stop shrinking (fewer frames, then smaller) at this many frames.
 const MIN_FRAMES: usize = 12;
 
+/// Banner pictures are this many times as wide as they are high (#813).
+const BANNER_ASPECT: f32 = 4.0;
+
 /// Server emoji and stickers are saved at most this large: plenty for how they show.
 const EMOJI_EDGE: u32 = 128;
 const STICKER_EDGE: u32 = 320;
@@ -287,6 +290,68 @@ impl Crop {
             _ => encode(crop, EDGE, true),
         }
     }
+}
+
+/// Read and decode a file picked for my banner picture (#813): its first frame at the
+/// working size. The error is for people.
+pub fn open_banner(path: &std::path::Path) -> Result<RgbaImage, &'static str> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        tracing::warn!(%error, "reading a picture failed");
+        t!("crop.open_failed")
+    })?;
+    let (image, _) = decode(&bytes).map_err(|error| {
+        tracing::info!(error = %format_args!("{error:#}"), "picture refused");
+        if other_picture(&bytes) {
+            t!("crop.wrong_type")
+        } else {
+            t!("crop.not_picture")
+        }
+    })?;
+    Ok(image)
+}
+
+/// The banner strip of a `width` × `height` picture in pixels (x, y, width, height):
+/// the widest 4:1 part, at `position` (0 to 1) along the side it can move on.
+pub fn banner_strip(width: u32, height: u32, position: f32) -> (u32, u32, u32, u32) {
+    let position = position.clamp(0.0, 1.0);
+    if width as f32 / height as f32 > BANNER_ASPECT {
+        let strip = ((height as f32 * BANNER_ASPECT).round() as u32).clamp(1, width);
+        let x = ((width - strip) as f32 * position).round() as u32;
+        (x, 0, strip, height)
+    } else {
+        let strip = ((width as f32 / BANNER_ASPECT).round() as u32).clamp(1, height);
+        let y = ((height - strip) as f32 * position).round() as u32;
+        (0, y, width, strip)
+    }
+}
+
+/// Whether the strip of a `width` × `height` picture can move at all.
+pub fn banner_movable(width: u32, height: u32) -> bool {
+    let (_, _, w, h) = banner_strip(width, height, 0.0);
+    (w, h) != (width, height)
+}
+
+/// My banner picture from `image`: the strip at `position`, scaled to exactly
+/// `BANNER_PICTURE_SIZE`, as PNG when that fits and JPEG otherwise.
+pub fn banner(image: &RgbaImage, position: f32) -> Result<Vec<u8>> {
+    let [width, height] = rusttalk_core::client::BANNER_PICTURE_SIZE;
+    let (x, y, w, h) = banner_strip(image.width(), image.height(), position);
+    let strip = image::imageops::crop_imm(image, x, y, w, h).to_image();
+    let strip = image::imageops::resize(&strip, width, height, FilterType::Lanczos3);
+    let mut png = Cursor::new(Vec::new());
+    strip.write_to(&mut png, ImageFormat::Png)?;
+    if png.get_ref().len() <= IMAGE_PLAINTEXT {
+        return Ok(png.into_inner());
+    }
+    let rgb = DynamicImage::ImageRgba8(strip).into_rgb8();
+    for quality in QUALITIES {
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(&rgb)?;
+        if jpeg.len() <= IMAGE_PLAINTEXT {
+            return Ok(jpeg);
+        }
+    }
+    anyhow::bail!("banner picture does not compress")
 }
 
 /// A picture file made into an emoji or sticker without asking: the centred square, as
@@ -534,6 +599,41 @@ mod tests {
         assert_eq!(square.pixels(), (600, 0, 400));
         let uv = square.uv();
         assert!(uv.min.x >= 0.0 && uv.max.x <= 1.0 && uv.min.y >= 0.0 && uv.max.y <= 1.0);
+    }
+
+    #[test]
+    fn banner_strips_are_four_to_one_and_move_along_the_free_side() {
+        // Tall: the strip moves top to bottom.
+        assert_eq!(banner_strip(800, 600, 0.0), (0, 0, 800, 200));
+        assert_eq!(banner_strip(800, 600, 1.0), (0, 400, 800, 200));
+        assert_eq!(banner_strip(800, 600, 0.5), (0, 200, 800, 200));
+        // Wide: left to right.
+        assert_eq!(banner_strip(2000, 100, 1.0), (1600, 0, 400, 100));
+        // Exactly 4:1 and tiny pictures can't move, and never go outside.
+        assert!(!banner_movable(960, 240));
+        assert!(banner_movable(800, 600));
+        assert_eq!(banner_strip(1, 1, 7.0), (0, 0, 1, 1));
+        assert_eq!(banner_strip(3, 1, -1.0), (0, 0, 3, 1));
+    }
+
+    #[test]
+    fn banner_pictures_come_out_at_the_one_size_and_decode() -> Result<()> {
+        use rusttalk_core::client::{BANNER_PICTURE_SIZE, decode_banner_picture};
+        let [width, height] = BANNER_PICTURE_SIZE;
+        let plain = RgbaImage::from_pixel(1200, 900, image::Rgba([20, 40, 60, 255]));
+        let mut seed = 7u32;
+        let noise = RgbaImage::from_fn(1600, 1600, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [r, g, b, _] = seed.to_le_bytes();
+            image::Rgba([r, g, b, 255])
+        });
+        for image in [plain, noise] {
+            let bytes = banner(&image, 0.3)?;
+            assert!(bytes.len() <= IMAGE_PLAINTEXT);
+            let frame = decode_banner_picture(&bytes)?;
+            assert_eq!(frame.buffer().dimensions(), (width, height));
+        }
+        Ok(())
     }
 
     #[test]

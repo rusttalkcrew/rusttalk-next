@@ -194,6 +194,12 @@ pub fn secondary(ui: &mut Ui, text: &str) -> Response {
     button(ui, text, Kind::Secondary, NORMAL, TEXT_BODY)
 }
 
+/// `primary`, or `secondary` when not `main`, at least `width` wide.
+pub fn wide_button(ui: &mut Ui, text: &str, main: bool, width: f32) -> Response {
+    let kind = if main { Kind::Primary } else { Kind::Secondary };
+    button(ui, text, kind, Vec2::new(width, CONTROL_HEIGHT), TEXT_BODY)
+}
+
 /// A toggle in a compact picker.
 pub fn choice_button<'a>(
     ui: &mut Ui,
