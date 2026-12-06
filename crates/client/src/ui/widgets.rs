@@ -1660,11 +1660,20 @@ pub fn mention_format(ui: &Ui) -> egui::text::TextFormat {
         font_id: FontId::new(TEXT_BODY, crate::emoji::family(true)),
         color,
         background,
+        expand_bg: 2.0,
         ..Default::default()
     }
 }
 
-/// Tint a message addressed to the reader and mark its left edge.
+/// The small accent note beside a message's time, e.g. "Mentions you".
+pub fn mention_label(ui: &Ui, text: impl Into<String>) -> RichText {
+    RichText::new(text)
+        .size(super::TEXT_CAPTION)
+        .strong()
+        .color(accent(ui).text(ui.visuals().dark_mode))
+}
+
+/// Tint a message card addressed to the reader, its left edge an accent bar.
 pub fn mention_highlight(ui: &Ui, background: egui::layers::ShapeIdx, rect: Rect, hovered: bool) {
     let accent = accent(ui);
     let palette = colors(ui);
@@ -1673,13 +1682,29 @@ pub fn mention_highlight(ui: &Ui, background: egui::layers::ShapeIdx, rect: Rect
     } else {
         palette.main
     };
-    ui.painter().set(
-        background,
-        Shape::rect_filled(rect, RADIUS_S, surface.lerp_to_gamma(accent.base, 0.09)),
-    );
-    let accent_bar = Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height()));
-    ui.painter()
-        .rect_filled(accent_bar, RADIUS_S, accent.text(ui.visuals().dark_mode));
+    // The bar is the card's own rounded edge showing past the tint, so it follows the curve.
+    let radius = f32::from(RADIUS_ROW);
+    let edge = rect.with_max_x(rect.left() + 2.0 * radius);
+    let tint = rect.with_min_x(rect.left() + 3.0);
+    let corners = |left, right| CornerRadius {
+        nw: left,
+        sw: left,
+        ne: right,
+        se: right,
+    };
+    let shapes = vec![
+        Shape::rect_filled(
+            edge,
+            corners(RADIUS_ROW, 0),
+            accent.text(ui.visuals().dark_mode),
+        ),
+        Shape::rect_filled(
+            tint,
+            corners(0, RADIUS_ROW),
+            surface.lerp_to_gamma(accent.base, 0.09),
+        ),
+    ];
+    ui.painter().set(background, Shape::Vec(shapes));
 }
 
 /// A small filled padlock centred on `at`, drawn rather than taken from a font so it

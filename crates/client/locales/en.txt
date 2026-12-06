@@ -246,6 +246,7 @@ home.emoji_picker = Emoji picker
 home.sticker_picker = Stickers
 home.send = Send
 home.sending = Sending…
+home.mentions_you = Mentions you
 home.not_sent = Not sent
 home.message_hint = Message {channel}
 home.message_hint_short = Message
