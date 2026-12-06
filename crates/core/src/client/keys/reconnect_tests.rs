@@ -848,7 +848,10 @@ async fn rotate_among_room_events(defer: bool) -> Result<()> {
         let task = turn_task(b"rotate", space(), epoch, "");
         turn_delay(&task, &ids[0], ids.iter().map(String::as_str))
     };
-    let epoch = (1..).find(|&epoch| !turn(epoch).is_zero()).unwrap();
+    // A turn of two steps or more leaves slack for a loaded machine.
+    let epoch = (1..)
+        .find(|&epoch| turn(epoch) >= Duration::from_millis(500))
+        .unwrap();
     api.devices(&members.iter().collect::<Vec<_>>());
     api.keys(&[state(&[(space(), epoch)], vec![])]);
     api.set("POST /v1/keys/epochs", vec![(200, "{}".into())]);
@@ -930,4 +933,108 @@ async fn a_rotation_turn_comes_although_room_events_keep_coming() -> Result<()> 
 #[tokio::test]
 async fn a_deferred_rotation_turn_comes_through_next_step() -> Result<()> {
     rotate_among_room_events(true).await
+}
+
+/// Four members, and an epoch of the space whose rotation is not the first one's turn.
+fn rotation_members() -> Result<(Vec<DeviceIdentity>, i64, Duration)> {
+    let mut members = Vec::new();
+    for n in 0..4 {
+        members.push(DeviceIdentity::create(&format!("member {n}"))?.1);
+    }
+    let ids: Vec<_> = (members.iter())
+        .map(|device| encode(device.certificate.signing_key().as_bytes()))
+        .collect();
+    let turn = |epoch| {
+        let task = turn_task(b"rotate", space(), epoch, "");
+        turn_delay(&task, &ids[0], ids.iter().map(String::as_str))
+    };
+    let epoch = (1..)
+        .find(|&epoch| turn(epoch) >= Duration::from_millis(500))
+        .unwrap();
+    Ok((members, epoch, turn(epoch)))
+}
+
+fn rotating(epoch: i64) -> KeyState {
+    let mut rotating = state(&[(space(), epoch)], vec![]);
+    rotating.scopes[0].rotate = true;
+    rotating
+}
+
+#[tokio::test]
+async fn a_failed_sync_keeps_a_held_rotation() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    let (members, epoch, _) = rotation_members()?;
+    api.devices(&members.iter().collect::<Vec<_>>());
+    api.keys(&[rotating(epoch)]);
+    api.set("POST /v1/keys/epochs", vec![(200, "{}".into())]);
+    let (events, _peer) = event_pair().await?;
+    let mut live = KeyClient::start_with(
+        &server,
+        &members[0],
+        &session(),
+        Some(HashMap::new()),
+        events,
+        &Verified::default(),
+        true,
+    )
+    .await?;
+    assert!(live.rotate_held, "not held for its turn");
+
+    // An unrelated sync fails before the turn: the rotation stays held.
+    api.set("GET /v1/keys", vec![(500, "{}".into())]);
+    assert!(live.sync().await.is_err());
+    assert!(live.rotate_held, "the held rotation was dropped");
+
+    // The turn comes, but its sync fails: tried again later, not right away.
+    let step = tokio::time::timeout(Duration::from_secs(5), live.next_step()).await??;
+    assert!(matches!(step, Some(Step::Wrap)));
+    assert!(live.sync().await.is_err());
+    assert!(
+        (live.wrap_at).is_some_and(|at| at > std::time::Instant::now()),
+        "the rotation was dropped"
+    );
+    assert_eq!(api.asked("POST /v1/keys/epochs"), 0);
+
+    // The retry rotates.
+    api.keys(&[rotating(epoch)]);
+    live.wrap_at = Some(std::time::Instant::now());
+    let step = tokio::time::timeout(Duration::from_secs(5), live.next_step()).await??;
+    assert!(matches!(step, Some(Step::Wrap)));
+    live.sync().await?;
+    assert_eq!(api.asked("POST /v1/keys/epochs"), 1, "never rotated");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_caller_needing_the_key_rotates_without_waiting_its_turn() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    let (members, epoch, turn) = rotation_members()?;
+    api.devices(&members.iter().collect::<Vec<_>>());
+    api.keys(&[rotating(epoch)]);
+    api.set("POST /v1/keys/epochs", vec![(200, "{}".into())]);
+    let started = std::time::Instant::now();
+    let mut live = KeyClient::start_with(
+        &server,
+        &members[0],
+        &session(),
+        Some(HashMap::new()),
+        events().await?,
+        &Verified::default(),
+        true,
+    )
+    .await?;
+    // Background syncs wait for the turn.
+    live.sync().await?;
+    assert!(live.rotate_held);
+    assert_eq!(api.asked("POST /v1/keys/epochs"), 0);
+
+    // Joining a call, inviting or sharing a file needs the key now.
+    live.sync_now().await?;
+    assert_eq!(api.asked("POST /v1/keys/epochs"), 1, "waited for the turn");
+    assert!(started.elapsed() < turn, "waited for the turn");
+    Ok(())
 }

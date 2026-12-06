@@ -279,7 +279,7 @@ impl<'a> KeyClient<'a> {
             client.carried = Some(earlier.keys.clone());
             client.verified = earlier.certificates.clone();
         }
-        client.sync_inner(true).await?;
+        client.sync_inner(true, false).await?;
         Ok(client)
     }
 
@@ -535,12 +535,20 @@ impl<'a> KeyClient<'a> {
 
     /// Reconcile the current directory, missing envelopes and rotations. SQLite decides races.
     pub async fn sync(&mut self) -> Result<()> {
-        self.sync_inner(false).await
+        self.sync_inner(false, false).await
+    }
+
+    /// `sync` for a caller that needs a scope's current key right away: a rotation
+    /// waiting for this device's turn happens now instead, as it did before devices took
+    /// turns. Should another device rotate at the same time, the server keeps one epoch
+    /// and answers the other with `epoch_changed`; the loser takes the winner's key.
+    pub async fn sync_now(&mut self) -> Result<()> {
+        self.sync_inner(false, true).await
     }
 
     /// `sync`; `connecting` skips the pause before wrapping, as the needs found then
-    /// are old and the other members had their turn.
-    async fn sync_inner(&mut self, connecting: bool) -> Result<()> {
+    /// are old and the other members had their turn. `urgent` skips the rotation turn.
+    async fn sync_inner(&mut self, connecting: bool, urgent: bool) -> Result<()> {
         // The deferred pause is over: this sync wraps right away.
         let paused = (self.wrap_at).is_some_and(|at| at <= std::time::Instant::now());
         if paused {
@@ -548,17 +556,29 @@ impl<'a> KeyClient<'a> {
         }
         // This sync looks at any held rotation again, and holds it again if its turn
         // hasn't come.
-        self.rotate_held = false;
-        let result = self.reconcile(connecting, paused).await;
-        if paused && result.is_err() {
+        let held = std::mem::take(&mut self.rotate_held);
+        let result = self.reconcile(connecting, paused, urgent).await;
+        if result.is_err() {
+            let now = std::time::Instant::now();
+            let retry = now + backoff(1);
+            // A failed sync keeps a held rotation: held until its turn, or, the turn
+            // come, tried again a little later, so it isn't lost on a quiet server.
+            let rotation_due = match self.rotate_at {
+                Some((_, _, at)) if held && !self.rotate_held => {
+                    self.rotate_held = at > now;
+                    at <= now
+                }
+                _ => false,
+            };
             // A failed sync tries the wraps again a little later, so they aren't lost.
-            let retry = std::time::Instant::now() + backoff(1);
-            self.wrap_at = Some(self.wrap_at.map_or(retry, |at| at.min(retry)));
+            if paused || rotation_due {
+                self.wrap_at = Some(self.wrap_at.map_or(retry, |at| at.min(retry)));
+            }
         }
         result
     }
 
-    async fn reconcile(&mut self, connecting: bool, paused: bool) -> Result<()> {
+    async fn reconcile(&mut self, connecting: bool, paused: bool, urgent: bool) -> Result<()> {
         let mut waited = false;
         let mut attempted = HashSet::new();
         loop {
@@ -752,7 +772,7 @@ impl<'a> KeyClient<'a> {
                         at
                     }
                 };
-                if due > now {
+                if due > now && !urgent {
                     if !self.defer_wraps {
                         tokio::time::sleep_until(due.into()).await;
                         continue;
@@ -1672,7 +1692,7 @@ impl<'a> KeyClient<'a> {
             }
         }
         if !self.key_fresh(scope) {
-            self.sync().await?;
+            self.sync_now().await?;
             // The queued events stay queued; this sync already covered them.
             self.stale = false;
         }
@@ -1999,7 +2019,7 @@ impl<'a> KeyClient<'a> {
 
     /// Create an invite with the current space key and optional name snapshot.
     pub async fn invite(&mut self, uses: u32, ttl_seconds: u32) -> Result<(String, InviteLink)> {
-        self.sync().await?;
+        self.sync_now().await?;
         let (epoch, key) = self.current_space()?;
         let link_key = keys::random_key()?;
         let server = self.server.known_server();
