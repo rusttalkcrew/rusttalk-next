@@ -7037,6 +7037,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "url",
+ "v4l",
  "wasapi",
  "wayland-client",
  "wayland-protocols",

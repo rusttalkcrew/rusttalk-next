@@ -13,8 +13,11 @@ Unreleased under the new version and date.
 
 - Profile cards show the banner across the whole top with a bigger picture over its edge, and Message beside a … menu with everything else.
 - Upload a picture as your profile banner: move it into place in the banner editor. It's re-encoded on your device, encrypted like your avatar, and shown on every server that supports it. Moderators above you can remove it from a server.
+- Upload a picture as your profile banner: move it into place in the banner editor. It's re-encoded on your device, encrypted like your avatar, and shown on every server that supports it.
+- A message that mentions you is a roomier card with a "Mentions you" label, no longer squeezed against its accent bar.
 - In a private channel, the member list shows only the people who can see it. "Show everyone" at the top lists the whole server again.
 - Connections to servers use post-quantum encryption (X25519MLKEM768) where the server supports it, so recorded traffic stays safe from future quantum computers. Older servers keep working.
+- Share a camera or capture card like a screen, up to 60 FPS, from the new Devices tab of the share dialog.
 
 ## v0.14.0 - 2026-12-03
 
