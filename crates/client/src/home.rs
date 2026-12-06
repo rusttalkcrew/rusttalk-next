@@ -200,6 +200,8 @@ pub struct Home {
     custom_status: Option<custom_status::Dialog>,
     /// The open banner editor (#782).
     banner_editor: Option<banner_editor::Dialog>,
+    /// An animated banner picture being encoded after Save (#822).
+    banner_encoding: Option<banner_editor::Encoding>,
     guestbooks: guestbook::Cache,
     guestbook_view: Option<guestbook::View>,
     /// The crop step for a picked profile picture or server icon.
@@ -533,6 +535,7 @@ impl Home {
             timeout: None,
             custom_status: None,
             banner_editor: None,
+            banner_encoding: None,
             guestbooks: Default::default(),
             guestbook_view: None,
             crop: None,
@@ -2666,7 +2669,7 @@ pub fn show(
         if let Ask::BannerPicture = ask {
             if let Some(path) = paths.into_iter().next() {
                 match crate::crop::open_banner(&path) {
-                    Ok(image) => banner_editor::picked(home, image),
+                    Ok((image, frames)) => banner_editor::picked(home, image, frames),
                     Err(problem) => home.error = Some(problem.into()),
                 }
             }

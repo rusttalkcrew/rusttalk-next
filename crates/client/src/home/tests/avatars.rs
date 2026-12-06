@@ -1600,7 +1600,7 @@ fn a_banner_picture_reaches_the_servers_that_store_them() {
             .collect::<Vec<_>>()
     };
     let photo = RgbaImage::from_pixel(1200, 600, Rgba([30, 90, 160, 255]));
-    let file = crate::crop::banner(&photo, 0.5).unwrap();
+    let file = crate::crop::banner(&photo, &[], 0.5).unwrap();
     home.set_banner_picture(Some(file.clone()));
     assert_eq!(pictures(&mut channels[0]), [Some(file.clone())]);
     assert!(pictures(&mut channels[1]).is_empty());
@@ -1729,7 +1729,7 @@ fn the_banner_editor_uploads_shows_and_removes_a_picture() {
                 h.run_steps(4);
             };
             // Ann's card shows her picture once a server has it.
-            let file = crate::crop::banner(&banner_photo(), 0.3).unwrap();
+            let file = crate::crop::banner(&banner_photo(), &[], 0.3).unwrap();
             let picture = crate::net::banner_picture(&file).unwrap();
             for server in &mut home_mut(&mut h).servers {
                 for member in server.dir.members.edit().iter_mut() {
@@ -1782,7 +1782,7 @@ fn the_banner_editor_uploads_shows_and_removes_a_picture() {
             )
             .click();
             h.run_steps(4);
-            crate::home::banner_editor::picked(home_mut(&mut h), banner_photo());
+            crate::home::banner_editor::picked(home_mut(&mut h), banner_photo(), Vec::new());
             h.run_steps(4);
             // A 4:3 photo moves top to bottom.
             assert!(h.query_all_by_label(t!("banner.position")).next().is_some());
@@ -1816,5 +1816,149 @@ fn the_banner_editor_uploads_shows_and_removes_a_picture() {
             assert_eq!(home_mut(&mut h).voice.audio.settings().banner.picture, None);
             assert!(home_mut(&mut h).my_banner_picture().is_none());
         }
+    }
+}
+
+/// A short animation for an animated banner (#822): a sun moving across a sky.
+fn banner_animation() -> Vec<image::Frame> {
+    (0..8u32)
+        .map(|step| {
+            let image = RgbaImage::from_fn(640, 360, |x, y| {
+                let (sx, sy) = (120.0 + 50.0 * step as f32, 150.0);
+                let sun = ((x as f32 - sx).powi(2) + (y as f32 - sy).powi(2)).sqrt() < 46.0;
+                if sun {
+                    Rgba([255, 214, 120, 255])
+                } else {
+                    let fy = y as f32 / 360.0;
+                    Rgba([
+                        (200.0 - 120.0 * fy) as u8,
+                        120,
+                        (230.0 - 60.0 * fy) as u8,
+                        255,
+                    ])
+                }
+            });
+            image::Frame::from_parts(image, 0, 0, image::Delay::from_numer_denom_ms(80, 1))
+        })
+        .collect()
+}
+
+/// An animated banner (#822) is encoded off the UI thread after Save and goes out as a
+/// 4:1 GIF; Remove right after drops one still encoding. Set
+/// `RUSTTALK_BANNER_PICTURE_SCREENSHOTS` to capture the editor in both themes.
+#[test]
+fn an_animated_banner_encodes_in_the_background_and_goes_out_as_a_gif() {
+    use rusttalk_core::client::decode_banner_picture;
+    use sha2::{Digest, Sha256};
+    let dir = std::env::var("RUSTTALK_BANNER_PICTURE_SCREENSHOTS").ok();
+    let shots: &[(&str, bool, Vec2)] = match dir {
+        Some(_) => &[
+            ("desktop-1100x700-dark", true, Vec2::new(1100.0, 700.0)),
+            ("desktop-1100x700-light", false, Vec2::new(1100.0, 700.0)),
+            ("phone-390x844-dark", true, Vec2::new(390.0, 844.0)),
+            ("phone-390x844-light", false, Vec2::new(390.0, 844.0)),
+        ],
+        None => &[("desktop-1100x700-dark", true, Vec2::new(1100.0, 700.0))],
+    };
+    for &(tag, dark, size) in shots {
+        let mut h = demo_window(size, dark);
+        h.run_steps(3);
+        let (sent, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        for server in &mut home_mut(&mut h).servers {
+            server.dir.banner_pictures = true;
+            server.commands = sent.clone();
+        }
+        let mut uploads = || {
+            (std::iter::from_fn(|| commands.try_recv().ok()))
+                .filter_map(|c| match c {
+                    Command::SetBannerPicture(bytes) => Some(bytes.map(|b| b.to_vec())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let open_editor = |h: &mut Harness<'static, Option<Screen>>| {
+            home_mut(h).settings = Some(Tab::Profile);
+            h.run_steps(4);
+            let edit = || {
+                egui_kittest::kittest::by()
+                    .role(egui::Role::Button)
+                    .label(t!("settings.banner_edit"))
+            };
+            if h.query(edit()).is_none() {
+                h.query_all_by_label(t!("settings.my_account"))
+                    .next()
+                    .expect("My account")
+                    .click();
+                h.run_steps(4);
+            }
+            h.get(edit()).scroll_to_me();
+            h.run_steps(3);
+            h.get(edit()).click();
+            h.run_steps(4);
+        };
+        let frames = banner_animation();
+        open_editor(&mut h);
+        let first = frames[0].buffer().clone();
+        crate::home::banner_editor::picked(home_mut(&mut h), first.clone(), frames.clone());
+        h.run_steps(4);
+        if let Some(dir) = &dir {
+            std::fs::create_dir_all(dir).unwrap();
+            let file = format!("{dir}/{tag}-editor-animated.png");
+            h.render().unwrap().save(file).unwrap();
+        }
+        h.get_by_label(t!("banner.save")).click();
+        h.run_steps(1);
+        // The demo's settings sync drops every server: keep them out of its way while
+        // the picture still encodes, as the real app keeps them.
+        let home = home_mut(&mut h);
+        let kept = std::mem::take(&mut home.servers);
+        let view = std::mem::replace(&mut home.view, View::Direct(None));
+        h.run_steps(3);
+        let home = home_mut(&mut h);
+        assert!(home.banner_encoding.is_some(), "still encoding");
+        (home.servers, home.view) = (kept, view);
+        let mut file = None;
+        for _ in 0..1500 {
+            file = uploads().into_iter().flatten().next();
+            if file.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            h.run_steps(1);
+        }
+        let file = file.expect("the animated picture goes to the servers");
+        assert_eq!(image::guess_format(&file).unwrap(), image::ImageFormat::Gif);
+        let decoded = decode_banner_picture(&file).unwrap();
+        assert!(decoded.len() > 1);
+        let (width, height) = decoded[0].buffer().dimensions();
+        assert_eq!(width, 4 * height);
+        let digest: [u8; 32] = Sha256::digest(&file).into();
+        assert_eq!(
+            home_mut(&mut h).voice.audio.settings().banner.picture,
+            Some(digest)
+        );
+        assert_eq!(
+            home_mut(&mut h).my_banner_picture().map(|p| p.key),
+            Some(digest)
+        );
+
+        // Save another, Remove at once: the one still encoding never comes back.
+        open_editor(&mut h);
+        crate::home::banner_editor::picked(home_mut(&mut h), first, frames);
+        h.run_steps(2);
+        h.get_by_label(t!("banner.save")).click();
+        h.run_steps(1);
+        open_editor(&mut h);
+        h.get_by_label(t!("banner.remove_picture")).click();
+        h.run_steps(4);
+        h.get_by_label(t!("banner.save")).click();
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            h.run_steps(1);
+        }
+        assert!(home_mut(&mut h).banner_encoding.is_none());
+        assert!(uploads().iter().all(Option::is_none));
+        assert_eq!(home_mut(&mut h).voice.audio.settings().banner.picture, None);
+        assert!(home_mut(&mut h).my_banner_picture().is_none());
     }
 }
