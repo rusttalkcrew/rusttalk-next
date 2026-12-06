@@ -40,7 +40,7 @@ pub fn preview(ui: &mut Ui, banner: &Banner, height: f32) {
 
 fn style_label(style: Style) -> &'static str {
     match style {
-        Style::Waves => t!("banner.waves"),
+        Style::Waves | Style::Unknown => t!("banner.waves"),
         Style::Rings => t!("banner.rings"),
         Style::Stars => t!("banner.stars"),
         Style::Pixels => t!("banner.pixels"),

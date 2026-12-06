@@ -526,6 +526,8 @@ pub enum Update {
     StreamAudio(Vec<App>),
     /// This device's screen share went live (`true`), or stopped or never started.
     Sharing(bool),
+    /// A switch of the shared screen worked (`true`) or kept the old one.
+    ScreenSwitched(bool),
     /// This device's camera stopped publishing or never started.
     CameraStopped,
     /// Remote control in the call changed.
