@@ -1013,9 +1013,15 @@ impl Home {
             if let Some(banner) = settings.reported_banner(&server.address, mine.banner, stored) {
                 server.send(Command::SetBanner(banner));
             }
+            // Waiting to upload mine, it has to see what this server shows (#825).
+            if let Some(Some(_)) =
+                (settings.profile_pending.banner_picture).get(server.address.as_str())
+            {
+                server.banner_picture(mine);
+            }
             let shown = match &mine.banner_picture {
                 BannerPicture::None => crate::profile::ShownPicture::None,
-                BannerPicture::Loading => crate::profile::ShownPicture::Loading,
+                BannerPicture::Loading(_) => crate::profile::ShownPicture::Loading,
                 BannerPicture::Shown(picture) => crate::profile::ShownPicture::Picture(picture.key),
             };
             let stored = server.dir.banner_pictures;
@@ -1120,11 +1126,17 @@ impl Home {
     fn own_banner_picture(&self, digest: [u8; 32]) -> Option<Picture> {
         let chosen = (self.banner_picture.iter()).find(|picture| picture.key == digest);
         chosen.cloned().or_else(|| {
-            (self.servers.iter())
-                .filter_map(|server| server.member(&server.dir.me))
-                .filter_map(|me| me.banner_picture.shown())
+            let mine = (self.servers.iter())
+                .filter_map(|server| Some((server, server.member(&server.dir.me)?)));
+            let found = (mine.clone())
+                .filter_map(|(_, me)| me.banner_picture.shown())
                 .find(|picture| picture.key == digest)
-                .cloned()
+                .cloned();
+            if found.is_none() {
+                // Not loaded anywhere yet: each server that lists one loads it (#825).
+                mine.for_each(|(server, me)| _ = server.banner_picture(me));
+            }
+            found
         })
     }
 
@@ -1800,6 +1812,10 @@ impl Home {
                     }
                 }
                 let online = status == Status::Online;
+                if server.status != status {
+                    // A banner asked for while offline was dropped: shown again, it asks again.
+                    server.banners_asked.get_mut().clear();
+                }
                 server.status = status;
                 self.load_dms(index);
                 if online {
@@ -5202,6 +5218,7 @@ pub(crate) fn new_server(
         names: HashMap::new(),
         commands,
         view_as: None,
+        banners_asked: Default::default(),
     }
 }
 

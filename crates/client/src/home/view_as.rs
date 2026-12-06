@@ -155,6 +155,7 @@ pub fn allowed(command: &Command) -> bool {
             | Save(..)
             | SharedFiles(_)
             | LoadGuestbook(_)
+            | LoadBannerPicture(_)
             | SetStatus(_)
             | SetHideOffline(_)
             | SyncVoiceStatus
