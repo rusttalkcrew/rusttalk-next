@@ -878,7 +878,7 @@ fn share_dialog_picks_from_pictures() {
     use crate::call::{Sharing, share_picker};
     use crate::screen::{Kind, Target};
     // Made-up entries, so the test runs everywhere and never shows this computer's windows.
-    let targets: Vec<_> = [
+    let mut targets: Vec<_> = [
         ("Screen 1", Kind::Monitor),
         ("Screen 2", Kind::Monitor),
         ("Notes", Kind::Window),
@@ -888,6 +888,9 @@ fn share_dialog_picks_from_pictures() {
     .into_iter()
     .map(|(name, kind)| Target::for_tests(name, kind))
     .collect();
+    targets.push(Target::device(rusttalk_core::camera::CameraDevice::named(
+        "Capture card",
+    )));
     let data = tempfile::tempdir().unwrap();
     for dark in [true, false] {
         for size in [Vec2::new(390.0, 844.0), Vec2::new(1100.0, 700.0)] {
@@ -923,6 +926,12 @@ fn share_dialog_picks_from_pictures() {
                     .accesskit_node()
                     .is_disabled()
             );
+            h.get_by_label(&format!("📷  {}", t!("call.devices")))
+                .click();
+            h.run_steps(2);
+            let card = h.query_by_role_and_label(egui::Role::RadioButton, "Capture card");
+            assert!(card.is_some());
+            capture(&mut h, size, dark, "share-picker-devices");
             h.get_by_label(&format!("🗗  {}", t!("call.windows")))
                 .click();
             h.run_steps(2);

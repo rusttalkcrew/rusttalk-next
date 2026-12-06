@@ -2289,6 +2289,7 @@ impl Home {
             Update::Phone(generation, event) => {
                 call::phone::update(&mut self.voice.phone, generation, event)
             }
+            Update::ScreenSwitched(worked) => call::screen_switched(&mut self.voice, worked),
             Update::Sharing(on) => {
                 // A late result after Stop or leaving doesn't turn the chip back on.
                 if self.voice.sharing != call::Sharing::Off || !on {
@@ -7941,107 +7942,122 @@ fn message(
         .sense(Sense::CLICK);
     let mut trigger = None;
     let mut media = Vec::new();
+    // A message for me is a padded card; the chat has no margin to grow it into.
+    let padding = if pinged {
+        Margin::same(ui::SPACE_S as i8)
+    } else {
+        Margin::ZERO
+    };
+    // The card's padding is inside the sensing row, so a long press there opens the menu.
     let row = ui.scope_builder(builder, |ui| {
-        ui.spacing_mut().item_spacing.y = ui::SPACE_XS;
-        // Above the avatar, as in Discord, so the avatar lines up with the name.
-        if let Some(reply) = msg.reply_to
-            && reply_line(ui, chat, msg, reply, dir, channel)
-        {
-            invite = Some(Pick::JumpToReply(reply, msg.quoted_author));
-        }
-        ui.horizontal_top(|ui| {
-            if start {
-                let avatar = face(ui, dir, &msg.person, &name, MESSAGE_AVATAR, false);
-                if profile.is_some() {
-                    let button = avatar.interact(Sense::click());
-                    trigger = Some(person::profile_trigger(ui, button, &name));
-                }
-            } else {
-                ui.add_space(MESSAGE_AVATAR + ui.spacing().item_spacing.x);
+        Frame::NONE.inner_margin(padding).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = ui::SPACE_XS;
+            // Above the avatar, as in Discord, so the avatar lines up with the name.
+            if let Some(reply) = msg.reply_to
+                && reply_line(ui, chat, msg, reply, dir, channel)
+            {
+                invite = Some(Pick::JumpToReply(reply, msg.quoted_author));
             }
-            ui.add_space(ui::SPACE_XS);
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width());
-                if start || msg.backfilled {
-                    // At the avatar's top edge, the text right below.
-                    ui::text_row(ui, false, |ui| {
-                        if start {
-                            if let Some(avatar) = trigger.take() {
-                                trigger = Some(avatar.union(person::profile_name(ui, &name)));
-                            } else {
-                                ui.label(ui::bold(&name));
+            ui.horizontal_top(|ui| {
+                if start {
+                    let avatar = face(ui, dir, &msg.person, &name, MESSAGE_AVATAR, false);
+                    if profile.is_some() {
+                        let button = avatar.interact(Sense::click());
+                        trigger = Some(person::profile_trigger(ui, button, &name));
+                    }
+                } else {
+                    ui.add_space(MESSAGE_AVATAR + ui.spacing().item_spacing.x);
+                }
+                ui.add_space(ui::SPACE_XS);
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    if start || msg.backfilled {
+                        // At the avatar's top edge, the text right below.
+                        ui::text_row(ui, false, |ui| {
+                            if start {
+                                if let Some(avatar) = trigger.take() {
+                                    trigger = Some(avatar.union(person::profile_name(ui, &name)));
+                                } else {
+                                    ui.label(ui::bold(&name));
+                                }
+                            }
+                            message_time(ui, msg);
+                            if pinged {
+                                ui.label(ui::mention_label(ui, t!("home.mentions_you")));
+                            }
+                        });
+                    }
+                    match &msg.body {
+                        Body::Text(name) if msg.sticker.is_some() => {
+                            sticker(ui, dir, msg.sticker.as_ref(), name);
+                        }
+                        Body::Poll(question, poll) => {
+                            let tally = chat.tally(msg).unwrap_or_default();
+                            if let Some(choices) =
+                                polls::card(ui, question, poll, &tally, &me, names, None)
+                            {
+                                invite = Some(Pick::Poll(PollPart::Vote {
+                                    poll: msg.id,
+                                    sent: polls::now_ms(),
+                                    choices,
+                                }));
                             }
                         }
-                        message_time(ui, msg);
-                    });
-                }
-                match &msg.body {
-                    Body::Text(name) if msg.sticker.is_some() => {
-                        sticker(ui, dir, msg.sticker.as_ref(), name);
-                    }
-                    Body::Poll(question, poll) => {
-                        let tally = chat.tally(msg).unwrap_or_default();
-                        if let Some(choices) =
-                            polls::card(ui, question, poll, &tally, &me, names, None)
-                        {
-                            invite = Some(Pick::Poll(PollPart::Vote {
-                                poll: msg.id,
-                                sent: polls::now_ms(),
-                                choices,
-                            }));
-                        }
-                    }
-                    Body::Text(text) => {
-                        // Another server's sticker is its picture alone, drawn with the files.
-                        let sticker = crate::sticker_files::sticker_of(&msg.files, text);
-                        if !text.is_empty() && sticker.is_none() {
-                            ui.vertical(|ui| {
-                                let jumbo = emoji::jumbo(text)
-                                    && msg.files.is_empty()
-                                    && msg.live.is_none();
-                                // An edit on its way is dimmed, as a message sending is.
-                                ui.scope(|ui| {
+                        Body::Text(text) => {
+                            // Another server's sticker is its picture alone, drawn with the files.
+                            let sticker = crate::sticker_files::sticker_of(&msg.files, text);
+                            if !text.is_empty() && sticker.is_none() {
+                                ui.vertical(|ui| {
+                                    let jumbo = emoji::jumbo(text)
+                                        && msg.files.is_empty()
+                                        && msg.live.is_none();
+                                    // An edit on its way is dimmed, as a message sending is.
+                                    ui.scope(|ui| {
+                                        if sending {
+                                            ui.multiply_opacity(0.6);
+                                        }
+                                        mention.doc.show(
+                                            ui,
+                                            dir,
+                                            &mention,
+                                            jumbo,
+                                            sending
+                                                || chat.edited.contains_key(&(msg.person, msg.id)),
+                                        );
+                                    });
                                     if sending {
-                                        ui.multiply_opacity(0.6);
+                                        ui.label(ui::caption(t!("home.sending")));
                                     }
-                                    mention.doc.show(
-                                        ui,
-                                        dir,
-                                        &mention,
-                                        jumbo,
-                                        sending || chat.edited.contains_key(&(msg.person, msg.id)),
-                                    );
+                                    for link in mention.doc.invites() {
+                                        if invite_card(ui, embeds.servers, link) {
+                                            invite = Some(Pick::Invite(link.clone()));
+                                        }
+                                    }
+                                    for (provider, key) in previews::supported(mention.doc.links())
+                                    {
+                                        if let Some(pick) = link_preview(ui, embeds, provider, &key)
+                                        {
+                                            invite = Some(pick);
+                                        }
+                                    }
                                 });
-                                if sending {
-                                    ui.label(ui::caption(t!("home.sending")));
-                                }
-                                for link in mention.doc.invites() {
-                                    if invite_card(ui, embeds.servers, link) {
-                                        invite = Some(Pick::Invite(link.clone()));
-                                    }
-                                }
-                                for (provider, key) in previews::supported(mention.doc.links()) {
-                                    if let Some(pick) = link_preview(ui, embeds, provider, &key) {
-                                        invite = Some(pick);
-                                    }
-                                }
-                            });
+                            }
+                            media = attachments(ui);
                         }
-                        media = attachments(ui);
+                        _ => {
+                            ui.label(
+                                RichText::new(t!("home.message_unreadable"))
+                                    .italics()
+                                    .weak(),
+                            );
+                        }
                     }
-                    _ => {
-                        ui.label(
-                            RichText::new(t!("home.message_unreadable"))
-                                .italics()
-                                .weak(),
-                        );
+                    if matches!(msg.body, Body::Text(_) | Body::Poll(..))
+                        && let Some(chosen) = reaction_chips(ui, chat, msg, dir)
+                    {
+                        invite = Some(chosen);
                     }
-                }
-                if matches!(msg.body, Body::Text(_) | Body::Poll(..))
-                    && let Some(chosen) = reaction_chips(ui, chat, msg, dir)
-                {
-                    invite = Some(chosen);
-                }
+                });
             });
         });
     });
@@ -8181,12 +8197,13 @@ fn message(
     let menu_open =
         ui::menu_open(&anchor) || media.iter().any(|shown| ui::menu_open(&shown.response));
     let lit = hovered || menu_open;
+    let fill_rect = if pinged { rect } else { rect.expand(2.0) };
     if pinged {
-        ui::mention_highlight(ui, background, rect.expand(2.0), lit);
+        ui::mention_highlight(ui, background, rect, lit);
     } else if lit {
         ui.painter().set(
             background,
-            Shape::rect_filled(rect.expand(2.0), ui::RADIUS_S, ui::colors(ui).hover_soft),
+            Shape::rect_filled(fill_rect, ui::RADIUS_S, ui::colors(ui).hover_soft),
         );
     }
     // Jumped to from a reply: an accent fill that fades out.
@@ -8198,7 +8215,7 @@ fn message(
             let fill = surface.lerp_to_gamma(ui::accent(ui).base, 0.3 * left.min(1.0) as f32);
             ui.painter().set(
                 background,
-                Shape::rect_filled(rect.expand(2.0), ui::RADIUS_S, fill),
+                Shape::rect_filled(fill_rect, ui::RADIUS_S, fill),
             );
             ui.ctx().request_repaint();
         }
@@ -9400,6 +9417,7 @@ mod tests {
     mod lockdown;
     mod long_chat;
     mod member_list;
+    mod mention_card;
     mod menus;
     mod message_history;
     mod message_requests;

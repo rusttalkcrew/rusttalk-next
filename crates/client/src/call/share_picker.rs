@@ -48,6 +48,7 @@ enum Tab {
     #[default]
     Windows,
     Screens,
+    Devices,
 }
 
 impl Tab {
@@ -55,6 +56,7 @@ impl Tab {
         match self {
             Self::Windows => Kind::Window,
             Self::Screens => Kind::Monitor,
+            Self::Devices => Kind::Device,
         }
     }
 }
@@ -123,10 +125,32 @@ pub(super) fn list(ctx: &egui::Context, voice: &mut Voice) {
     *audio::lock(&voice.targets) = Listing::Loading;
     let (targets, thumbs, ctx) = (voice.targets.clone(), picker.thumbs.clone(), ctx.clone());
     thread::spawn(move || {
-        let found = screen::targets();
-        if let Err(error) = &found {
+        let screens = screen::targets();
+        if let Err(error) = &screens {
             tracing::warn!(error = %format_args!("{error:#}"), "listing screens failed");
         }
+        // Cameras and capture cards, where the system lists screens itself (not the
+        // Linux picker). Listed apart from screens, so a denied screen recording on
+        // macOS still leaves the cameras. Tests never open real devices.
+        let portal = screens
+            .as_ref()
+            .is_ok_and(|found| found.iter().any(|t| t.kind == Kind::Portal));
+        let devices = if cfg!(not(test)) && !portal {
+            screen::devices().unwrap_or_else(|error| {
+                tracing::debug!(%error, "no devices to share");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        let found = match screens {
+            Ok(mut found) => {
+                found.extend(devices);
+                Ok(found)
+            }
+            Err(_) if !devices.is_empty() => Ok(devices),
+            Err(error) => Err(error),
+        };
         let sources = found.as_ref().ok().cloned();
         let found = found.map_or(Listing::Failed, Listing::Found);
         let current = keep_if_current(&targets, &thumbs, listing, found);
@@ -172,7 +196,8 @@ fn make_thumbs(sources: &[Target], thumbs: &Mutex<Thumbs>, listing: u64, ctx: &e
         if audio::lock(thumbs).listing != listing || start.elapsed() > THUMB_BUDGET {
             return;
         }
-        if source.kind == Kind::Portal {
+        // Opening a device lights it up and takes long: it keeps its icon.
+        if matches!(source.kind, Kind::Portal | Kind::Device) {
             continue;
         }
         let Ok(picture) = screen::thumbnail(source, THUMB_WIDTH) else {
@@ -381,10 +406,12 @@ fn summary(ui: &mut Ui, options: &Options, sound: &[share::App]) {
 fn grid(ui: &mut Ui, voice: &mut Voice, found: &[Target]) -> Option<Target> {
     let windows_label = format!("🗗  {}", t!("call.windows"));
     let screens_label = format!("🖥  {}", t!("call.screens"));
+    let devices_label = format!("📷  {}", t!("call.devices"));
     let picker = &mut voice.picker;
     let choices = [
         (Tab::Windows, windows_label.as_str(), ""),
         (Tab::Screens, screens_label.as_str(), ""),
+        (Tab::Devices, devices_label.as_str(), ""),
     ];
     let windows = found.iter().any(|t| t.kind == Kind::Window);
     // Without windows to show (some systems list none), start on the screens.
@@ -469,6 +496,7 @@ fn tile_ui(
     painter.rect_filled(frame, radius, c.field);
     let icon = match target.kind {
         Kind::Monitor => "🖥",
+        Kind::Device => "📷",
         Kind::Window | Kind::Portal => "🗗",
     };
     match texture {
