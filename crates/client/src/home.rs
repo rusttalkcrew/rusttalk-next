@@ -7947,8 +7947,9 @@ fn message(
     } else {
         Margin::ZERO
     };
-    let card = Frame::NONE.inner_margin(padding).show(ui, |ui| {
-        ui.scope_builder(builder, |ui| {
+    // The card's padding is inside the sensing row, so a long press there opens the menu.
+    let row = ui.scope_builder(builder, |ui| {
+        Frame::NONE.inner_margin(padding).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = ui::SPACE_XS;
             // Above the avatar, as in Discord, so the avatar lines up with the name.
             if let Some(reply) = msg.reply_to
@@ -8057,10 +8058,9 @@ fn message(
                     }
                 });
             });
-        })
+        });
     });
-    let row = card.inner;
-    let rect = card.response.rect;
+    let rect = row.response.rect;
     let mine = msg.person == me;
     let text = match &msg.body {
         Body::Text(text) => Some(text.as_str()),

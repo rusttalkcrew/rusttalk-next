@@ -109,6 +109,29 @@ fn a_mention_is_a_padded_card_with_a_label() {
 }
 
 #[test]
+fn the_card_padding_opens_the_message_menu() {
+    let mut h = harness(true, Vec2::new(1100., 700.));
+    // Just left of the avatar, inside the card's padding.
+    let pinged = avatar(&h, "StarDebris");
+    // The card's left edge, past egui's touch slack around the row inside it.
+    let plain = avatar(&h, "Ann");
+    let pos = egui::pos2(plain.left() + 1.0, pinged.center().y);
+    h.event(egui::Event::PointerMoved(pos));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label(t!("home.copy_message_id")).is_some());
+}
+
+#[test]
 fn mention_card_screenshots() {
     let Ok(dir) = std::env::var("RUSTTALK_MENTION_SCREENSHOTS") else {
         return;
