@@ -98,11 +98,11 @@ pub fn list_sources() -> Result<Vec<ScreenSource>> {
         } else {
             format!("Display {}", i + 1)
         };
-        sources.push(ScreenSource {
-            name: format!("{name} ({width}×{height})"),
-            kind: ScreenSourceKind::Monitor,
-            target: Target::Display(id),
-        });
+        sources.push(ScreenSource::screen(
+            format!("{name} ({width}×{height})"),
+            ScreenSourceKind::Monitor,
+            Target::Display(id),
+        ));
     }
     let own = std::process::id() as i32;
     for window in unsafe { content.windows() }.iter() {
@@ -131,11 +131,11 @@ pub fn list_sources() -> Result<Vec<ScreenSource>> {
         } else {
             format!("{app}: {title}")
         };
-        sources.push(ScreenSource {
+        sources.push(ScreenSource::screen(
             name,
-            kind: ScreenSourceKind::Window,
-            target: Target::Window(unsafe { window.windowID() }),
-        });
+            ScreenSourceKind::Window,
+            Target::Window(unsafe { window.windowID() }),
+        ));
     }
     Ok(sources)
 }
@@ -158,7 +158,7 @@ pub fn focused_window() -> Result<Option<ScreenSource>> {
             .and_then(|number| number.as_i64());
         if let Some(source) = id.and_then(|id| {
             let target = Target::Window(u32::try_from(id).ok()?);
-            sources.iter().find(|source| source.target == target)
+            sources.iter().find(|source| source.target == Some(target))
         }) {
             return Ok(Some(source.clone()));
         }
@@ -283,9 +283,9 @@ pub async fn open(
     options: ScreenOptions,
     _: &mut Option<String>,
 ) -> Result<(String, watch::Receiver<Option<BgraFrame>>, Backend)> {
+    let target = source.target.context("no screen to capture")?;
     let (output, frames) = watch::channel(None);
-    let backend =
-        tokio::task::spawn_blocking(move || start(source.target, options, output)).await??;
+    let backend = tokio::task::spawn_blocking(move || start(target, options, output)).await??;
     Ok((source.name, frames, backend))
 }
 

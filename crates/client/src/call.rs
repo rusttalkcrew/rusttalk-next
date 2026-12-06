@@ -100,6 +100,9 @@ pub struct Voice {
     changing_screen: bool,
     /// What our screen share shows and how, to start it again with other options.
     pub(crate) shared_screen: Option<(Target, Options)>,
+    /// What a switch in progress will show and its control choice, kept apart until the
+    /// switch works: a failed one keeps sharing the old screen.
+    switching_to: Option<(Target, bool)>,
     /// Screens and windows to pick from (Windows), filled by a listing thread.
     targets: Arc<Mutex<Listing<Target>>>,
     /// The share dialog's open tab and pictures.
@@ -285,6 +288,7 @@ impl Voice {
             share_screen: None,
             changing_screen: false,
             shared_screen: None,
+            switching_to: None,
             targets: Arc::new(Mutex::new(Listing::Loading)),
             picker: share_picker::Picker::default(),
             watching: None,
@@ -341,6 +345,7 @@ impl Voice {
         self.sharing = Sharing::Off;
         share_picker::close(self);
         self.shared_screen = None;
+        self.switching_to = None;
         self.watching = None;
         self.stop_preview();
         self.camera.reset();
@@ -1309,20 +1314,30 @@ fn remember_screen_options(s: &mut Settings, options: Options) {
     s.screen_cursor = options.cursor;
 }
 
-/// Note a share starting (`started`) or switching to `target`; a switch keeps the
-/// quality, frame rate and cursor.
+/// Note a share starting (`started`) or switching to `target`. A switch counts once
+/// `screen_switched` says it worked, and keeps the quality, frame rate and cursor.
 pub(crate) fn note_shared_screen(
     voice: &mut Voice,
     target: &Target,
     options: Options,
     started: bool,
 ) {
-    match &mut voice.shared_screen {
-        Some((shown, kept)) if !started => {
-            *shown = target.clone();
-            kept.remote_control = options.remote_control;
-        }
-        _ => voice.shared_screen = Some((target.clone(), options)),
+    if started || voice.shared_screen.is_none() {
+        voice.shared_screen = Some((target.clone(), options));
+        voice.switching_to = None;
+    } else {
+        voice.switching_to = Some((target.clone(), options.remote_control));
+    }
+}
+
+/// The switch noted by `note_shared_screen` worked (`true`) or not.
+pub(crate) fn screen_switched(voice: &mut Voice, worked: bool) {
+    let Some((target, remote_control)) = voice.switching_to.take() else {
+        return;
+    };
+    if worked && let Some((shown, kept)) = &mut voice.shared_screen {
+        *shown = target;
+        kept.remote_control = remote_control;
     }
 }
 

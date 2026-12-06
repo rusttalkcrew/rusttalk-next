@@ -157,6 +157,10 @@ pub struct LocalTime {
     pub shown: bool,
     /// A fixed offset in minutes; `None` follows this device.
     pub fixed: Option<i16>,
+    /// The offset last published while following a device. Only the device that
+    /// published it writes it, so every device queues the same value (#810).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub followed: Option<i16>,
 }
 
 impl LocalTime {
@@ -167,6 +171,13 @@ impl LocalTime {
             .filter(|fixed| valid_offset(*fixed))
             .unwrap_or(device);
         (self.shown && valid_offset(offset)).then_some(offset)
+    }
+
+    /// What servers should show now: the offset whichever device published last, or
+    /// `device` while none did.
+    pub fn current(self, device: i16) -> Option<i16> {
+        let followed = self.followed.filter(|offset| valid_offset(*offset));
+        self.published(followed.unwrap_or(device))
     }
 
     /// Whether a device now at `device`, which last published at `last`, should publish
@@ -250,6 +261,9 @@ impl Settings {
         servers: impl Iterator<Item = &'a Url>,
     ) -> Option<i16> {
         self.local_time = local_time;
+        if local_time.shown && local_time.fixed.is_none() {
+            self.local_time.followed = Some(device);
+        }
         let offset = local_time.published(device);
         for server in servers {
             (self.profile_pending.local_time).insert(server.to_string(), offset);
@@ -321,10 +335,10 @@ impl Settings {
         if !self.custom_status.text.is_empty() {
             (self.profile_pending.status).insert(server.to_string(), self.custom_status.clone());
         }
-        if let Some(offset) = self.local_time.published(device_offset()) {
+        if let Some(offset) = self.local_time.current(device_offset()) {
             (self.profile_pending.local_time).insert(server.to_string(), Some(offset));
         }
-        if let Some(banner) = self.banner.published() {
+        if let Some(banner) = self.banner.published().filter(|_| self.banner.sendable()) {
             (self.profile_pending.banner).insert(server.to_string(), Some(banner));
         }
         if sendable(self.guestbook_mode) && self.guestbook_mode != Default::default() {
@@ -357,12 +371,16 @@ impl Settings {
         for status in pending.status.values_mut() {
             status.clone_from(&self.custom_status);
         }
-        let offset = self.local_time.published(device_offset());
+        let offset = self.local_time.current(device_offset());
         for value in pending.local_time.values_mut() {
             *value = offset;
         }
-        for value in pending.banner.values_mut() {
-            *value = self.banner.published();
+        if self.banner.sendable() {
+            for value in pending.banner.values_mut() {
+                *value = self.banner.published();
+            }
+        } else {
+            pending.banner.clear();
         }
         if sendable(self.guestbook_mode) {
             for value in pending.guestbook_mode.values_mut() {
@@ -714,7 +732,7 @@ mod tests {
         let mut me = Settings::default();
         let on = LocalTime {
             shown: true,
-            fixed: None,
+            ..LocalTime::default()
         };
         assert_eq!(
             me.set_local_time(on, 60, [&a, &b, &old].into_iter()),
@@ -744,7 +762,7 @@ mod tests {
     fn only_this_devices_own_move_publishes_its_local_time() {
         let auto = LocalTime {
             shown: true,
-            fixed: None,
+            ..LocalTime::default()
         };
         // Berlin turned it on, then the clocks went forward: publish.
         assert!(auto.moved(Some(60), 120));
@@ -765,6 +783,43 @@ mod tests {
         let synced = crate::device_sync::synced(&me);
         let adopted = crate::device_sync::adopt(&Settings::default(), &synced);
         assert_eq!(adopted.local_time_device, None);
+    }
+
+    #[test]
+    fn queued_local_time_is_the_last_published_offset_on_every_device() {
+        let (a, b) = (server(1), server(2));
+        let auto = LocalTime {
+            shown: true,
+            ..LocalTime::default()
+        };
+        // The desktop in Berlin queued +60 for a server that is down.
+        let mut desktop = Settings::default();
+        desktop.set_local_time(auto, 60, [&a].into_iter());
+        // The phone in Tokyo publishes +540 while it is still down.
+        let mut phone =
+            crate::device_sync::adopt(&Settings::default(), &crate::device_sync::synced(&desktop));
+        phone.set_local_time(auto, 540, [&a].into_iter());
+        assert_eq!(phone.local_time.followed, Some(540));
+        // The desktop takes the sync: both now queue +540, so they stop overwriting each other.
+        let mut desktop = crate::device_sync::adopt(&desktop, &crate::device_sync::synced(&phone));
+        desktop.adopt_pending();
+        assert_eq!(desktop.profile_pending.local_time[a.as_str()], Some(540));
+        // And the phone, synced back, keeps its own value.
+        let mut phone = crate::device_sync::adopt(&phone, &crate::device_sync::synced(&desktop));
+        phone.adopt_pending();
+        assert_eq!(phone.profile_pending.local_time[a.as_str()], Some(540));
+        // A server joined from the desktop gets the phone's offset too.
+        desktop.joined(&b, "Ann");
+        assert_eq!(desktop.profile_pending.local_time[b.as_str()], Some(540));
+        // A fixed offset wins, and a bad synced value falls back to this device.
+        desktop.local_time.fixed = Some(-300);
+        assert_eq!(desktop.local_time.current(60), Some(-300));
+        desktop.local_time.fixed = None;
+        desktop.local_time.followed = Some(13);
+        assert_eq!(desktop.local_time.current(60), Some(60));
+        // Settings from before this field still read, following this device.
+        let old: LocalTime = serde_json::from_str(r#"{"shown":true,"fixed":null}"#).unwrap();
+        assert_eq!(old.current(60), Some(60));
     }
 
     #[test]
@@ -805,6 +860,22 @@ mod tests {
         adopted.adopt_pending();
         assert!(!adopted.banner.chosen);
         assert_eq!(adopted.profile_pending.banner[b.as_str()], None);
+        // A style from a newer device: the rest of the settings still sync, and
+        // nothing is sent, so the newer device's choice stands (#811).
+        let mut other = me.clone();
+        other.bio = "Hi".into();
+        let mut synced = crate::device_sync::synced(&other);
+        synced.insert(
+            "banner".into(),
+            serde_json::json!({"chosen": true, "banner": {"style": "spirals"}}),
+        );
+        let mut adopted = crate::device_sync::adopt(&me, &synced);
+        assert_eq!(adopted.bio, "Hi");
+        assert_eq!(adopted.banner.banner.style, Style::Unknown);
+        adopted.adopt_pending();
+        assert!(adopted.profile_pending.banner.is_empty());
+        adopted.joined(&server(4), "Ann");
+        assert!(adopted.profile_pending.banner.is_empty());
     }
 
     #[test]

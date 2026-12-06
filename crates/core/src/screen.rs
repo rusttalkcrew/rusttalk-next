@@ -75,37 +75,82 @@ pub enum ScreenSourceKind {
     Portal,
     Monitor,
     Window,
+    /// A camera or capture card, shared like a screen.
+    Device,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScreenSource {
     pub name: String,
     pub kind: ScreenSourceKind,
+    /// The monitor or window; none for a device.
     #[cfg(any(windows, target_os = "macos"))]
-    target: platform::Target,
+    target: Option<platform::Target>,
+    device: Option<crate::camera::CameraDevice>,
 }
 
 impl ScreenSource {
-    /// A made-up entry for other crates' tests; capturing it fails.
+    /// Share a camera or capture card like a screen.
+    pub fn device(device: crate::camera::CameraDevice) -> Self {
+        Self {
+            name: device.name.clone(),
+            kind: ScreenSourceKind::Device,
+            #[cfg(any(windows, target_os = "macos"))]
+            target: None,
+            device: Some(device),
+        }
+    }
+
+    /// A monitor or window of this computer.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn screen(name: String, kind: ScreenSourceKind, target: platform::Target) -> Self {
+        Self {
+            name,
+            kind,
+            target: Some(target),
+            device: None,
+        }
+    }
+}
+
+/// Cameras and capture cards to share like a screen. Never part of `list_sources`,
+/// so the "share the window I'm using" shortcut can't pick one. Blocks briefly.
+pub fn list_devices() -> Result<Vec<ScreenSource>> {
+    // Asking for camera access here would hold the picker on macOS's prompt for up
+    // to two minutes; devices show up once the camera is allowed.
+    #[cfg(target_os = "macos")]
+    if !nokhwa::nokhwa_check() {
+        return Ok(Vec::new());
+    }
+    // The camera already on in this call can't be opened twice: leave it out.
+    Ok((crate::camera::list_cameras()?.into_iter())
+        .filter(|device| !device.in_use())
+        .map(ScreenSource::device)
+        .collect())
+}
+
+impl ScreenSource {
+    /// A made-up screen or window for other crates' tests; capturing it fails.
     #[doc(hidden)]
     pub fn for_tests(name: &str, kind: ScreenSourceKind) -> Self {
         Self {
             name: name.into(),
             kind,
             #[cfg(windows)]
-            target: match kind {
+            target: Some(match kind {
                 ScreenSourceKind::Monitor => platform::Target::Monitor(
                     windows_capture::monitor::Monitor::from_raw_hmonitor(std::ptr::null_mut()),
                 ),
                 _ => platform::Target::Window(windows_capture::window::Window::from_raw_hwnd(
                     std::ptr::null_mut(),
                 )),
-            },
+            }),
             #[cfg(target_os = "macos")]
-            target: match kind {
+            target: Some(match kind {
                 ScreenSourceKind::Monitor => platform::Target::Display(0),
                 _ => platform::Target::Window(0),
-            },
+            }),
+            device: None,
         }
     }
 }
@@ -180,10 +225,29 @@ pub struct NoAccess;
 #[error("screen picker cancelled")]
 pub struct Cancelled;
 
-struct BgraFrame {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
+/// A captured frame: BGRA from a screen, RGBA from a shared device.
+pub(crate) struct BgraFrame {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u8>,
+}
+
+/// What sends a share's frames: a screen capture or a shared device.
+trait Running: Send {
+    fn is_finished(&self) -> bool;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl Running for platform::Backend {
+    fn is_finished(&self) -> bool {
+        platform::Backend::is_finished(self)
+    }
+}
+
+impl Running for crate::camera::DeviceShare {
+    fn is_finished(&self) -> bool {
+        crate::camera::DeviceShare::is_finished(self)
+    }
 }
 
 /// A small RGBA picture of a screen or window, for the share picker.
@@ -290,7 +354,17 @@ pub fn bgra_to_i420(
     pixels: &[u8],
     max_height: Option<u32>,
 ) -> Result<I420Buffer> {
-    let mut frame = packed_to_i420(width, height, pixels, argb_to_i420)?;
+    packed_to_i420_capped(width, height, pixels, max_height, argb_to_i420)
+}
+
+fn packed_to_i420_capped(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    max_height: Option<u32>,
+    convert: PackedToI420,
+) -> Result<I420Buffer> {
+    let mut frame = packed_to_i420(width, height, pixels, convert)?;
     if let Some(cap) = max_height.filter(|cap| *cap < height) {
         ensure!(cap > 0, "invalid screen resolution cap");
         let scaled_width = (width * cap / height).max(1);
@@ -549,7 +623,7 @@ pub struct ScreenCapture {
     pub source: NativeVideoSource,
     task: JoinHandle<()>,
     #[cfg(windows)]
-    target: input::Target,
+    target: Option<input::Target>,
     #[cfg(target_os = "linux")]
     control: Option<hyprland::Control>,
     /// Present when the sharer allowed control requests for this share.
@@ -575,8 +649,10 @@ impl ScreenCapture {
                 .is_some_and(hyprland::Control::available);
         #[cfg(target_os = "macos")]
         return !self.is_finished() && self.control.as_ref().is_some_and(input::Control::usable);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        cfg!(windows)
+        #[cfg(windows)]
+        return self.target.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        false
     }
 
     pub fn set_control_active(&self, active: bool) {
@@ -600,7 +676,11 @@ impl ScreenCapture {
     pub fn inject(&self, event: &crate::control::Input) -> Result<()> {
         ensure!(event.valid(), "invalid remote input");
         #[cfg(windows)]
-        return input::inject(self.target, event, |x, y| self.point(x, y));
+        return input::inject(
+            self.target.context("a device share takes no control")?,
+            event,
+            |x, y| self.point(x, y),
+        );
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             ensure!(!self.is_finished(), "screen capture ended");
@@ -669,16 +749,34 @@ pub async fn start_into(
     {
         options.validate()?;
         #[cfg(windows)]
-        let target = input::Target::from(source.target);
+        let target = source.target.map(input::Target::from);
         #[cfg(target_os = "macos")]
-        let control = options
-            .remote_control
-            .then(|| input::Control::new(source.target));
-        #[cfg(not(target_os = "linux"))]
-        let (name, mut frames, backend) = platform::open(source, options, restore_token).await?;
+        let control = (source.target)
+            .filter(|_| options.remote_control)
+            .map(input::Control::new);
         #[cfg(target_os = "linux")]
-        let (name, mut frames, backend, control) =
-            platform::open(source, options, restore_token).await?;
+        let mut control = None;
+        // A camera or capture card sends its frames like a screen; nobody controls it.
+        let rgba = source.device.is_some();
+        let (name, mut frames, backend): (_, _, Box<dyn Running>) = match source.device.clone() {
+            Some(device) => {
+                let (name, frames, share) = crate::camera::share_as_screen(device, options)?;
+                (name, frames, Box::new(share))
+            }
+            None => {
+                #[cfg(not(target_os = "linux"))]
+                let (name, frames, backend) =
+                    platform::open(source, options, restore_token).await?;
+                #[cfg(target_os = "linux")]
+                let (name, frames, backend, opened) =
+                    platform::open(source, options, restore_token).await?;
+                #[cfg(target_os = "linux")]
+                {
+                    control = opened;
+                }
+                (name, frames, Box::new(backend))
+            }
+        };
         timeout(Duration::from_secs(8), frames.changed())
             .await
             .context("timed out waiting for the first screen frame")?
@@ -687,8 +785,16 @@ pub async fn start_into(
             let size = into.video_resolution();
             (size.width, size.height)
         });
+        // Devices send RGBA; libyuv calls it ABGR.
+        let order: PackedToI420 = if rgba { abgr_to_i420 } else { argb_to_i420 };
         let convert = move |frame: &BgraFrame| {
-            let frame = bgra_to_i420(frame.width, frame.height, &frame.pixels, options.max_height)?;
+            let frame = packed_to_i420_capped(
+                frame.width,
+                frame.height,
+                &frame.pixels,
+                options.max_height,
+                order,
+            )?;
             Ok::<_, anyhow::Error>(match canvas {
                 Some(canvas) => letterbox(frame, canvas),
                 None => frame,
