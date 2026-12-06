@@ -10,7 +10,10 @@ use eframe::egui::ColorImage;
 use reqwest::{Method, StatusCode};
 use rusttalk_core::{
     auth::{decode, encode},
-    client::{Catalog, Channel as WireChannel, FileClient, KeyClient, decode_profile_first_frame},
+    client::{
+        Catalog, Channel as WireChannel, FileClient, KeyClient, decode_banner_first_frame,
+        decode_banner_picture, decode_profile_first_frame,
+    },
     identity::fingerprint,
     keys::{MemberProfile, Metadata, Part},
     presence::{Presence, Status},
@@ -23,8 +26,9 @@ use rusttalk_core::client::voice::{DEFAULT_AUDIO_KBPS, MAX_AUDIO_KBPS};
 
 use super::{Ctx, State, Update, leave_voice, now, recent::Store};
 use crate::server::{
-    Body, Calendar, Category, Channel, CustomEmoji, Device, Directory, Dm, EmojiPack, Id, Member,
-    Msg, Perms, Picture, Role, SystemMessages, member_name, parse_role_display,
+    BannerPicture, Body, Calendar, Category, Channel, CustomEmoji, Device, Directory, Dm,
+    EmojiPack, Id, Member, Msg, Perms, Picture, Role, SystemMessages, member_name,
+    parse_role_display,
 };
 
 pub(super) async fn get(client: &KeyClient<'_>, path: &str) -> Result<Value> {
@@ -425,6 +429,7 @@ fn patch_profile(sources: &mut Sources, person: &str, profile: &MemberProfile, o
     set_newer_field(row, "status_ct", &profile.status_ct);
     set_newer_field(row, "local_time_ct", &profile.local_time_ct);
     set_newer_field(row, "banner_ct", &profile.banner_ct);
+    set_newer_field(row, "banner_picture_hash", &profile.banner_picture_hash);
     if let Some(guestbook) = profile.guestbook {
         row["guestbook"] = json!(guestbook);
     }
@@ -896,6 +901,11 @@ fn build(
                 .and_then(|clear| crate::profile::received_offset(&clear)),
             banner: bytes(Metadata::Banner, &person, row["banner_ct"].as_str())
                 .and_then(|clear| crate::banner::Banner::received(&clear)),
+            banner_picture: match banner_hash(row) {
+                None => BannerPicture::None,
+                Some(hash) => (picture(&person, Some(&hash)))
+                    .map_or(BannerPicture::Loading, BannerPicture::Shown),
+            },
             guestbook: serde_json::from_value(row["guestbook"].clone()).ok(),
             voice_muted: row["voice_muted"].as_bool().unwrap_or_default(),
             timeout_until: row["timeout_until"].as_i64(),
@@ -982,6 +992,8 @@ fn build(
             .any(|row| row.get("local_time_ct").is_some()),
         banners: (members.as_array().into_iter().flatten())
             .any(|row| row.get("banner_ct").is_some()),
+        banner_pictures: (members.as_array().into_iter().flatten())
+            .any(|row| row.get("banner_picture_hash").is_some()),
         me: *client.identity.certificate.person_id(),
         perms,
         categories,
@@ -1013,6 +1025,12 @@ pub(super) fn picture_key(owner: &Id, hash: &str) -> [u8; 32] {
         .into()
 }
 
+/// A member's banner picture hash as a [`picture_key`] hash, kept apart from their avatar
+/// so a server can't make one show as the other.
+fn banner_hash(row: &Value) -> Option<String> {
+    (row["banner_picture_hash"].as_str()).map(|hash| format!("banner-picture/{hash}"))
+}
+
 /// Decoded pictures by [`picture_key`].
 type Pictures = HashMap<[u8; 32], Picture>;
 
@@ -1038,11 +1056,23 @@ fn known_pictures(
     for row in members.as_array().into_iter().flatten() {
         if let (Some(id), Some(hash)) = (row["person_id"].as_str(), row["avatar_hash"].as_str()) {
             let path = format!("/v1/members/{id}/avatar");
+            let hash = hash.to_owned();
             wanted.push((Metadata::Avatar, decode::<32>(id)?, hash, path, "avatar_ct"));
+        }
+        if let (Some(id), Some(hash)) = (row["person_id"].as_str(), banner_hash(row)) {
+            let path = format!("/v1/members/{id}/banner-picture");
+            wanted.push((
+                Metadata::BannerPicture,
+                decode::<32>(id)?,
+                hash,
+                path,
+                "banner_picture_ct",
+            ));
         }
     }
     if let Some(hash) = space["icon_hash"].as_str() {
         let path = "/v1/space/icon".to_owned();
+        let hash = hash.to_owned();
         wanted.push((Metadata::ServerIcon, space_id, hash, path, "icon_ct"));
     }
     for row in emoji["items"].as_array().into_iter().flatten() {
@@ -1051,7 +1081,7 @@ fn known_pictures(
             wanted.push((
                 Metadata::EmojiImage,
                 decode::<32>(id)?,
-                hash,
+                hash.to_owned(),
                 path,
                 "image_ct",
             ));
@@ -1061,7 +1091,7 @@ fn known_pictures(
     let mut missing = Vec::new();
     let mut keys = HashSet::new();
     for (kind, id, hash, path, field) in wanted {
-        let key = picture_key(&id, hash);
+        let key = picture_key(&id, &hash);
         keys.insert(key);
         match last.get(&key) {
             Some(known) => {
@@ -1128,7 +1158,7 @@ async fn find_pictures(
     let (cached, missing) = tokio::task::spawn_blocking(move || {
         let mut cached = HashMap::new();
         missing.retain(|m| {
-            let found = store.picture(&m.key).and_then(|bytes| picture(&bytes));
+            let found = (store.picture(&m.key)).and_then(|bytes| decoded(m.kind, &bytes));
             found.map(|found| cached.insert(m.key, found)).is_none()
         });
         (cached, missing)
@@ -1170,7 +1200,7 @@ pub(super) fn open_pictures(
     let opened: Vec<_> = (fetched.into_iter())
         .filter_map(|(missing, ct)| {
             match client.decrypt_metadata(missing.kind, &missing.id, &ct) {
-                Ok(bytes) => Some((missing.key, bytes)),
+                Ok(bytes) => Some((missing.kind, missing.key, bytes)),
                 Err(error) => {
                     tracing::warn!(error = %format_args!("{error:#}"), "picture could not be decrypted");
                     None
@@ -1182,8 +1212,8 @@ pub(super) fn open_pictures(
         Ok(tokio::task::spawn_blocking(move || {
             let mut pictures = cached;
             let mut new = HashSet::new();
-            for (key, bytes) in opened {
-                if let Some(picture) = picture(&bytes) {
+            for (kind, key, bytes) in opened {
+                if let Some(picture) = decoded(kind, &bytes) {
                     pictures.insert(key, picture);
                     new.insert(key);
                 }
@@ -1247,6 +1277,31 @@ pub(crate) fn frame_image(frame: image::Frame) -> (ColorImage, u32) {
     let image = frame.into_buffer();
     let size = [image.width() as usize, image.height() as usize];
     (ColorImage::from_rgba_unmultiplied(size, image.as_raw()), ms)
+}
+
+/// Decode a picture the way its kind allows: banner pictures only as
+/// [`decode_banner_picture`] takes them, the rest as [`picture`] does.
+pub(super) fn decoded(kind: Metadata, bytes: &[u8]) -> Option<Picture> {
+    if !matches!(kind, Metadata::BannerPicture) {
+        return picture(bytes);
+    }
+    match decode_banner_first_frame(bytes) {
+        Ok(frame) => {
+            let key: [u8; 32] = Sha256::digest(bytes).into();
+            let (first, bytes) = (frame_image(frame), Arc::new(bytes.to_vec()));
+            // An animated one decodes the rest only when it plays (#822).
+            Some(match image::guess_format(&bytes) {
+                Ok(image::ImageFormat::Gif) => {
+                    Picture::lazy_with(key, first, bytes, decode_banner_picture)
+                }
+                _ => Picture::new(key, vec![first], bytes),
+            })
+        }
+        Err(error) => {
+            tracing::warn!(error = %format_args!("{error:#}"), "banner picture could not be decoded");
+            None
+        }
+    }
 }
 
 /// Decode a profile picture, server icon, emoji or sticker. Of a GIF only the first frame
@@ -1331,6 +1386,69 @@ mod tests {
     }
 
     #[test]
+    fn banner_pictures_load_apart_from_avatars_and_only_at_their_size() -> Result<()> {
+        use rusttalk_core::client::BANNER_PICTURE_SIZE;
+        let a = encode(&[1; 32]);
+        // The server gives both the same hash: they still get keys of their own.
+        let members =
+            json!([{"person_id": a, "avatar_hash": "same", "banner_picture_hash": "same"}]);
+        let (_, missing, _) =
+            known_pictures([9; 32], &members, &json!({}), &json!({}), &HashMap::new())?;
+        let missing: Vec<_> = (missing.iter())
+            .map(|m| (m.key, m.path.clone(), m.field))
+            .collect();
+        assert_eq!(missing.len(), 2);
+        assert_ne!(missing[0].0, missing[1].0);
+        assert_eq!(missing[1].1, format!("/v1/members/{a}/banner-picture"));
+        assert_eq!(missing[1].2, "banner_picture_ct");
+        // A banner picture decodes only at its one size; an avatar-sized one doesn't.
+        let avatar = include_bytes!("../../assets/rusttalk.png");
+        assert!(decoded(Metadata::BannerPicture, avatar).is_none());
+        assert!(decoded(Metadata::Avatar, avatar).is_some());
+        let [width, height] = BANNER_PICTURE_SIZE;
+        let mut banner = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(width, height))
+            .write_to(&mut banner, image::ImageFormat::Jpeg)?;
+        assert!(decoded(Metadata::BannerPicture, banner.get_ref()).is_some());
+        Ok(())
+    }
+
+    fn banner_gif(width: u32, height: u32, frames: u8) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        encoder.encode_frames((0..frames).map(|index| {
+            let color = image::Rgba([index.wrapping_mul(80), 20, 40, 255]);
+            let image = image::RgbaImage::from_pixel(width, height, color);
+            image::Frame::from_parts(image, 0, 0, image::Delay::from_numer_denom_ms(50, 1))
+        }))?;
+        drop(encoder);
+        Ok(bytes)
+    }
+
+    #[test]
+    fn animated_banner_pictures_play_with_their_own_limits() -> Result<()> {
+        use rusttalk_core::client::BANNER_PICTURE_SIZE;
+        // Wider than an avatar may be: the rest decodes only with the banner's checks.
+        let [width, height] = BANNER_PICTURE_SIZE;
+        let gif = banner_gif(width, height, 3)?;
+        let picture = decoded(Metadata::BannerPicture, &gif).context("decodes")?;
+        assert_eq!(picture.first.0.size, [width as usize, height as usize]);
+        let mut rest = None;
+        for _ in 0..500 {
+            rest = picture.rest(|| {});
+            if rest.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(rest.context("decoded in time")?.len(), 2);
+        // Not 4:1, or too small: the drawn banner shows instead.
+        assert!(decoded(Metadata::BannerPicture, &banner_gif(480, 121, 2)?).is_none());
+        assert!(decoded(Metadata::BannerPicture, &banner_gif(160, 40, 2)?).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn only_new_pictures_are_left_to_fetch() -> Result<()> {
         let (a, b, emoji_id) = (encode(&[1; 32]), encode(&[2; 32]), encode(&[3; 32]));
         let members = json!([
@@ -1406,6 +1524,7 @@ mod tests {
             status_ct: None,
             local_time_ct: None,
             banner_ct: None,
+            banner_picture_hash: None,
             guestbook: None,
             hide_offline: true,
             avatar_initialized: true,
@@ -1460,6 +1579,7 @@ mod tests {
             status_ct: None,
             local_time_ct: None,
             banner_ct: None,
+            banner_picture_hash: None,
             hide_offline: false,
             avatar_initialized: true,
             voice_muted: false,
@@ -1595,6 +1715,7 @@ mod tests {
 
     fn member(person: u8, devices: &[&str]) -> Member {
         Member {
+            banner_picture: Default::default(),
             person: [person; 32],
             name: Some(format!("P{person}")),
             devices: devices

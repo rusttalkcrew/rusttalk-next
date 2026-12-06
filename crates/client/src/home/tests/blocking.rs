@@ -146,11 +146,13 @@ fn blocking_screenshots() {
             let mut h = screen(size, dark, |home| home.settings = Some(Tab::Privacy));
             screenshot(&mut h, "privacy-blocked", size, dark);
             drop(h);
-            // Ann's card, unblocked, with its Block button.
+            // Ann's card, unblocked, with Block in its More menu.
             let mut h = screen(size, dark, |home| {
                 home.friends.act(ANN, Act::Unblock, "Ann", 2);
             });
             h.query_all_by_label("Ann").next().unwrap().click();
+            h.run_steps(6);
+            h.get_by_label(&t!("person.more", name = "Ann")).click();
             h.run_steps(6);
             assert!(shows(&h, t!("friends.block")));
             screenshot(&mut h, "card-block", size, dark);

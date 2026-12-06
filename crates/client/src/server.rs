@@ -343,6 +343,8 @@ pub struct Directory {
     pub local_times: bool,
     /// The server stores banners (#782).
     pub banners: bool,
+    /// The server stores banner pictures (#813).
+    pub banner_pictures: bool,
     /// This person has a name here this device can't read yet (no key for its
     /// epoch), so it must not be taken for having no name.
     pub my_name_hidden: bool,
@@ -734,6 +736,25 @@ impl Drop for MembersEdit<'_> {
     }
 }
 
+/// A member's uploaded banner picture (#813) as far as this app has it.
+#[derive(Clone, Default)]
+pub enum BannerPicture {
+    #[default]
+    None,
+    /// Listed, but not fetched or decoded yet, or it failed to decode.
+    Loading,
+    Shown(Picture),
+}
+
+impl BannerPicture {
+    pub fn shown(&self) -> Option<&Picture> {
+        match self {
+            Self::Shown(picture) => Some(picture),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Member {
     pub person: Id,
@@ -752,6 +773,8 @@ pub struct Member {
     pub local_time: Option<i16>,
     /// Their generated banner; `None` draws the default from their key (#782).
     pub banner: Option<crate::banner::Banner>,
+    /// Their uploaded banner picture, shown instead of the generated one (#813).
+    pub banner_picture: BannerPicture,
     /// Their guestbook at a glance; `None` on servers without guestbooks (#786).
     pub guestbook: Option<rusttalk_core::guestbook::State>,
     /// A moderator muted them in every voice channel.
@@ -843,7 +866,11 @@ pub struct Picture {
     rest: Arc<Mutex<Rest>>,
     /// The image file as received, so an emoji or sticker can be sent to another server.
     pub bytes: Arc<Vec<u8>>,
+    /// What decodes all of a lazy GIF's frames, with the checks of its kind.
+    decode: Decode,
 }
+
+type Decode = fn(&[u8]) -> anyhow::Result<Vec<image::Frame>>;
 
 enum Rest {
     /// Decoded up front and kept: what the textures are made from again.
@@ -896,16 +923,33 @@ impl Picture {
             first: Arc::new(first),
             rest: Arc::new(Mutex::new(Rest::Kept(frames))),
             bytes,
+            decode: rusttalk_core::client::decode_profile_image,
         }
     }
 
     /// An animated GIF of which only `first` is decoded; `rest` decodes the others.
     pub fn lazy(key: [u8; 32], first: (ColorImage, u32), bytes: Arc<Vec<u8>>) -> Self {
+        Self::lazy_with(
+            key,
+            first,
+            bytes,
+            rusttalk_core::client::decode_profile_image,
+        )
+    }
+
+    /// `lazy` for a kind with its own checks, like a banner picture.
+    pub fn lazy_with(
+        key: [u8; 32],
+        first: (ColorImage, u32),
+        bytes: Arc<Vec<u8>>,
+        decode: Decode,
+    ) -> Self {
         Self {
             key,
             first: Arc::new(first),
             rest: Arc::new(Mutex::new(Rest::Idle)),
             bytes,
+            decode,
         }
     }
 
@@ -927,9 +971,9 @@ impl Picture {
             }
             Rest::Idle => {}
         }
-        let (shared, bytes) = (self.rest.clone(), self.bytes.clone());
+        let (shared, bytes, decode) = (self.rest.clone(), self.bytes.clone(), self.decode);
         let job = Box::new(move || {
-            let decoded = match rusttalk_core::client::decode_profile_image(&bytes) {
+            let decoded = match decode(&bytes) {
                 Ok(frames) => Rest::Ready(frames.into_iter().skip(1).map(frame_image).collect()),
                 Err(error) => {
                     tracing::warn!(error = %format_args!("{error:#}"), "animated picture could not be decoded");
@@ -1828,6 +1872,7 @@ mod tests {
     fn hidden_members_leave_the_list_only_while_offline() {
         use rusttalk_core::presence::Presence;
         let member = |hide_offline, presence| super::Member {
+            banner_picture: Default::default(),
             person: [0; 32],
             name: None,
             devices: Vec::new(),
@@ -2199,6 +2244,7 @@ mod tests {
 
     fn person(id: u8, name: &str) -> Member {
         Member {
+            banner_picture: Default::default(),
             person: [id; 32],
             name: Some(name.into()),
             devices: Vec::new(),

@@ -50,8 +50,8 @@ use crate::{
     reorder,
     screen::Video,
     server::{
-        Body, Channel, ChannelKind, Chat, CustomEmoji, Directory, Id, Member, Msg, Picture, Server,
-        Status, member_name,
+        BannerPicture, Body, Channel, ChannelKind, Chat, CustomEmoji, Directory, Id, Member, Msg,
+        Picture, Server, Status, member_name,
     },
     sounds::Cue,
     sticker_files::{self, Inline, Kind},
@@ -200,6 +200,8 @@ pub struct Home {
     custom_status: Option<custom_status::Dialog>,
     /// The open banner editor (#782).
     banner_editor: Option<banner_editor::Dialog>,
+    /// An animated banner picture being encoded after Save (#822).
+    banner_encoding: Option<banner_editor::Encoding>,
     guestbooks: guestbook::Cache,
     guestbook_view: Option<guestbook::View>,
     /// The crop step for a picked profile picture or server icon.
@@ -230,6 +232,8 @@ pub struct Home {
     status_checked: f64,
     /// This device's offset from UTC at the last check, `None` before the first.
     device_offset: Option<i16>,
+    /// My banner picture as chosen on this device, until a server has it (#813).
+    banner_picture: Option<Picture>,
     /// How long the whole computer has been without input, so using other apps counts.
     system_idle: crate::idle::SystemIdle,
     pub layout: layout::Layout,
@@ -531,6 +535,7 @@ impl Home {
             timeout: None,
             custom_status: None,
             banner_editor: None,
+            banner_encoding: None,
             guestbooks: Default::default(),
             guestbook_view: None,
             crop: None,
@@ -547,6 +552,7 @@ impl Home {
             active_at: 0.0,
             status_checked: f64::NEG_INFINITY,
             device_offset: None,
+            banner_picture: None,
             system_idle: crate::idle::SystemIdle::start(),
             layout,
             notify: Notify::open(&data_dir, notify::unix_now()),
@@ -1007,6 +1013,23 @@ impl Home {
             if let Some(banner) = settings.reported_banner(&server.address, mine.banner, stored) {
                 server.send(Command::SetBanner(banner));
             }
+            let shown = match &mine.banner_picture {
+                BannerPicture::None => crate::profile::ShownPicture::None,
+                BannerPicture::Loading => crate::profile::ShownPicture::Loading,
+                BannerPicture::Shown(picture) => crate::profile::ShownPicture::Picture(picture.key),
+            };
+            let stored = server.dir.banner_pictures;
+            match settings.reported_banner_picture(&server.address, shown, stored) {
+                Some(None) => server.send(Command::SetBannerPicture(None)),
+                // Without the picture here yet, it waits until a server shows it to me.
+                Some(Some(want)) => {
+                    if let Some(picture) = self.own_banner_picture(want) {
+                        let bytes = Some(picture.bytes.clone());
+                        self.servers[index].send(Command::SetBannerPicture(bytes));
+                    }
+                }
+                None => {}
+            }
             let theirs = mine.guestbook.map(|state| state.mode);
             if let Some(mode) = settings.reported_guestbook_mode(&server.address, theirs) {
                 server.send(Command::SetGuestbookMode(mode));
@@ -1059,6 +1082,50 @@ impl Home {
                 .map(|server| (server, Command::SetBanner(banner)))
                 .collect()
         });
+    }
+
+    /// Upload my banner picture (#813), a still PNG or JPEG of `BANNER_PICTURE_SIZE`, or
+    /// remove it with `None`, on every server that stores them, and sync the choice.
+    pub fn set_banner_picture(&mut self, bytes: Option<Vec<u8>>) {
+        let picture = match bytes.as_deref().map(crate::net::banner_picture) {
+            Some(None) => {
+                self.error = Some(t!("banner.picture_failed").into());
+                return;
+            }
+            Some(picture) => picture,
+            None => None,
+        };
+        let digest = picture.as_ref().map(|picture| picture.key);
+        let bytes = picture.as_ref().map(|picture| picture.bytes.clone());
+        self.banner_picture = picture;
+        let stores: Vec<url::Url> = (self.servers.iter())
+            .filter(|server| server.dir.banner_pictures)
+            .map(|server| server.address.clone())
+            .collect();
+        self.change_profile(|settings, servers| {
+            settings.set_banner_picture(digest, servers.iter());
+            (servers.into_iter())
+                .filter(|server| stores.contains(server))
+                .map(|server| (server, Command::SetBannerPicture(bytes.clone())))
+                .collect()
+        });
+    }
+
+    /// My banner picture as I chose it, if this app has it yet.
+    pub fn my_banner_picture(&self) -> Option<Picture> {
+        self.own_banner_picture(self.voice.audio.snapshot().banner.picture?)
+    }
+
+    /// My banner picture with this SHA-256: as chosen here, or as any server shows it to me.
+    fn own_banner_picture(&self, digest: [u8; 32]) -> Option<Picture> {
+        let chosen = (self.banner_picture.iter()).find(|picture| picture.key == digest);
+        chosen.cloned().or_else(|| {
+            (self.servers.iter())
+                .filter_map(|server| server.member(&server.dir.me))
+                .filter_map(|me| me.banner_picture.shown())
+                .find(|picture| picture.key == digest)
+                .cloned()
+        })
     }
 
     /// Show my local time or not, or pick its offset, on every server and my other devices.
@@ -2600,6 +2667,15 @@ pub fn show(
             }
             continue;
         }
+        if let Ask::BannerPicture = ask {
+            if let Some(path) = paths.into_iter().next() {
+                match crate::crop::open_banner(&path) {
+                    Ok((image, frames)) => banner_editor::picked(home, image, frames),
+                    Err(problem) => home.error = Some(problem.into()),
+                }
+            }
+            continue;
+        }
         if let Ask::AttachDm(peer) = ask {
             let max = home.max_files(At::Dm(peer));
             let chat = &mut home.threads.entry(peer).or_default().chat;
@@ -2671,7 +2747,7 @@ pub fn show(
                     admin::start_import(home, &path, ui.ctx());
                 }
             }
-            Ask::Picture | Ask::AttachDm(_) => {}
+            Ask::Picture | Ask::BannerPicture | Ask::AttachDm(_) => {}
             Ask::Accept(_, id, _) => {
                 let Some(path) = paths.into_iter().next() else {
                     continue;
@@ -6174,6 +6250,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
         me,
         members: (people.into_iter())
             .map(|person| Member {
+                banner_picture: Default::default(),
                 person,
                 name: Some(home.peer_name(&person)),
                 devices: Vec::new(),
@@ -9179,6 +9256,7 @@ mod tests {
                 );
                 let dir = Directory {
                     members: vec![Member {
+                        banner_picture: Default::default(),
                         person: ME,
                         name: Some("Synthetic member".into()),
                         devices: Vec::new(),
@@ -9268,6 +9346,7 @@ mod tests {
         );
         let dir = Directory {
             members: vec![Member {
+                banner_picture: Default::default(),
                 person: ME,
                 name: Some("Synthetic member".into()),
                 devices: Vec::new(),
@@ -9485,6 +9564,7 @@ mod tests {
         server.status = Status::Online;
         server.dir.me = ME;
         let member = |person, name: &str| Member {
+            banner_picture: Default::default(),
             person,
             name: Some(name.into()),
             devices: Vec::new(),
@@ -10262,6 +10342,7 @@ mod tests {
         // Their custom name is there, but sealed under an epoch this device lacks.
         server.dir.my_name_hidden = true;
         server.dir.members = vec![Member {
+            banner_picture: Default::default(),
             person: me,
             name: None,
             devices: Vec::new(),

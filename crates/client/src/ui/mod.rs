@@ -22,7 +22,7 @@ pub use completion::completion;
 pub use menu::touch_menu;
 pub use menu::{
     Item, Menu, button_menu, context_menu, context_menu_with_id, is_open as menu_open, menu,
-    menu_above, menu_below, menu_up, menu_wide, menu_with_id, shield_menus,
+    menu_above, menu_below, menu_up, menu_wide, menu_with_id, nested_menu, shield_menus,
 };
 pub use page::*;
 pub use start::{onboarding, step_title};

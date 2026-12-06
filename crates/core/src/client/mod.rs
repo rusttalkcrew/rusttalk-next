@@ -29,7 +29,10 @@ pub use files::{
 };
 pub use friend_queue::FriendQueue;
 pub use keys::{DmPin, KeyClient, Step, Verified, invite_name};
-pub use metadata::{decode_profile_first_frame, decode_profile_image};
+pub use metadata::{
+    BANNER_GIF_MIN_WIDTH, BANNER_PICTURE_SIZE, decode_banner_first_frame, decode_banner_picture,
+    decode_profile_first_frame, decode_profile_image,
+};
 pub use reports::{
     AlreadyReported, Checked, ReceivedReport, RecipientsChanged, RecipientsUnchecked,
     ReportRefused, Unreadable, Visible, check_reviewers, recipients, removed_by,

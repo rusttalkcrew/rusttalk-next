@@ -2405,3 +2405,16 @@ settings.guestbook_waiting = {count} wachten op {server}
 settings.guestbook_review = Bekijken
 guestbook.remove = Verwijderen als moderator
 audit.guestbook_note_removed = {actor} heeft het bericht van {target} uit het gastenboek van {owner} verwijderd
+
+# crates/client/src/home.rs: banner picture (#813), machine translated
+net.banner_picture_failed = Kon je bannerafbeelding niet opslaan. Probeer het opnieuw.
+banner.upload_picture = Afbeelding uploaden
+banner.remove_picture = Afbeelding verwijderen
+banner.position = Positie
+banner.picture_note = Je afbeelding wordt getoond in plaats van de getekende banner. Verwijder haar om weer een te tekenen.
+banner.picture_failed = Die afbeelding kan niet worden gebruikt. Probeer een andere.
+banner.remove_theirs = Banner verwijderen
+banner.picture_removed = Bannerafbeelding verwijderd.
+audit.banner_picture_removed = {actor} heeft de bannerafbeelding van {target} verwijderd
+settings.banner_picture_help = Je afbeelding, op elke server die bannerafbeeldingen toont.
+person.more = Meer voor {name}

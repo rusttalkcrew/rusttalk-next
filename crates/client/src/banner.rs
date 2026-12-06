@@ -4,7 +4,7 @@
 
 use std::f32::consts::TAU;
 
-use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+use eframe::egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -107,6 +107,10 @@ impl Banner {
 pub struct Mine {
     pub chosen: bool,
     pub banner: Banner,
+    /// A SHA-256 of my uploaded banner picture (#813), shown instead of `banner`. The
+    /// picture itself doesn't sync; each device gets it from a server that has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<[u8; 32]>,
 }
 
 impl Mine {
@@ -228,11 +232,29 @@ fn shapes(rect: Rect, banner: &Banner) -> Vec<Shape> {
     out
 }
 
-/// Draw `banner` into `rect`, clipped to it.
-pub fn paint(painter: &Painter, rect: Rect, banner: &Banner) {
-    painter
-        .with_clip_rect(rect.intersect(painter.clip_rect()))
-        .extend(shapes(rect, banner));
+/// Draw `banner` into `rect` with rounded `corners`. The shapes stay out of the corner
+/// squares, so only the rounded background shows there.
+pub fn paint(painter: &Painter, rect: Rect, banner: &Banner, corners: CornerRadius) {
+    let clip = painter.clip_rect();
+    let mut back = shapes(rect, banner);
+    let rest = back.split_off(1);
+    if let Some(Shape::Rect(shape)) = back.first_mut() {
+        shape.corner_radius = corners;
+    }
+    painter.with_clip_rect(rect.intersect(clip)).extend(back);
+    let top = f32::from(corners.nw.max(corners.ne));
+    let bottom = f32::from(corners.sw.max(corners.se));
+    let inner = rect.left() + top.max(bottom)..=rect.right() - top.max(bottom);
+    // Bands that don't overlap: translucent shapes would show twice where they did.
+    let bands = [
+        Rect::from_x_y_ranges(rect.x_range(), rect.top() + top..=rect.bottom() - bottom),
+        Rect::from_x_y_ranges(inner.clone(), rect.top()..=rect.top() + top),
+        Rect::from_x_y_ranges(inner, rect.bottom() - bottom..=rect.bottom()),
+    ];
+    for band in bands.into_iter().filter(|band| band.is_positive()) {
+        let band = band.intersect(clip);
+        painter.with_clip_rect(band).extend(rest.iter().cloned());
+    }
 }
 
 #[cfg(test)]

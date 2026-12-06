@@ -10,6 +10,11 @@ use crate::keys::{IMAGE_PLAINTEXT, Metadata};
 use super::{KeyClient, files::decode_limited};
 
 const EDGE: u32 = 512;
+/// Every banner picture (#813) is exactly this big: apps crop and scale to it first.
+pub const BANNER_PICTURE_SIZE: [u32; 2] = [960, 240];
+/// Animated banner pictures (#822) are GIFs at 4:1, at least this wide and at most as
+/// wide as a still one: every frame has to fit the same size limit.
+pub const BANNER_GIF_MIN_WIDTH: u32 = 240;
 const MAX_FRAMES: usize = 100;
 const MAX_DECODED: usize = 32 * 1024 * 1024;
 
@@ -51,6 +56,31 @@ impl KeyClient<'_> {
         Ok(true)
     }
 
+    /// Validate, encrypt and replace this member's banner picture (#813).
+    pub async fn set_banner_picture(&self, bytes: &[u8]) -> Result<()> {
+        decode_banner_picture(bytes)?;
+        let banner_picture_ct = self.encrypt_metadata(
+            Metadata::BannerPicture,
+            self.identity.certificate.person_id(),
+            bytes,
+        )?;
+        self.request(Method::PUT, "/v1/me/banner-picture")
+            .json(&json!({ "banner_picture_ct": banner_picture_ct }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Delete this member's banner picture, so their generated banner shows again.
+    pub async fn clear_banner_picture(&self) -> Result<()> {
+        self.request(Method::DELETE, "/v1/me/banner-picture")
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     /// Validate, encrypt and replace the server icon.
     pub async fn set_server_icon(&self, bytes: &[u8]) -> Result<()> {
         decode_profile_image(bytes)?;
@@ -62,6 +92,47 @@ impl KeyClient<'_> {
             .error_for_status()?;
         Ok(())
     }
+}
+
+/// Decode a banner picture: a still PNG or JPEG of exactly [`BANNER_PICTURE_SIZE`], or
+/// an animated GIF at exactly 4:1 from [`BANNER_GIF_MIN_WIDTH`] up to that width, with
+/// the avatar's frame and memory limits. Anything else is refused, so a hostile one
+/// can't make the app decode more.
+pub fn decode_banner_picture(bytes: &[u8]) -> Result<Vec<Frame>> {
+    decode_banner_frames(bytes, usize::MAX)
+}
+
+/// The first frame of `decode_banner_picture`, with the same checks on the file.
+pub fn decode_banner_first_frame(bytes: &[u8]) -> Result<Frame> {
+    Ok(decode_banner_frames(bytes, 1)?.remove(0))
+}
+
+fn decode_banner_frames(bytes: &[u8], take: usize) -> Result<Vec<Frame>> {
+    ensure!(
+        bytes.len() <= IMAGE_PLAINTEXT,
+        "encoded image must fit in 256 KiB once encrypted"
+    );
+    let [width, height] = BANNER_PICTURE_SIZE;
+    if image::guess_format(bytes).ok() != Some(ImageFormat::Gif) {
+        let image = decode_limited(
+            bytes,
+            &[ImageFormat::Png, ImageFormat::Jpeg],
+            width,
+            u64::from(4 * width * height),
+        )?;
+        ensure!(
+            (image.width(), image.height()) == (width, height),
+            "banner picture has the wrong size"
+        );
+        return Ok(vec![Frame::new(image.into_rgba8())]);
+    }
+    let decoder = GifDecoder::new(Cursor::new(bytes))?;
+    let (gif_width, gif_height) = decoder.dimensions();
+    ensure!(
+        gif_width == 4 * gif_height && (BANNER_GIF_MIN_WIDTH..=width).contains(&gif_width),
+        "animated banner picture has the wrong size"
+    );
+    gif_frames(decoder, width, take)
 }
 
 /// Decode a PNG, JPEG or animated GIF into RGBA frames with their frame delays.
@@ -91,10 +162,19 @@ fn decode_profile_frames(bytes: &[u8], take: usize) -> Result<Vec<Frame>> {
         return Ok(vec![Frame::new(image.into_rgba8())]);
     }
 
-    let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
+    gif_frames(GifDecoder::new(Cursor::new(bytes))?, EDGE, take)
+}
+
+/// At most `take` frames of a GIF at most `edge` wide and high, within `MAX_FRAMES` and
+/// `MAX_DECODED`.
+fn gif_frames(
+    mut decoder: GifDecoder<Cursor<&[u8]>>,
+    edge: u32,
+    take: usize,
+) -> Result<Vec<Frame>> {
     let mut limits = Limits::default();
-    limits.max_image_width = Some(EDGE);
-    limits.max_image_height = Some(EDGE);
+    limits.max_image_width = Some(edge);
+    limits.max_image_height = Some(edge);
     limits.max_alloc = Some(MAX_DECODED as u64);
     decoder.set_limits(limits)?;
     let (width, height) = decoder.dimensions();
@@ -130,6 +210,57 @@ mod tests {
         }))?;
         drop(encoder);
         Ok(bytes)
+    }
+
+    fn encoded(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
+        let image = DynamicImage::ImageRgb8(image::RgbImage::new(width, height));
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, format).unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn only_still_banner_pictures_of_the_one_size_decode() -> Result<()> {
+        let [width, height] = BANNER_PICTURE_SIZE;
+        for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+            let frames = decode_banner_picture(&encoded(width, height, format))?;
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].buffer().dimensions(), (width, height));
+            assert!(decode_banner_picture(&encoded(width + 1, height, format)).is_err());
+            assert!(decode_banner_picture(&encoded(height, width, format)).is_err());
+            assert!(decode_banner_picture(&encoded(width, height - 1, format)).is_err());
+        }
+        let png = encoded(width, height, ImageFormat::Png);
+        assert!(decode_banner_picture(&png[..png.len() / 2]).is_err());
+        assert!(decode_banner_picture(b"not a picture").is_err());
+        let mut padded = png.clone();
+        padded.resize(IMAGE_PLAINTEXT + 1, 0);
+        assert!(decode_banner_picture(&padded).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn animated_banner_pictures_decode_only_at_four_to_one_within_the_limits() -> Result<()> {
+        let frames = decode_banner_picture(&gif(480, 120, 3)?)?;
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[2].buffer().dimensions(), (480, 120));
+        let first = decode_banner_first_frame(&gif(480, 120, 3)?)?;
+        assert_eq!(first.buffer().dimensions(), (480, 120));
+        let [width, height] = BANNER_PICTURE_SIZE;
+        assert_eq!(decode_banner_picture(&gif(width, height, 1)?)?.len(), 1);
+        let min = BANNER_GIF_MIN_WIDTH;
+        assert!(decode_banner_picture(&gif(min, min / 4, 1)?).is_ok());
+        // Not 4:1, too small, too big.
+        assert!(decode_banner_picture(&gif(480, 121, 1)?).is_err());
+        assert!(decode_banner_picture(&gif(120, 480, 1)?).is_err());
+        assert!(decode_banner_picture(&gif(min - 4, min / 4 - 1, 1)?).is_err());
+        assert!(decode_banner_picture(&gif(width + 4, height + 1, 1)?).is_err());
+        // Too many frames, or more decoded memory than an avatar may take.
+        assert!(decode_banner_picture(&gif(240, 60, MAX_FRAMES + 1)?).is_err());
+        assert!(decode_banner_picture(&gif(width, height, 40)?).is_err());
+        let broken = gif(480, 120, 3)?;
+        assert!(decode_banner_picture(&broken[..broken.len() / 2]).is_err());
+        Ok(())
     }
 
     #[test]

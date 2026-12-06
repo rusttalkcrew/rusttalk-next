@@ -32,6 +32,8 @@ pub enum Admin {
         reason: Option<String>,
     },
     EndTimeout(Id),
+    /// Remove someone's banner picture on this server (#813).
+    RemoveBannerPicture(Id),
     /// Mute (`true`) or unmute someone in every voice channel.
     VoiceMute(Id, bool),
     /// Disconnect someone from a voice channel, or (`Some`) move them to another.
@@ -636,6 +638,14 @@ async fn change(
         )
         .await
         .map(|()| t!("timeout.done_ended")),
+        Admin::RemoveBannerPicture(person) => call(
+            client,
+            Method::DELETE,
+            &format!("/v1/members/{}/banner-picture", encode(&person)),
+            None,
+        )
+        .await
+        .map(|()| t!("banner.picture_removed")),
         Admin::VoiceMute(person, on) => {
             let method = if on { Method::PUT } else { Method::DELETE };
             let path = format!("/v1/members/{}/voice-mute", encode(&person));

@@ -1285,6 +1285,7 @@ mod tests {
         let mut server = crate::home::new_server(known, "Friends", commands);
         server.dir.me = ME;
         let member = |person| Member {
+            banner_picture: Default::default(),
             person,
             name: None,
             devices: Vec::new(),
