@@ -1392,12 +1392,14 @@ mod tests {
         assert!(!matches_hash("not base64!", &hash));
         // Banners are keyed apart from avatars, but checked against the server's hash.
         let row = json!({"person_id": encode(&[1; 32]), "banner_picture_hash": hash});
+        let asked = HashSet::from([picture_key(&[1; 32], &format!("banner-picture/{hash}"))]);
         let (_, missing, _) = known_pictures(
             [0; 32],
             &json!([row]),
             &Value::Null,
             &Value::Null,
             &HashMap::new(),
+            &asked,
         )
         .unwrap();
         assert_eq!(missing[0].hash, hash);
