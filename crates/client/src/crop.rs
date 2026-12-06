@@ -47,6 +47,8 @@ const MIN_FRAMES: usize = 12;
 
 /// Banner pictures are this many times as wide as they are high (#813).
 const BANNER_ASPECT: f32 = 4.0;
+/// Widths an animated banner (#822) tries, largest first, until it fits the limit.
+const BANNER_GIF_WIDTHS: [u32; 4] = [480, 400, 320, rusttalk_core::client::BANNER_GIF_MIN_WIDTH];
 
 /// Server emoji and stickers are saved at most this large: plenty for how they show.
 const EMOJI_EDGE: u32 = 128;
@@ -293,21 +295,20 @@ impl Crop {
 }
 
 /// Read and decode a file picked for my banner picture (#813): its first frame at the
-/// working size. The error is for people.
-pub fn open_banner(path: &std::path::Path) -> Result<RgbaImage, &'static str> {
+/// working size, and every frame when it's animated (#822). The error is for people.
+pub fn open_banner(path: &std::path::Path) -> Result<(RgbaImage, Vec<Frame>), &'static str> {
     let bytes = std::fs::read(path).map_err(|error| {
         tracing::warn!(%error, "reading a picture failed");
         t!("crop.open_failed")
     })?;
-    let (image, _) = decode(&bytes).map_err(|error| {
+    decode(&bytes).map_err(|error| {
         tracing::info!(error = %format_args!("{error:#}"), "picture refused");
         if other_picture(&bytes) {
             t!("crop.wrong_type")
         } else {
             t!("crop.not_picture")
         }
-    })?;
-    Ok(image)
+    })
 }
 
 /// The banner strip of a `width` × `height` picture in pixels (x, y, width, height):
@@ -332,8 +333,12 @@ pub fn banner_movable(width: u32, height: u32) -> bool {
 }
 
 /// My banner picture from `image`: the strip at `position`, scaled to exactly
-/// `BANNER_PICTURE_SIZE`, as PNG when that fits and JPEG otherwise.
-pub fn banner(image: &RgbaImage, position: f32) -> Result<Vec<u8>> {
+/// `BANNER_PICTURE_SIZE`, as PNG when that fits and JPEG otherwise. With `frames`, an
+/// animated GIF of that strip instead.
+pub fn banner(image: &RgbaImage, frames: &[Frame], position: f32) -> Result<Vec<u8>> {
+    if !frames.is_empty() {
+        return animated_banner(frames, position);
+    }
     let [width, height] = rusttalk_core::client::BANNER_PICTURE_SIZE;
     let (x, y, w, h) = banner_strip(image.width(), image.height(), position);
     let strip = image::imageops::crop_imm(image, x, y, w, h).to_image();
@@ -352,6 +357,58 @@ pub fn banner(image: &RgbaImage, position: f32) -> Result<Vec<u8>> {
         }
     }
     anyhow::bail!("banner picture does not compress")
+}
+
+/// The strip at `position` of every frame as a looping GIF at 4:1: the largest of
+/// `BANNER_GIF_WIDTHS` that fits the limit, with fewer frames before a smaller width.
+fn animated_banner(frames: &[Frame], position: f32) -> Result<Vec<u8>> {
+    let (width, height) = frames[0].buffer().dimensions();
+    let (x, y, w, h) = banner_strip(width, height, position);
+    let strips: Vec<(RgbaImage, u32)> = (frames.iter())
+        .map(|frame| {
+            let strip = image::imageops::crop_imm(frame.buffer(), x, y, w, h).to_image();
+            let (numer, denom) = frame.delay().numer_denom_ms();
+            (strip, numer / denom.max(1))
+        })
+        .collect();
+    let widths = BANNER_GIF_WIDTHS
+        .iter()
+        .filter(|&&width| width <= w.max(BANNER_GIF_WIDTHS[3]));
+    for &width in widths {
+        let mut images: Vec<(RgbaImage, u32)> = (strips.iter())
+            .map(|(strip, ms)| {
+                let image = image::imageops::resize(strip, width, width / 4, FilterType::Lanczos3);
+                (image, *ms)
+            })
+            .collect();
+        loop {
+            if images.len() > MAX_FRAMES {
+                images = halve(images);
+                continue;
+            }
+            let bytes = gif(&images)?;
+            if bytes.len() <= IMAGE_PLAINTEXT {
+                return Ok(bytes);
+            }
+            if images.len() <= MIN_FRAMES {
+                break;
+            }
+            images = halve(images);
+        }
+    }
+    anyhow::bail!("animated banner picture does not compress")
+}
+
+/// A looping GIF of `images`, each shown for its milliseconds.
+fn gif(images: &[(RgbaImage, u32)]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut encoder = GifEncoder::new_with_speed(&mut bytes, 10);
+    encoder.set_repeat(Repeat::Infinite)?;
+    encoder.encode_frames(images.iter().map(|(image, ms)| {
+        Frame::from_parts(image.clone(), 0, 0, Delay::from_numer_denom_ms(*ms, 1))
+    }))?;
+    drop(encoder);
+    Ok(bytes)
 }
 
 /// A picture file made into an emoji or sticker without asking: the centred square, as
@@ -482,13 +539,7 @@ fn encode_animated(frames: &[Frame], (x, y, side): (u32, u32, u32), edge: u32) -
             images = halve(images);
             continue;
         }
-        let mut bytes = Vec::new();
-        let mut encoder = GifEncoder::new_with_speed(&mut bytes, 10);
-        encoder.set_repeat(Repeat::Infinite)?;
-        encoder.encode_frames(images.iter().map(|(image, ms)| {
-            Frame::from_parts(image.clone(), 0, 0, Delay::from_numer_denom_ms(*ms, 1))
-        }))?;
-        drop(encoder);
+        let bytes = gif(&images)?;
         if bytes.len() <= IMAGE_PLAINTEXT {
             return Ok(bytes);
         }
@@ -628,10 +679,45 @@ mod tests {
             image::Rgba([r, g, b, 255])
         });
         for image in [plain, noise] {
-            let bytes = banner(&image, 0.3)?;
+            let bytes = banner(&image, &[], 0.3)?;
             assert!(bytes.len() <= IMAGE_PLAINTEXT);
-            let frame = decode_banner_picture(&bytes)?;
-            assert_eq!(frame.buffer().dimensions(), (width, height));
+            let frames = decode_banner_picture(&bytes)?;
+            assert_eq!(frames[0].buffer().dimensions(), (width, height));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn animated_banners_are_four_to_one_gifs_under_the_limit() -> Result<()> {
+        use rusttalk_core::client::{BANNER_GIF_MIN_WIDTH, decode_banner_picture};
+        let mut seed = 7u32;
+        let mut noise = |width, height| {
+            RgbaImage::from_fn(width, height, |_, _| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let [r, g, b, _] = seed.to_le_bytes();
+                image::Rgba([r, g, b, 255])
+            })
+        };
+        // Smooth frames keep the largest width; noise steps down in frames and width.
+        let plain: Vec<Frame> = (0..24u8)
+            .map(|i| {
+                let image = RgbaImage::from_pixel(512, 288, image::Rgba([i * 10, 90, 160, 255]));
+                Frame::from_parts(image, 0, 0, Delay::from_numer_denom_ms(40, 1))
+            })
+            .collect();
+        let noisy: Vec<Frame> = (0..16)
+            .map(|_| Frame::from_parts(noise(512, 288), 0, 0, Delay::from_numer_denom_ms(40, 1)))
+            .collect();
+        for (frames, widest) in [(plain, true), (noisy, false)] {
+            let bytes = banner(frames[0].buffer(), &frames, 0.5)?;
+            assert!(bytes.len() <= IMAGE_PLAINTEXT);
+            assert_eq!(image::guess_format(&bytes)?, ImageFormat::Gif);
+            let decoded = decode_banner_picture(&bytes)?;
+            let (width, height) = decoded[0].buffer().dimensions();
+            assert_eq!(width, 4 * height);
+            assert!(width >= BANNER_GIF_MIN_WIDTH);
+            assert_eq!(width == BANNER_GIF_WIDTHS[0], widest);
+            assert!(decoded.len() > 1);
         }
         Ok(())
     }

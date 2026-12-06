@@ -11,8 +11,8 @@ use reqwest::{Method, StatusCode};
 use rusttalk_core::{
     auth::{decode, encode},
     client::{
-        Catalog, Channel as WireChannel, FileClient, KeyClient, decode_banner_picture,
-        decode_profile_first_frame,
+        Catalog, Channel as WireChannel, FileClient, KeyClient, decode_banner_first_frame,
+        decode_banner_picture, decode_profile_first_frame,
     },
     identity::fingerprint,
     keys::{MemberProfile, Metadata, Part},
@@ -1285,14 +1285,17 @@ pub(super) fn decoded(kind: Metadata, bytes: &[u8]) -> Option<Picture> {
     if !matches!(kind, Metadata::BannerPicture) {
         return picture(bytes);
     }
-    match decode_banner_picture(bytes) {
+    match decode_banner_first_frame(bytes) {
         Ok(frame) => {
             let key: [u8; 32] = Sha256::digest(bytes).into();
-            Some(Picture::new(
-                key,
-                vec![frame_image(frame)],
-                Arc::new(bytes.to_vec()),
-            ))
+            let (first, bytes) = (frame_image(frame), Arc::new(bytes.to_vec()));
+            // An animated one decodes the rest only when it plays (#822).
+            Some(match image::guess_format(&bytes) {
+                Ok(image::ImageFormat::Gif) => {
+                    Picture::lazy_with(key, first, bytes, decode_banner_picture)
+                }
+                _ => Picture::new(key, vec![first], bytes),
+            })
         }
         Err(error) => {
             tracing::warn!(error = %format_args!("{error:#}"), "banner picture could not be decoded");
@@ -1407,6 +1410,41 @@ mod tests {
         image::DynamicImage::ImageRgb8(image::RgbImage::new(width, height))
             .write_to(&mut banner, image::ImageFormat::Jpeg)?;
         assert!(decoded(Metadata::BannerPicture, banner.get_ref()).is_some());
+        Ok(())
+    }
+
+    fn banner_gif(width: u32, height: u32, frames: u8) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        encoder.encode_frames((0..frames).map(|index| {
+            let color = image::Rgba([index.wrapping_mul(80), 20, 40, 255]);
+            let image = image::RgbaImage::from_pixel(width, height, color);
+            image::Frame::from_parts(image, 0, 0, image::Delay::from_numer_denom_ms(50, 1))
+        }))?;
+        drop(encoder);
+        Ok(bytes)
+    }
+
+    #[test]
+    fn animated_banner_pictures_play_with_their_own_limits() -> Result<()> {
+        use rusttalk_core::client::BANNER_PICTURE_SIZE;
+        // Wider than an avatar may be: the rest decodes only with the banner's checks.
+        let [width, height] = BANNER_PICTURE_SIZE;
+        let gif = banner_gif(width, height, 3)?;
+        let picture = decoded(Metadata::BannerPicture, &gif).context("decodes")?;
+        assert_eq!(picture.first.0.size, [width as usize, height as usize]);
+        let mut rest = None;
+        for _ in 0..500 {
+            rest = picture.rest(|| {});
+            if rest.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(rest.context("decoded in time")?.len(), 2);
+        // Not 4:1, or too small: the drawn banner shows instead.
+        assert!(decoded(Metadata::BannerPicture, &banner_gif(480, 121, 2)?).is_none());
+        assert!(decoded(Metadata::BannerPicture, &banner_gif(160, 40, 2)?).is_none());
         Ok(())
     }
 

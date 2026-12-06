@@ -866,7 +866,11 @@ pub struct Picture {
     rest: Arc<Mutex<Rest>>,
     /// The image file as received, so an emoji or sticker can be sent to another server.
     pub bytes: Arc<Vec<u8>>,
+    /// What decodes all of a lazy GIF's frames, with the checks of its kind.
+    decode: Decode,
 }
+
+type Decode = fn(&[u8]) -> anyhow::Result<Vec<image::Frame>>;
 
 enum Rest {
     /// Decoded up front and kept: what the textures are made from again.
@@ -919,16 +923,33 @@ impl Picture {
             first: Arc::new(first),
             rest: Arc::new(Mutex::new(Rest::Kept(frames))),
             bytes,
+            decode: rusttalk_core::client::decode_profile_image,
         }
     }
 
     /// An animated GIF of which only `first` is decoded; `rest` decodes the others.
     pub fn lazy(key: [u8; 32], first: (ColorImage, u32), bytes: Arc<Vec<u8>>) -> Self {
+        Self::lazy_with(
+            key,
+            first,
+            bytes,
+            rusttalk_core::client::decode_profile_image,
+        )
+    }
+
+    /// `lazy` for a kind with its own checks, like a banner picture.
+    pub fn lazy_with(
+        key: [u8; 32],
+        first: (ColorImage, u32),
+        bytes: Arc<Vec<u8>>,
+        decode: Decode,
+    ) -> Self {
         Self {
             key,
             first: Arc::new(first),
             rest: Arc::new(Mutex::new(Rest::Idle)),
             bytes,
+            decode,
         }
     }
 
@@ -950,9 +971,9 @@ impl Picture {
             }
             Rest::Idle => {}
         }
-        let (shared, bytes) = (self.rest.clone(), self.bytes.clone());
+        let (shared, bytes, decode) = (self.rest.clone(), self.bytes.clone(), self.decode);
         let job = Box::new(move || {
-            let decoded = match rusttalk_core::client::decode_profile_image(&bytes) {
+            let decoded = match decode(&bytes) {
                 Ok(frames) => Rest::Ready(frames.into_iter().skip(1).map(frame_image).collect()),
                 Err(error) => {
                     tracing::warn!(error = %format_args!("{error:#}"), "animated picture could not be decoded");
