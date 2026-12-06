@@ -17,6 +17,7 @@ pub fn list_sources() -> Result<Vec<ScreenSource>> {
     Ok(vec![ScreenSource {
         name: "Pick via desktop portal".into(),
         kind: ScreenSourceKind::Portal,
+        device: None,
     }])
 }
 

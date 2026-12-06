@@ -49,6 +49,8 @@ wayland-protocols-misc = { version = "0.3", features = ["client"], optional = tr
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
 xkbcommon = { version = "0.8", default-features = false, optional = true }
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-v4l"], optional = true }
+# Direct V4L2 capture on Linux, so a read can time out and Stop releases the device.
+v4l = { version = "0.14", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-avfoundation"], optional = true }
@@ -92,7 +94,7 @@ https-client = ["dep:reqwest", "dep:rustls", "reqwest/http2"]
 client = ["dep:anyhow", "dep:boringtun", "dep:image", "dep:jpeg-decoder", "dep:futures-util", "https-client", "reqwest/json", "reqwest/socks", "reqwest/stream", "dep:serde_json", "dep:smoltcp", "dep:tempfile", "dep:tokio", "tokio/io-util", "tokio/macros", "tokio/rt", "dep:tokio-tungstenite", "dep:tracing"]
 livekit-tls = ["dep:async-trait", "dep:futures-util", "dep:livekit-net", "dep:livekit-protocol", "dep:prost", "dep:reqwest", "dep:rustls", "dep:tokio", "dep:tokio-tungstenite"]
 capture = ["dep:anyhow", "dep:serde_json", "dep:tracing", "dep:wasapi", "dep:windows", "dep:block2", "dep:dispatch2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-core-audio", "dep:objc2-core-audio-types", "dep:objc2-core-foundation", "dep:objc2-foundation"]
-voice = ["dep:rustix", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-misc", "dep:wayland-protocols-wlr", "dep:xkbcommon", "client", "livekit-tls", "dep:image", "dep:livekit", "dep:mime_guess", "dep:nokhwa", "dep:nokhwa-bindings-macos", "dep:block2", "dep:dispatch2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-core-foundation", "dep:objc2-core-graphics", "dep:objc2-core-media", "dep:objc2-core-video", "dep:objc2-foundation", "dep:objc2-screen-capture-kit", "dep:windows", "dep:windows-capture", "tokio/fs", "tokio/io-util", "tokio/process", "tokio/rt"]
+voice = ["dep:rustix", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-misc", "dep:wayland-protocols-wlr", "dep:xkbcommon", "dep:v4l", "client", "livekit-tls", "dep:image", "dep:livekit", "dep:mime_guess", "dep:nokhwa", "dep:nokhwa-bindings-macos", "dep:block2", "dep:dispatch2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-core-foundation", "dep:objc2-core-graphics", "dep:objc2-core-media", "dep:objc2-core-video", "dep:objc2-foundation", "dep:objc2-screen-capture-kit", "dep:windows", "dep:windows-capture", "tokio/fs", "tokio/io-util", "tokio/process", "tokio/rt"]
 
 [dev-dependencies]
 http = "1"
