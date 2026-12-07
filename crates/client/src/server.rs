@@ -56,6 +56,9 @@ pub struct Server {
     pub commands: UnboundedSender<Command>,
     /// "View server as": `dir` shows the preview, this keeps what the server sent.
     pub view_as: Option<crate::home::view_as::ViewAs>,
+    /// Banner pictures asked for since this server last came online, so a card shown
+    /// again doesn't ask again (#825).
+    pub banners_asked: std::cell::RefCell<std::collections::HashSet<[u8; 32]>>,
 }
 
 #[derive(Clone)]
@@ -228,6 +231,18 @@ impl Server {
 
     pub fn member(&self, person: &Id) -> Option<&Member> {
         self.dir.members.get(person)
+    }
+
+    /// This member's banner picture, loading it if it isn't yet: banner pictures only
+    /// load when something shows them (#825).
+    pub fn banner_picture<'a>(&self, member: &'a Member) -> Option<&'a Picture> {
+        if let BannerPicture::Loading(key) = member.banner_picture
+            && self.status == Status::Online
+            && self.banners_asked.borrow_mut().insert(key)
+        {
+            self.send(Command::LoadBannerPicture(key));
+        }
+        member.banner_picture.shown()
     }
 
     pub fn send(&self, command: Command) {
@@ -741,8 +756,9 @@ impl Drop for MembersEdit<'_> {
 pub enum BannerPicture {
     #[default]
     None,
-    /// Listed, but not fetched or decoded yet, or it failed to decode.
-    Loading,
+    /// Listed, but not fetched or decoded yet, or it failed to decode. Loaded only when
+    /// shown, by this key ([`Server::banner_picture`]).
+    Loading([u8; 32]),
     Shown(Picture),
 }
 

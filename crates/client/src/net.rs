@@ -255,6 +255,9 @@ pub enum Command {
     SetBannerPicture(Option<Arc<Vec<u8>>>),
     /// Who may write in my guestbook here (#786).
     SetGuestbookMode(rusttalk_core::guestbook::Mode),
+    /// Load a member's banner picture, by the key in `BannerPicture::Loading`, as a card,
+    /// the Settings preview or the editor shows it (#825).
+    LoadBannerPicture([u8; 32]),
     /// Load the notes of this person's guestbook I may see.
     LoadGuestbook(Id),
     /// Change this person's guestbook: my note, or theirs if it's mine.
@@ -979,6 +982,9 @@ struct State {
     /// The last directory still needs its pictures step: fetching the missing ones and
     /// pruning the disk cache to what it lists.
     pictures_pending: bool,
+    /// Banner pictures a card, the Settings preview or the editor asked for, by
+    /// `picture_key`: the pictures step loads only these (#825).
+    banners: HashSet<[u8; 32]>,
     /// Loading left for when the serve loop is idle.
     warmup: VecDeque<Warmup>,
     image_originals: files::ImageOriginals,
@@ -1690,6 +1696,8 @@ fn refuse(ctx: &Ctx, url: &Url, command: Command) {
         | Command::SetBanner(_)
         | Command::SetBannerPicture(_)
         | Command::SetGuestbookMode(_)
+        // Asked again once connected (`Server::banner_picture`).
+        | Command::LoadBannerPicture(_)
         | Command::CheckGone(..)
         | Command::DropFriend(_)
         | Command::Backfill(_) => {}
@@ -3705,6 +3713,12 @@ async fn on_command(
             if let Err(error) = client.set_guestbook_mode(mode).await {
                 tracing::warn!(error = %format_args!("{error:#}"), "setting guestbook mode failed");
                 ctx.send(Update::Failed(t!("guestbook.failed").into()));
+            }
+        }
+        Command::LoadBannerPicture(key) => {
+            // A pictures step loads it; one already loaded stays, and isn't fetched again.
+            if !state.pictures.contains_key(&key) && state.banners.insert(key) {
+                state.pictures_pending = true;
             }
         }
         Command::LoadGuestbook(owner) => {

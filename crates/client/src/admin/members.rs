@@ -593,6 +593,7 @@ mod tests {
             names: Default::default(),
             commands,
             view_as: None,
+            banners_asked: Default::default(),
         });
         home
     }
