@@ -80,7 +80,7 @@ impl Home {
         };
         call::join(self, index, channel);
         // A phone call may be asked about first, which leaves this call unstarted.
-        if !call::joining(&self.voice, &self.servers[index], &channel) {
+        if !call::joining(&self.voice, &self.servers, index, &channel) {
             return;
         }
         // `calls_frame` rings them once this device is connected.
@@ -125,12 +125,12 @@ impl Home {
         });
         let voice = &self.voice;
         let joining = |(server, channel): &(url::Url, Id)| {
-            (servers.iter().find(|s| s.address == *server))
-                .is_some_and(|s| call::joining(voice, s, channel))
+            (servers.iter().position(|s| s.address == *server))
+                .is_some_and(|index| call::joining(voice, servers, index, channel))
         };
         let (mut hang_up, mut ringing, mut waiting) = (false, false, false);
         let (mut met, mut dial) = (Vec::new(), None);
-        self.requests.outgoing.retain(|sent| {
+        self.requests.outgoing.retain_mut(|sent| {
             let Some(room) = &sent.call else {
                 return true;
             };
@@ -152,8 +152,10 @@ impl Home {
                     still
                 }
                 State::Answered(VoiceAnswer::Joining) => true,
+                // Hangs up once: a call back in the meantime stays.
                 _ => {
                     hang_up |= here && !others;
+                    sent.call = None;
                     true
                 }
             }
@@ -432,6 +434,67 @@ mod tests {
         harness.run_steps(2);
         assert!(!rings_ann(&commands(&mut sent)));
         assert!(!home(&mut harness).requests.waiting(&ANN));
+    }
+
+    #[test]
+    fn calling_from_a_phone_call_rings_once_it_was_ended() {
+        for end in [true, false] {
+            let (mut harness, mut sent) = window(Vec2::new(900.0, 600.0), true);
+            call::phone::dialed(&mut home(&mut harness).voice.phone);
+            home(&mut harness).call(ANN, 0.0);
+            harness.run_steps(2);
+            // "End the phone call?" holds the call.
+            assert!(home(&mut harness).requests.waiting(&ANN));
+            let label = if end {
+                t!("phone.leave_and_hang_up")
+            } else {
+                t!("common.cancel")
+            };
+            harness.get_by_label(label).click();
+            harness.run_steps(2);
+            connected(&mut harness);
+            harness.run_steps(2);
+            assert_eq!(rings_ann(&commands(&mut sent)), end);
+            assert_eq!(home(&mut harness).requests.waiting(&ANN), end);
+        }
+    }
+
+    #[test]
+    fn a_call_back_is_not_hung_up_by_the_last_answer() {
+        let (mut harness, _) = window(Vec2::new(900.0, 600.0), true);
+        home(&mut harness).call(ANN, 0.0);
+        connected(&mut harness);
+        harness.run_steps(2);
+        let shown = home(&mut harness);
+        let id = shown.requests.outgoing[0].id;
+        let now = notify::unix_now();
+        shown
+            .requests
+            .answered(&ANN, &id, VoiceAnswer::Declined, now);
+        harness.run_steps(2);
+        assert!(home(&mut harness).voice.call.is_none());
+        // She calls back at once and this person accepts: joining her stays.
+        let shown = home(&mut harness);
+        let server = shown.servers[0].address.clone();
+        shown.voice.call = Some(crate::server::Call {
+            server,
+            channel: DM,
+            state: CallState::Connecting,
+            stats: Default::default(),
+            can_talk: true,
+            can_share_video: true,
+        });
+        harness.run_steps(2);
+        assert!(home(&mut harness).voice.call.is_some());
+    }
+
+    #[test]
+    fn a_call_not_rung_yet_never_runs_out() {
+        let (mut harness, _) = window(Vec2::new(900.0, 600.0), true);
+        home(&mut harness).call(ANN, 0.0);
+        let shown = home(&mut harness);
+        shown.requests.expire(notify::unix_now() + 3600);
+        assert_eq!(shown.requests.outgoing[0].state, State::Waiting);
     }
 
     #[test]

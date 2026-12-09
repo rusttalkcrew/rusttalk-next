@@ -179,12 +179,14 @@ impl Requests {
     pub fn expire(&mut self, now: i64) {
         self.incoming.retain(|request| request.until > now);
         for sent in &mut self.outgoing {
-            if sent.state == State::Waiting && sent.until <= now {
+            // A call not rung yet waits for its join, which takes it back if it fails.
+            if sent.state == State::Waiting && sent.sent && sent.until <= now {
                 sent.state = State::NoAnswer;
                 sent.until = now + NOTICE;
             }
         }
-        self.outgoing.retain(|sent| sent.until > now);
+        self.outgoing
+            .retain(|sent| (sent.state == State::Waiting && !sent.sent) || sent.until > now);
     }
 
     /// Since when request `id` is on top. The next one slides under the pointer when

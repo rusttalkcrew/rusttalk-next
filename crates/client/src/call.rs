@@ -480,13 +480,18 @@ pub fn join_now(home: &mut Home, index: usize, channel: Id) {
     }
 }
 
-/// Whether this device is in, or about to join, `channel` on `server`: a phone may still
-/// be asking for the microphone.
-pub(crate) fn joining(voice: &Voice, server: &Server, channel: &Id) -> bool {
+/// Whether this device is in, or about to join, `channel` on server `index`: a phone may
+/// still be asking for the microphone, or a computer whether to end its phone call.
+pub(crate) fn joining(voice: &Voice, servers: &[Server], index: usize, channel: &Id) -> bool {
+    let server = &servers[index];
     #[cfg(any(target_os = "android", target_os = "ios"))]
     if (voice.pending_join.as_ref())
         .is_some_and(|(address, pending, _)| *address == server.address && pending == channel)
     {
+        return true;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if phone::asking_to_join(&voice.phone, index, channel) {
         return true;
     }
     voice.in_call(server, channel)
