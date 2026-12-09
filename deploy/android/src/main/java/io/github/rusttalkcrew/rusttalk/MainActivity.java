@@ -598,15 +598,16 @@ public class MainActivity extends GameActivity {
     @Override
     protected InputEnabledSurfaceView createSurfaceView() {
         InputEnabledSurfaceView view = super.createSurfaceView();
-        EditorInfo info = view.getEditorInfo();
-        // As GameActivity sets it up.
-        InputConnection connection = new DeletingConnection(view,
-                new Settings(info, info.inputType == InputType.TYPE_NULL)).setListener(this);
         try {
+            // Found first: the new connection takes the view's keys as it is made.
             java.lang.reflect.Field field = InputEnabledSurfaceView.class.getDeclaredField("mInputConnection");
             field.setAccessible(true);
+            EditorInfo info = view.getEditorInfo();
+            // As GameActivity sets it up.
+            InputConnection connection = new DeletingConnection(view,
+                    new Settings(info, info.inputType == InputType.TYPE_NULL)).setListener(this);
             field.set(view, connection);
-        } catch (ReflectiveOperationException error) {
+        } catch (ReflectiveOperationException | RuntimeException error) {
             Log.e("RustTalk", "Backspace stays within the keyboard's text", error);
         }
         return view;
@@ -615,8 +616,33 @@ public class MainActivity extends GameActivity {
     private static final int MAX_DELETE = 1 << 16;
 
     private final class DeletingConnection extends InputConnection {
+        /** A Backspace press counted here, whose release is ours too. */
+        private boolean deleting;
+
         DeletingConnection(android.view.View view, Settings settings) {
             super(MainActivity.this, view, settings);
+        }
+
+        // Backspace at the buffer's start isn't deleted by GameTextInput: it would
+        // go to the app as a key, and start the buffer over each time.
+        @Override
+        public boolean onKey(android.view.View view, int code, KeyEvent event) {
+            if (code == KeyEvent.KEYCODE_DEL && getSoftKeyboardActive()) {
+                if (event.getAction() == KeyEvent.ACTION_UP && deleting) {
+                    deleting = false;
+                    return true;
+                }
+                Editable text = getEditable();
+                int start = Selection.getSelectionStart(text);
+                int end = Selection.getSelectionEnd(text);
+                boolean atStart = text.length() == 0 || (start == 0 && end == 0);
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.hasNoModifiers() && atStart) {
+                    deletedBefore += 1;
+                    deleting = true;
+                    return true;
+                }
+            }
+            return super.onKey(view, code, event);
         }
 
         // Backspace (KEYCODE_DEL) also comes here.
