@@ -120,6 +120,8 @@ pub struct Verified {
 
 /// Wraps between refreshes of the still-missing set.
 const WRAP_BATCH: usize = 20;
+/// Wraps posted at once, until the server asks this device to slow down.
+const WRAP_POSTS: usize = 4;
 
 /// The window that shared key work (a rotation, or wraps for a device) is spread over,
 /// one turn per device, and the fewest turns it is cut into: 250 ms apart in small groups.
@@ -856,6 +858,7 @@ impl<'a> KeyClient<'a> {
             // Shuffled so members that wake together start on different devices, and
             // refreshed every 20 wraps to skip needs another member already met.
             pending.shuffle(&mut StdRng::from_seed(*keys::random_key()?));
+            let mut slowed = false;
             while !pending.is_empty() {
                 let rest = pending.split_off(pending.len().min(WRAP_BATCH));
                 let mut posts = Vec::new();
@@ -887,21 +890,38 @@ impl<'a> KeyClient<'a> {
                         commitment: held.commitment,
                     };
                     let envelope = context.wrap(key, device, self.identity)?;
-                    tracing::info!(
-                        person = %fingerprint(device.person_id()),
-                        device = %fingerprint(device.signing_key().as_bytes()),
-                        "wrapping key for device"
-                    );
-                    posts.push(self.request(Method::POST, "/v1/keys")
-                        .json(&json!({"scope": need.scope, "epoch": need.epoch, "device": need.device, "envelope": encode(&envelope)})));
+                    posts.push((
+                        json!({"scope": need.scope, "epoch": need.epoch, "device": need.device, "envelope": encode(&envelope)}),
+                        fingerprint(device.person_id()),
+                        fingerprint(device.signing_key().as_bytes()),
+                    ));
                 }
-                // Posted together, multiplexed on one HTTP/2 connection. The first
+                // Posted a few at a time, multiplexed on one HTTP/2 connection, and one at
+                // a time for the rest of the pass once the server asks to slow down. A
+                // post asked to slow down waits as asked and tries again; any other
                 // failure fails the sync, as when they went one at a time.
-                let mut replies = futures_util::stream::iter(posts)
-                    .map(|post| async move { key_state_raced(post.send().await?).await })
-                    .buffer_unordered(8);
-                while let Some(raced) = replies.next().await {
-                    refetch |= raced?;
+                {
+                    let api = &*self;
+                    let mut replies = futures_util::stream::iter(posts)
+                        .map(|(body, person, device)| async move {
+                            let mut tries = 0;
+                            let reply = super::chat::slowed_down(|| {
+                                tries += 1;
+                                api.request(Method::POST, "/v1/keys").json(&body).send()
+                            })
+                            .await?;
+                            let raced = key_state_raced(reply).await?;
+                            if !raced {
+                                tracing::info!(%person, %device, "wrapped key for device");
+                            }
+                            Ok::<_, anyhow::Error>((raced, tries > 1))
+                        })
+                        .buffer_unordered(if slowed { 1 } else { WRAP_POSTS });
+                    while let Some(reply) = replies.next().await {
+                        let (raced, limited) = reply?;
+                        refetch |= raced;
+                        slowed |= limited;
+                    }
                 }
                 pending = rest;
                 if !pending.is_empty() {
@@ -918,10 +938,9 @@ impl<'a> KeyClient<'a> {
     /// The needs the server lists now: all a refresh between wraps looks at, so it
     /// skips the device list and the checks a full `key_state` makes.
     async fn pending_needs(&self) -> Result<Vec<keys::KeyNeed>> {
-        let state: KeyState = (self.request(Method::GET, "/v1/keys").send().await?)
-            .error_for_status()?
-            .json()
-            .await?;
+        let reply =
+            super::chat::slowed_down(|| self.request(Method::GET, "/v1/keys").send()).await?;
+        let state: KeyState = (reply.error_for_status())?.json().await?;
         Ok(state.pending)
     }
 

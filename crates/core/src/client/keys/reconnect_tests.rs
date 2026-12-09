@@ -158,8 +158,14 @@ async fn answer(
     if status == 0 {
         std::future::pending::<()>().await;
     }
+    // A 429 asks for a second's wait.
+    let retry = if status == 429 {
+        "Retry-After: 1\r\n"
+    } else {
+        ""
+    };
     let reply = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     socket.write_all(reply.as_bytes()).await
@@ -1097,5 +1103,55 @@ async fn wraps_go_out_in_batches_refreshing_only_the_needs() -> Result<()> {
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn wraps_asked_to_slow_down_wait_and_go_on() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    let (words, me) = DeviceIdentity::create("reader")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let (_, newcomer) = DeviceIdentity::create("newcomer")?;
+    let epochs = WRAP_BATCH as i64 + 5;
+    let mut held = Vec::new();
+    for epoch in 1..=epochs {
+        let key = keys::random_key()?;
+        let slot = (space(), epoch);
+        held.push(wrap(
+            SERVER,
+            slot,
+            &key,
+            plain(SERVER, slot, &key),
+            &me,
+            &sibling,
+        )?);
+    }
+    let mut listed = state(&[(space(), epochs)], held);
+    listed.pending = (1..=epochs)
+        .map(|epoch| KeyNeed {
+            scope: space(),
+            epoch,
+            device: encode(newcomer.certificate.signing_key().as_bytes()),
+        })
+        .collect();
+    let listed = serde_json::to_string(&listed)?;
+    api.devices(&[&me, &sibling, &newcomer]);
+    // Both the posts and the refresh between batches are asked to slow down once.
+    let slow = (429, "{}".to_string());
+    api.set(
+        "GET /v1/keys",
+        vec![(200, listed.clone()), slow.clone(), (200, listed)],
+    );
+    api.set(
+        "POST /v1/keys",
+        vec![(200, "{}".into()), slow, (200, "{}".into())],
+    );
+    let started = std::time::Instant::now();
+    connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    assert!(started.elapsed() >= Duration::from_secs(2), "didn't wait");
+    assert_eq!(api.asked("GET /v1/keys"), 3);
+    assert_eq!(api.asked("POST /v1/keys") as i64, epochs + 1);
     Ok(())
 }
