@@ -11,6 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- On Android, Backspace deletes in a filled password field, and the keyboard's Done key always goes to the field you pressed it in, once per press.
 - Key sync asks the server for the channel list once instead of up to three times, so it finishes sooner.
 - During a call, chat messages and status changes no longer make the app redo the call's key work each time, so busy channels use less CPU.
 
