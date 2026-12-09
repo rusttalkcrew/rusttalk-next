@@ -2664,6 +2664,70 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "voice")]
+    #[tokio::test]
+    async fn a_call_rebuilds_its_name_keys_only_when_the_channel_keys_change() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let server = Server::for_test(3, profile.path());
+        let (_, identity) = DeviceIdentity::create("reader")?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let socket = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let events = EventStream::from_raw_socket(
+            tokio_tungstenite::MaybeTlsStream::Plain(crate::route::RouteStream::Direct(socket)),
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let session = Session {
+            token: String::new(),
+            expires_at: 0,
+        };
+        let mut client = KeyClient::from_stream(&server, &identity, &session, None, events)?;
+        let channel = [5; 32];
+        let scope = Scope {
+            kind: Kind::Channel,
+            id: channel,
+        };
+        let hold = |client: &mut KeyClient<'_>, epoch: i64| -> Result<()> {
+            let key = keys::random_key()?;
+            let context = EnvelopeContext::new(server.known_server().server_id, scope, epoch, &key);
+            client.keys.insert(
+                (scope, epoch),
+                HeldKey {
+                    key: key.clone(),
+                    envelope: encode(&context.wrap(&key, &identity.certificate, &identity)?),
+                    sender: *identity.certificate.person_id(),
+                    sender_device: identity.certificate.signing_key().to_bytes(),
+                    commitment: context.commitment,
+                    excluded: Excluded::new(),
+                    pair_bound: false,
+                },
+            );
+            Ok(())
+        };
+        hold(&mut client, 2)?;
+        hold(&mut client, 1)?;
+        let held = client.held_keys(&channel);
+        assert_eq!(held.iter().map(|(e, _)| *e).collect::<Vec<_>>(), [1, 2]);
+
+        // Chat and presence leave the keys alone, so `sync_key` skips the rebuild.
+        let chat = Update::Event(Event::VoiceChanged {
+            channel: encode(&channel),
+            people: None,
+            unknown: None,
+        });
+        client.receive(Message::Text(serde_json::to_string(&chat)?.into()))?;
+        assert_eq!(client.held_keys(&channel), held);
+
+        // A new epoch, or a different key for one, does trigger it.
+        hold(&mut client, 3)?;
+        let rotated = client.held_keys(&channel);
+        assert_ne!(rotated, held);
+        hold(&mut client, 3)?;
+        assert_ne!(client.held_keys(&channel), rotated);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn devices_generation_changes_only_with_the_device_list() -> Result<()> {
         let profile = tempfile::tempdir()?;
