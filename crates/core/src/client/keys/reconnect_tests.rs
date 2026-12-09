@@ -1119,8 +1119,8 @@ async fn wraps_go_out_in_batches_refreshing_only_the_needs() -> Result<()> {
             .collect();
         listed
     };
-    // One need was met by another member before the refresh.
-    let (listed, fresh) = (needs(epochs), needs(epochs - 1));
+    // The rest was met by another member before the refresh.
+    let (listed, fresh) = (needs(epochs), needs(0));
     api.devices(&[&me, &sibling, &newcomer]);
     api.keys(&[listed, fresh]);
     api.set("POST /v1/keys", vec![(200, "{}".into())]);
@@ -1131,12 +1131,16 @@ async fn wraps_go_out_in_batches_refreshing_only_the_needs() -> Result<()> {
         1,
         "devices listed again"
     );
-    let posted = api.asked("POST /v1/keys") as i64;
-    assert!((epochs - 1..=epochs).contains(&posted), "posted {posted}");
+    assert_eq!(
+        api.asked("POST /v1/keys"),
+        WRAP_BATCH,
+        "the refresh kept met needs"
+    );
 
     // A failed post fails the sync, as before.
     let fail = tempfile::tempdir()?;
     let server = api.server(fail.path(), SERVER);
+    api.keys(&[needs(epochs)]);
     api.set("POST /v1/keys", vec![(500, "{}".into())]);
     assert!(
         connect(&server, &me, Some(HashMap::new()), &Verified::default())
@@ -1214,5 +1218,65 @@ async fn wraps_asked_to_slow_down_stop_and_go_on_later() -> Result<()> {
         live.wrap_at
             .is_some_and(|at| at - started > Duration::from_secs(6))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_caller_needing_the_key_gets_it_although_wraps_are_asked_to_slow_down() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    let (words, me) = DeviceIdentity::create("reader")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let (_, newcomer) = DeviceIdentity::create("newcomer")?;
+    let (old, new) = (keys::random_key()?, keys::random_key()?);
+    let (first, second) = ((space(), 1), (space(), 2));
+    // This device made epoch 1, so it wraps it for the newcomer without waiting.
+    let made = wrap(SERVER, first, &old, plain(SERVER, first, &old), &me, &me)?;
+    api.devices(&[&me, &sibling, &newcomer]);
+    api.keys(&[state(&[first], vec![made.clone()])]);
+    let mut live = KeyClient::start_with(
+        &server,
+        &me,
+        &session(),
+        Some(HashMap::new()),
+        events().await?,
+        &Verified::default(),
+        true,
+    )
+    .await?;
+
+    // The server asks for a rotation; the sibling's epoch 2 wins the race.
+    let need = KeyNeed {
+        scope: space(),
+        epoch: 1,
+        device: encode(newcomer.certificate.signing_key().as_bytes()),
+    };
+    let mut rotating = state(&[first], vec![made.clone()]);
+    rotating.scopes[0].rotate = true;
+    rotating.pending = vec![need.clone()];
+    let given = wrap(
+        SERVER,
+        second,
+        &new,
+        plain(SERVER, second, &new),
+        &me,
+        &sibling,
+    )?;
+    let mut rotated = state(&[second], vec![made, given]);
+    rotated.pending = vec![need];
+    api.keys(&[rotating, rotated]);
+    api.set("POST /v1/keys/epochs", vec![(409, "{}".into())]);
+    api.set("POST /v1/keys", vec![(429, "{}".into())]);
+    live.sync_now().await?;
+    assert!(live.current_key(space())? == (2, &new), "not the new key");
+    assert!(live.wrap_at.is_some(), "the wrap wasn't put off");
+
+    // The wrap goes out on the next pass.
+    api.set("POST /v1/keys", vec![(200, "{}".into())]);
+    live.wrap_at = Some(std::time::Instant::now());
+    live.sync().await?;
+    assert_eq!(api.asked("POST /v1/keys"), 2);
+    assert!(live.wrap_at.is_none());
     Ok(())
 }
