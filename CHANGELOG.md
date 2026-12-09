@@ -11,9 +11,13 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- On a new device, a server whose keys haven't arrived yet says "Waiting for keys" with a short hint, instead of showing "New server" and "channel" as if it were empty. Names show as soon as the keys arrive.
+- On phones, Settings → Notifications no longer shows desktop notification switches that did nothing there, and the picture viewer's buttons are bigger and easier to tap.
+- On Android, Backspace deletes in a filled password field, and the keyboard's Done key always goes to the field you pressed it in, once per press.
 - Key sync asks the server for the channel list once instead of up to three times, so it finishes sooner.
 - During a call, chat messages and status changes no longer make the app redo the call's key work each time, so busy channels use less CPU.
 - When someone new joins, the apps already online hand them the keys several at a time instead of one by one, so they can read channels sooner.
+- When the server is busy, a change you make counts once against the rate limit instead of twice, so busy servers slow you down less often.
 
 ## v0.15.0 - 2026-12-07
 

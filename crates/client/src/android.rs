@@ -212,6 +212,62 @@ pub fn keyboard_plan(ime: bool, shown: bool, inset: i32, settling: bool) -> Keyb
     }
 }
 
+/// What the keyboard did besides editing its buffer, as MainActivity counts it
+/// for field `owner` (a focus move): Done presses, and characters Backspace
+/// deleted before the buffer's start.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Counted {
+    pub owner: u64,
+    pub done: i32,
+    pub deleted: i32,
+}
+
+/// How much of `Counted` the focused field got so far.
+#[derive(Default)]
+pub struct Given {
+    owner: u64,
+    done: i32,
+    deleted: i32,
+}
+
+/// What is new for the focused field.
+#[derive(Debug, Default, PartialEq)]
+pub struct New {
+    /// Characters to delete before the cursor.
+    pub deleted: usize,
+    /// Press Enter: one Done press a frame, so each is its own submit.
+    pub enter: bool,
+    /// More presses wait for the next frame.
+    pub more: bool,
+}
+
+impl Given {
+    /// What `counted` holds that field `owner` hasn't had. Counts for an earlier
+    /// field are never given to this one.
+    pub fn take(&mut self, owner: u64, counted: Counted) -> New {
+        if counted.owner != owner {
+            return New::default();
+        }
+        if self.owner != owner {
+            *self = Self {
+                owner,
+                ..Self::default()
+            };
+        }
+        let deleted = usize::try_from(counted.deleted - self.deleted).unwrap_or(0);
+        self.deleted = self.deleted.max(counted.deleted);
+        let enter = counted.done > self.done;
+        if enter {
+            self.done += 1;
+        }
+        New {
+            deleted,
+            enter,
+            more: counted.done > self.done,
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 mod activity {
     use std::{
@@ -249,7 +305,10 @@ mod activity {
         window::WindowId,
     };
 
-    use super::{KEYBOARD_CHECK, MAX_TYPED, NATIVE_BUFFER, copied, keyboard_plan, whole_chars};
+    use super::{
+        Counted, Given, KEYBOARD_CHECK, MAX_TYPED, NATIVE_BUFFER, copied, keyboard_plan,
+        whole_chars,
+    };
     use crate::keyboard::{
         Bridge, Buffer, Focus, Kind, Step, cursor, forget_shared, has_shared, set_cursor, start,
         wipe_text,
@@ -275,9 +334,6 @@ mod activity {
     static KEYBOARD: LazyLock<Mutex<Keyboard>> = LazyLock::new(Mutex::default);
     /// The buffer as last read on the Java thread.
     static READ: Mutex<Option<Read>> = Mutex::new(None);
-    /// The action key count when focus last moved, for start-over number `.0`
-    /// of focus: later presses belong to the newly focused field.
-    static FOCUS_ACTIONS: Mutex<Option<(u64, i32)>> = Mutex::new(None);
     /// System bars, display cutout and keyboard, in pixels: left, top, right, bottom.
     static INSETS: Mutex<[i32; 4]> = Mutex::new([0; 4]);
     /// The window or the keyboard changed: follow the insets for a moment.
@@ -308,12 +364,12 @@ mod activity {
     /// activity's window waits too, and Android calls it not responding after 5 s.
     const SEND_GRACE: Duration = Duration::from_secs(4);
 
-    /// The buffer and the count of action key presses, read together.
+    /// The buffer and what MainActivity counted, read together.
     #[derive(Clone)]
     struct Read {
         generation: u64,
         buffer: Buffer,
-        actions: i32,
+        counted: Counted,
     }
 
     struct Keyboard {
@@ -329,10 +385,10 @@ mod activity {
         generation: u64,
         confirmed: bool,
         sent: Instant,
-        /// Focus moves so far, and the action key presses turned into Enter for the
-        /// focused field (unknown until the Java thread said how many there were).
+        /// Focus moves so far, which number the focused field for MainActivity's
+        /// counts, and how much of them it got.
         focus_moves: u64,
-        actions: Option<i32>,
+        given: Given,
         ime: bool,
         /// The keyboard was seen up for the focused field (`keyboard_plan`).
         shown: bool,
@@ -354,7 +410,7 @@ mod activity {
                 confirmed: true,
                 sent: Instant::now(),
                 focus_moves: 0,
-                actions: None,
+                given: Given::default(),
                 ime: false,
                 shown: false,
                 insets_until: Instant::now(),
@@ -377,7 +433,6 @@ mod activity {
             self.waited = 0;
             self.confirmed = true;
             self.focus_moves += 1;
-            self.actions = None;
         }
 
         /// Put the bridge's buffer into the keyboard's, as start-over `generation`.
@@ -389,10 +444,10 @@ mod activity {
             self.sent = Instant::now();
             let (text, selection) = self.bridge.buffer().to_java();
             let (generation, ctx) = (self.generation, ctx.clone());
-            on_java_thread(app, move |input, actions| {
+            on_java_thread(app, move |input, counted| {
                 // SAFETY: `input` is live on this thread; the text ends in NUL.
                 unsafe { set_state(input, &text, selection) };
-                read_back(input, generation, actions, &ctx);
+                read_back(input, generation, counted, &ctx);
             });
         }
     }
@@ -905,27 +960,27 @@ mod activity {
     }
 
     /// Read the buffer for the frame that sent start-over `generation`.
-    fn read_back(input: *mut c_void, generation: u64, actions: i32, ctx: &egui::Context) {
+    fn read_back(input: *mut c_void, generation: u64, counted: Counted, ctx: &egui::Context) {
         // SAFETY: called on the Java thread with a live `input`.
         let Some(buffer) = (unsafe { read_state(input) }) else {
             return;
         };
         let mut read = lock(&READ);
         let changed = read.as_ref().is_none_or(|old| {
-            old.generation != generation || old.actions != actions || old.buffer != buffer
+            old.generation != generation || old.counted != counted || old.buffer != buffer
         });
         if changed {
             *read = Some(Read {
                 generation,
                 buffer,
-                actions,
+                counted,
             });
             ctx.request_repaint();
         }
     }
 
-    /// This activity's GameTextInput and the action key count; on the Java thread.
-    fn text_input(app: &AndroidApp) -> Option<(*mut c_void, i32)> {
+    /// This activity's GameTextInput and MainActivity's counts; on the Java thread.
+    fn text_input(app: &AndroidApp) -> Option<(*mut c_void, Counted)> {
         let found = java(app, |env, activity| {
             // This activity's GameActivity, unless a newer one took over.
             // (`getGameActivityNativeHandle` returns 0 for the current one.)
@@ -938,18 +993,27 @@ mod activity {
                 )?
                 .l()?;
             if !env.is_same_object(&owner, activity)? {
-                return Ok((0, 0));
+                return Ok((0, Counted::default()));
             }
             let handle = env
                 .get_static_field(&class, jni_str!("nativeHandle"), jni_sig!("J"))?
                 .j()?;
-            // MainActivity counts the Done key, which winit drops.
-            let actions = env
-                .get_static_field(&class, jni_str!("editorActions"), jni_sig!("I"))?
-                .i()?;
-            Ok((handle, actions))
+            // MainActivity counts the Done key, which winit drops, and deletions
+            // before the buffer.
+            let counted = Counted {
+                owner: env
+                    .get_static_field(&class, jni_str!("editorOwner"), jni_sig!("J"))?
+                    .j()? as u64,
+                done: env
+                    .get_static_field(&class, jni_str!("editorActions"), jni_sig!("I"))?
+                    .i()?,
+                deleted: env
+                    .get_static_field(&class, jni_str!("deletedBefore"), jni_sig!("I"))?
+                    .i()?,
+            };
+            Ok((handle, counted))
         });
-        let (handle, actions) = match found {
+        let (handle, counted) = match found {
             Ok((0, _)) => return None,
             Ok(found) => found,
             Err(error) => {
@@ -959,16 +1023,16 @@ mod activity {
         };
         // SAFETY: the live GameActivity; it is only freed on this thread.
         let input = unsafe { GameActivity_getTextInput(handle as *const c_void) };
-        (!input.is_null()).then_some((input, actions))
+        (!input.is_null()).then_some((input, counted))
     }
 
-    /// Run `f` with GameTextInput and the action key count on the Java thread,
+    /// Run `f` with GameTextInput and MainActivity's counts on the Java thread,
     /// where the keyboard edits the buffer.
-    fn on_java_thread(app: &AndroidApp, f: impl FnOnce(*mut c_void, i32) + Send + 'static) {
+    fn on_java_thread(app: &AndroidApp, f: impl FnOnce(*mut c_void, Counted) + Send + 'static) {
         let main = app.clone();
         app.run_on_java_main_thread(Box::new(move || {
-            if let Some((input, actions)) = text_input(&main) {
-                f(input, actions);
+            if let Some((input, counted)) = text_input(&main) {
+                f(input, counted);
             }
         }));
     }
@@ -992,8 +1056,19 @@ mod activity {
                             tracing::warn!(%error, "set up the keyboard");
                         }
                     }
-                    (Step::CountActions, Some((_, actions))) => {
-                        *lock(&FOCUS_ACTIONS) = Some((moves, actions));
+                    (Step::CountActions, _) => {
+                        if let Err(error) = java(&main, |env, activity| {
+                            let class = env.get_object_class(activity)?;
+                            env.call_static_method(
+                                &class,
+                                jni_str!("editorOwner"),
+                                jni_sig!("(J)V"),
+                                &[JValue::Long(moves as i64)],
+                            )?
+                            .v()
+                        }) {
+                            tracing::warn!(%error, "count the keyboard's presses");
+                        }
                     }
                     _ => {}
                 }
@@ -1183,12 +1258,6 @@ mod activity {
             keyboard.send(app, ctx, false);
             return;
         }
-        if keyboard.actions.is_none()
-            && let Some((moves, actions)) = *lock(&FOCUS_ACTIONS)
-            && moves == keyboard.focus_moves
-        {
-            keyboard.actions = Some(actions);
-        }
         let read = lock(&READ)
             .clone()
             .filter(|read| read.generation == keyboard.generation);
@@ -1218,18 +1287,21 @@ mod activity {
                 return;
             }
             // Each press once, for the field focused when it came.
-            if let Some(seen) = keyboard.actions
-                && read.actions > seen
-            {
-                for _ in seen..read.actions {
-                    enter(&mut raw_input.events);
-                }
-                keyboard.actions = Some(read.actions);
+            let owner = keyboard.focus_moves;
+            let new = keyboard.given.take(owner, read.counted);
+            keyboard
+                .bridge
+                .delete_before(new.deleted, &mut raw_input.events);
+            if new.enter {
+                enter(&mut raw_input.events);
+            }
+            if new.more {
+                ctx.request_repaint();
             }
         }
         let (generation, ctx) = (keyboard.generation, ctx.clone());
-        on_java_thread(app, move |input, actions| {
-            read_back(input, generation, actions, &ctx)
+        on_java_thread(app, move |input, counted| {
+            read_back(input, generation, counted, &ctx)
         });
     }
 
@@ -1477,6 +1549,42 @@ mod tests {
             keyboard_plan(false, false, 800, false),
             plan(false, false, None)
         );
+    }
+
+    #[test]
+    fn done_presses_go_one_a_frame_to_their_own_field() {
+        let counted = |owner, done, deleted| Counted {
+            owner,
+            done,
+            deleted,
+        };
+        let mut given = Given::default();
+        // Counted for field 1 while field 2 has focus: never given to it.
+        assert_eq!(given.take(2, counted(1, 1, 3)), New::default());
+        // MainActivity starts over for field 2; two presses between polls are
+        // two submits, a frame apart.
+        assert_eq!(given.take(2, counted(2, 0, 0)), New::default());
+        let first = given.take(2, counted(2, 2, 1));
+        assert_eq!(
+            first,
+            New {
+                deleted: 1,
+                enter: true,
+                more: true
+            }
+        );
+        let second = given.take(2, counted(2, 2, 1));
+        assert_eq!(
+            second,
+            New {
+                deleted: 0,
+                enter: true,
+                more: false
+            }
+        );
+        assert_eq!(given.take(2, counted(2, 2, 1)), New::default());
+        // Field 3 counts from nothing again.
+        assert_eq!(given.take(3, counted(3, 0, 2)).deleted, 2);
     }
 
     #[test]
