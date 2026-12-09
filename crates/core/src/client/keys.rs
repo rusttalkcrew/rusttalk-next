@@ -592,10 +592,12 @@ impl<'a> KeyClient<'a> {
         let mut attempted = HashSet::new();
         loop {
             let state = self.key_state().await?;
+            // Fetched once each pass, when a step first needs it.
+            let mut catalog = None;
             self.checked_removals = false;
             self.changes.borrow_and_update();
-            let sibling =
-                self.create_protected_epochs && self.find_rotations(&state.scopes).await?;
+            let sibling = self.create_protected_epochs
+                && self.find_rotations(&state.scopes, &mut catalog).await?;
             self.checked_removals = true;
             let missing: HashSet<_> = state
                 .scopes
@@ -688,7 +690,7 @@ impl<'a> KeyClient<'a> {
                 {
                     learned = true;
                     let key = key.clone();
-                    self.learn_dms().await?;
+                    self.learn_dms(&mut catalog).await?;
                     let bound = self.pair_bound(&context, &key, &wrapped.excluded);
                     opened = Ok((key, bound));
                 }
@@ -834,7 +836,7 @@ impl<'a> KeyClient<'a> {
             let mut pending = state.pending;
             if pending.iter().any(|need| need.scope.kind == Kind::Channel) {
                 // Learn which channels are DMs before wrapping any channel key.
-                self.learn_dms().await?;
+                self.learn_dms(&mut catalog).await?;
             }
             pending.retain(|need| {
                 self.keys
@@ -1496,8 +1498,9 @@ impl<'a> KeyClient<'a> {
     }
 
     /// Pin the DMs the catalog lists. One pinned to someone else keeps its pin.
-    pub(super) async fn learn_dms(&mut self) -> Result<()> {
-        for channel in self.catalog().await?.channels {
+    /// `catalog` is the one this sync pass already fetched, if any.
+    pub(super) async fn learn_dms(&mut self, catalog: &mut Option<super::Catalog>) -> Result<()> {
+        for channel in &self.catalog_once(catalog).await?.channels {
             if channel.kind == "dm"
                 && let Some(peer) = channel.peer.as_deref()
                 && !self.bind_dm(channel.id, decode(peer)?)
@@ -1506,6 +1509,17 @@ impl<'a> KeyClient<'a> {
             }
         }
         Ok(())
+    }
+
+    /// `catalog`, fetched now unless it already was: one fetch serves a whole sync pass.
+    pub(super) async fn catalog_once<'c>(
+        &self,
+        catalog: &'c mut Option<super::Catalog>,
+    ) -> Result<&'c super::Catalog> {
+        if catalog.is_none() {
+            *catalog = Some(self.catalog().await?);
+        }
+        Ok(catalog.as_ref().expect("just fetched"))
     }
 
     pub(super) async fn sync_devices(&mut self) -> Result<()> {
