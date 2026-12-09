@@ -3,7 +3,15 @@
 <!--
 One source for the in-app "What's new" page and the website roadmap's Shipped timeline.
 Format (parsed by crates/client/src/whats_new.rs, keep it strict):
-  - `## Unreleased
+  - `## Unreleased` first, then `## vX.Y.Z - YYYY-MM-DD`, newest first.
+  - Under each heading only `- ` bullets, one line each, short and user-facing.
+Every user-visible change adds one line under Unreleased in the same PR. A release moves
+Unreleased under the new version and date.
+-->
+
+## Unreleased
+
+- Key sync asks the server for the channel list once instead of up to three times, so it finishes sooner.
 
 ## v0.15.0 - 2026-12-07
 
