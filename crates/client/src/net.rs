@@ -952,9 +952,10 @@ struct State {
     /// What `last` was built from, so a notice can refetch only the part it changed.
     raw: Option<directory::Sources>,
     order_unavailable: bool,
-    /// Whether `last` was built with the space key and could read every server,
-    /// category and channel name.
+    /// Whether `last` was built with the space key.
     named: bool,
+    /// Space key epochs that server, category or channel names in `last` wait for.
+    waiting_epochs: HashSet<i64>,
     /// Whether this server advertised an uninitialized, empty own avatar eligible for default repair.
     avatar_uninitialized: bool,
     /// A picture selected while this server was still waiting for the space key.
@@ -2011,6 +2012,9 @@ async fn serve(
                     match synced {
                         Ok(()) => {
                             save_pins(ctx, url, client, state);
+                            if let Err(error) = reload_names(ctx, url, client, state).await {
+                                tracing::warn!(%error, "reloading names after wrapping keys failed");
+                            }
                             if let Err(error) = retry_messages(ctx, url, client, state).await {
                                 tracing::warn!(%error, "retrying messages after wrapping keys failed");
                             }
@@ -3256,11 +3260,7 @@ async fn on_event(
         Event::KeysNeeded(_) => {
             // Key work may have re-keyed a DM.
             save_pins(ctx, url, client, state);
-            // Names stay unreadable until their keys arrive, which can be after the first
-            // load; older epochs can come after the current one (#834).
-            if !state.named && client.has_space_key() {
-                directory(ctx, url, client, state).await?;
-            }
+            reload_names(ctx, url, client, state).await?;
             retry_messages(ctx, url, client, state).await?;
             set_display_name(ctx, client, state).await;
             publish_selected_avatar(ctx, client, state).await;
@@ -3296,6 +3296,28 @@ async fn on_event(
         Event::RotateNeeded { .. } => {}
     }
     Ok(())
+}
+
+/// Names stay unreadable until their keys arrive, which can be after the first load:
+/// reload once the space key or a key a name waits for is here. An older epoch can come
+/// before the current one, so each waiting epoch counts on its own (#834).
+async fn reload_names(
+    ctx: &Ctx,
+    url: &Url,
+    client: &mut KeyClient<'_>,
+    state: &mut State,
+) -> Result<()> {
+    let space = client.space();
+    let arrived = |epoch| client.key(space, epoch).is_some();
+    if (!state.named && client.has_space_key()) || names_unlocked(&state.waiting_epochs, arrived) {
+        directory(ctx, url, client, state).await?;
+    }
+    Ok(())
+}
+
+/// Whether a key arrived for one of the epochs names wait for.
+fn names_unlocked(waiting: &HashSet<i64>, held: impl Fn(i64) -> bool) -> bool {
+    waiting.iter().any(|&epoch| held(epoch))
 }
 
 async fn retry_messages(
@@ -4962,6 +4984,27 @@ mod protocol_tests {
         )
         .await;
         assert!(matches!(outcome, RecoveryWait::Quit));
+    }
+}
+
+#[cfg(test)]
+mod names_tests {
+    use super::*;
+
+    /// Names reload once a key they wait for is here, also an older epoch arriving before
+    /// the current one; other keys arriving don't reload them (#834).
+    #[test]
+    fn names_reload_only_for_the_keys_they_wait_for() {
+        let waiting = HashSet::from([1]);
+        assert!(
+            !names_unlocked(&waiting, |epoch| epoch == 3),
+            "an unrelated key"
+        );
+        assert!(
+            names_unlocked(&waiting, |epoch| epoch == 1),
+            "the old epoch, current still missing"
+        );
+        assert!(!names_unlocked(&HashSet::new(), |_| true), "nothing waits");
     }
 }
 

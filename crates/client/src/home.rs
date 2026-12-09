@@ -3356,7 +3356,7 @@ fn server_button(ui: &mut Ui, home: &mut Home, index: usize) -> Response {
     // when a sync moves another server into this place.
     let button = ui.push_id(server.known.server_id, |ui| match &server.dir.icon {
         Some(icon) => rail_icon(ui, icon, selected),
-        None if server.dir.keys_pending => rail_button(ui, "🔒", selected),
+        None if server.dir.server_name_pending => rail_button(ui, "🔒", selected),
         None => rail_button(ui, &initials(server.name()), selected),
     });
     let button = rail_order::draggable(button.inner);
@@ -3833,7 +3833,7 @@ fn channel_list(ui: &mut Ui, home: &mut Home, index: usize) {
     if server.dir.keys_pending {
         ui.add(Label::new(ui::caption(t!("server.keys_pending_help"))).wrap());
     }
-    if online && perms.owner && server.dir.name.is_none() && !server.dir.keys_pending {
+    if online && perms.owner && server.dir.name.is_none() && !server.dir.server_name_pending {
         ui.add_space(6.0);
         if ui::primary(ui, t!("home.name_your_server")).clicked() {
             home.dialog = Some(Dialog::ServerName(index, String::new()));

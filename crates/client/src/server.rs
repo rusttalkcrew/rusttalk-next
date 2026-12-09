@@ -210,7 +210,7 @@ impl Server {
     pub fn name(&self) -> &str {
         match &self.dir.name {
             Some(name) => name,
-            None if self.dir.keys_pending => t!("server.keys_pending"),
+            None if self.dir.server_name_pending => t!("server.keys_pending"),
             None => &self.label,
         }
     }
@@ -370,6 +370,8 @@ pub struct Directory {
     /// The server, a category or a channel has a name sealed under a key this device
     /// hasn't received yet (a new device waiting for another one to share it).
     pub keys_pending: bool,
+    /// The server's own name is one of them: it has a name, just not readable yet.
+    pub server_name_pending: bool,
     pub me: Id,
     pub perms: Perms,
     pub categories: Vec<Category>,

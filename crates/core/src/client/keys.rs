@@ -465,6 +465,14 @@ impl<'a> KeyClient<'a> {
         self.keys.get(&(scope, epoch)).map(|held| &held.key)
     }
 
+    /// The newest epoch the server lists for a scope, whether its key is held here or not.
+    pub fn latest_epoch(&self, scope: Scope) -> Option<i64> {
+        (self.scopes.iter())
+            .filter(|state| state.scope == scope)
+            .map(|state| state.epoch)
+            .max()
+    }
+
     /// Every verified epoch key held for a scope.
     #[cfg(feature = "voice")]
     pub(super) fn epoch_keys(&self, scope: Scope) -> impl Iterator<Item = (i64, &Key)> {
