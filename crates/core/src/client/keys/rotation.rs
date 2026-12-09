@@ -209,7 +209,11 @@ fn could_read(
 }
 
 impl KeyClient<'_> {
-    pub(super) async fn find_rotations(&mut self, scopes: &[ScopeState]) -> Result<bool> {
+    pub(super) async fn find_rotations(
+        &mut self,
+        scopes: &[ScopeState],
+        catalog: &mut Option<crate::client::Catalog>,
+    ) -> Result<bool> {
         let me = *self.identity.certificate.person_id();
         let mut removed = Vec::new();
         let mut own = false;
@@ -242,7 +246,7 @@ impl KeyClient<'_> {
         if removed.is_empty() {
             return Ok(false);
         }
-        let catalog = self.catalog().await?;
+        let catalog = self.catalog_once(catalog).await?;
         let members: Vec<Member> = self
             .request(Method::GET, "/v1/members")
             .send()
