@@ -186,6 +186,9 @@ pub struct Limits {
     buckets: Mutex<Buckets>,
     #[cfg(test)]
     pub(crate) off: bool,
+    /// How many requests were charged, so tests can count them.
+    #[cfg(test)]
+    pub(crate) requests: std::sync::atomic::AtomicUsize,
 }
 
 const PRESETS: [RateLimitPreset; 3] = [
@@ -202,6 +205,8 @@ impl Limits {
             buckets: Mutex::default(),
             #[cfg(test)]
             off: false,
+            #[cfg(test)]
+            requests: Default::default(),
         };
         limits.store(saved);
         limits
@@ -285,6 +290,8 @@ impl Limits {
 
     /// Any authenticated request: the ceiling per session and per address.
     pub fn request(&self, actor: &Actor) -> ApiResult<()> {
+        #[cfg(test)]
+        self.requests.fetch_add(1, Ordering::Relaxed);
         let rate = rate(self.preset(), None);
         let session = Key::Session(actor.session_id.clone());
         self.take(&actor.person, session, 1.0, rate)?;
