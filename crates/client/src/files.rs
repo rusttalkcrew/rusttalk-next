@@ -2518,14 +2518,24 @@ fn download(ui: &mut Ui, files: &mut Files, address: &Url, file: &Attachment) {
     }
 }
 
+/// How big the viewer's round buttons are: a full tap target on a touch screen.
+fn tool_side(ctx: &egui::Context) -> f32 {
+    if ui::TOUCH || ctx.input(|input| input.has_touch_screen()) {
+        ui::TOUCH_TARGET
+    } else {
+        36.0
+    }
+}
+
 /// A round toolbar button in the viewer, named for screen readers.
 fn tool(ui: &mut Ui, icon: &str, label: &str) -> Response {
+    let side = tool_side(ui.ctx());
     let button = ui
         .add(
             egui::Button::new(RichText::new(icon).size(18.0).color(ON_FILL))
                 .fill(OVERLAY_BUTTON)
-                .corner_radius(18)
-                .min_size(Vec2::splat(36.0)),
+                .corner_radius(side / 2.0)
+                .min_size(Vec2::splat(side)),
         )
         .on_hover_text(label);
     button.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
@@ -2781,7 +2791,7 @@ pub fn viewer(ctx: &egui::Context, files: &mut Files) {
                     ui.put(place, egui::Label::new(text).selectable(false));
                 }
                 if let Some((at, count, _)) = album.as_ref().filter(|_| touch || pointer) {
-                    let side = Vec2::splat(36.0);
+                    let side = Vec2::splat(tool_side(ctx));
                     let middle = stage.center().y - side.y / 2.0;
                     let arrows = [
                         (*at > 0, stage.left(), "⏴", t!("gallery.previous"), -1),
@@ -2959,6 +2969,35 @@ mod tests {
                 _ => None,
             })
             .expect("painted image")
+    }
+
+    #[test]
+    fn viewer_tools_are_full_tap_targets_on_touch_screens() {
+        for touch in [false, true] {
+            let mut harness = lightbox_size(true, Vec2::new(390.0, 844.0));
+            let image = painted_image(&harness);
+            // A tap on the picture tells the viewer this is a touch screen.
+            click(&mut harness, image.center(), touch);
+            assert!(harness.state().viewer.is_some());
+            let side = if touch { ui::TOUCH_TARGET } else { 36.0 };
+            let tools = [
+                t!("common.close"),
+                t!("files.rotate"),
+                t!("files.zoom_out"),
+                t!("files.zoom_in"),
+            ];
+            for label in tools {
+                let rect = harness.get_by_label(label).rect();
+                assert!(
+                    rect.width() >= side && rect.height() >= side,
+                    "{label}: {rect:?}"
+                );
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= 390.0,
+                    "{label} on screen"
+                );
+            }
+        }
     }
 
     #[test]
