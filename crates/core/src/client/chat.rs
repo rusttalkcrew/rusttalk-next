@@ -904,7 +904,7 @@ const SLOW_DOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Send a request again after a 429 once its `Retry-After` has passed, a few times;
 /// the last answer is returned as it is.
-pub(super) async fn slowed_down<F, Fut>(mut send: F) -> reqwest::Result<reqwest::Response>
+async fn slowed_down<F, Fut>(mut send: F) -> reqwest::Result<reqwest::Response>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,

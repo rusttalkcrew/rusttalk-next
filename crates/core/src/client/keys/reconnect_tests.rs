@@ -158,9 +158,9 @@ async fn answer(
     if status == 0 {
         std::future::pending::<()>().await;
     }
-    // A 429 asks for a second's wait.
+    // A 429 asks for a seven seconds' wait.
     let retry = if status == 429 {
-        "Retry-After: 1\r\n"
+        "Retry-After: 7\r\n"
     } else {
         ""
     };
@@ -1147,7 +1147,7 @@ async fn wraps_go_out_in_batches_refreshing_only_the_needs() -> Result<()> {
 }
 
 #[tokio::test]
-async fn wraps_asked_to_slow_down_wait_and_go_on() -> Result<()> {
+async fn wraps_asked_to_slow_down_stop_and_go_on_later() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let api = Api::start().await?;
     let server = api.server(profile.path(), SERVER);
@@ -1176,22 +1176,43 @@ async fn wraps_asked_to_slow_down_wait_and_go_on() -> Result<()> {
             device: encode(newcomer.certificate.signing_key().as_bytes()),
         })
         .collect();
-    let listed = serde_json::to_string(&listed)?;
+    let listed = (200, serde_json::to_string(&listed)?);
+    let (ok, slow) = ((200, "{}".to_string()), (429, "{}".to_string()));
     api.devices(&[&me, &sibling, &newcomer]);
-    // Both the posts and the refresh between batches are asked to slow down once.
-    let slow = (429, "{}".to_string());
-    api.set(
-        "GET /v1/keys",
-        vec![(200, listed.clone()), slow.clone(), (200, listed)],
-    );
+    api.set("GET /v1/keys", vec![listed.clone()]);
+    // The third post is asked to slow down: the posts not sent yet stop.
     api.set(
         "POST /v1/keys",
-        vec![(200, "{}".into()), slow, (200, "{}".into())],
+        vec![ok.clone(), ok.clone(), slow.clone(), ok.clone()],
     );
     let started = std::time::Instant::now();
-    connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
-    assert!(started.elapsed() >= Duration::from_secs(2), "didn't wait");
-    assert_eq!(api.asked("GET /v1/keys"), 3);
-    assert_eq!(api.asked("POST /v1/keys") as i64, epochs + 1);
+    let mut live = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "waited {elapsed:?}");
+    let posted = api.asked("POST /v1/keys");
+    assert!((3..WRAP_BATCH).contains(&posted), "posted {posted}");
+    let due = live.wrap_at.expect("the rest wasn't scheduled") - started;
+    assert!(due > Duration::from_secs(6) && due <= Duration::from_secs(8));
+
+    // The next pass, once due, wraps what the server still lists, without the pause.
+    live.wrap_at = Some(std::time::Instant::now());
+    live.sync().await?;
+    assert_eq!(api.asked("POST /v1/keys"), posted + epochs as usize);
+    assert!(live.wrap_at.is_none());
+
+    // A refresh between batches asked to slow down ends the pass the same way.
+    api.set("GET /v1/keys", vec![listed.clone(), slow, listed]);
+    live.wrap_at = Some(std::time::Instant::now());
+    let started = std::time::Instant::now();
+    live.sync().await?;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        api.asked("POST /v1/keys"),
+        posted + (epochs as usize) + WRAP_BATCH
+    );
+    assert!(
+        live.wrap_at
+            .is_some_and(|at| at - started > Duration::from_secs(6))
+    );
     Ok(())
 }

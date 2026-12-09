@@ -120,8 +120,10 @@ pub struct Verified {
 
 /// Wraps between refreshes of the still-missing set.
 const WRAP_BATCH: usize = 20;
-/// Wraps posted at once, until the server asks this device to slow down.
+/// Wraps posted at once.
 const WRAP_POSTS: usize = 4;
+/// The longest a 429 puts the rest of the wraps off for.
+const WRAP_SLOW_DOWN_MAX: Duration = Duration::from_secs(60);
 
 /// The window that shared key work (a rotation, or wraps for a device) is spread over,
 /// one turn per device, and the fewest turns it is cut into: 250 ms apart in small groups.
@@ -592,8 +594,16 @@ impl<'a> KeyClient<'a> {
     async fn reconcile(&mut self, connecting: bool, paused: bool, urgent: bool) -> Result<()> {
         let mut waited = false;
         let mut attempted = HashSet::new();
+        let mut wrapped = false;
         loop {
-            let state = self.key_state().await?;
+            let state = match self.key_state().await {
+                // Asked to slow down after wrapping: the wraps went out, the rest waits.
+                Err(error) if wrapped && let Some(wait) = slow_down(&error) => {
+                    self.wrap_later(wait);
+                    return Ok(());
+                }
+                state => state?,
+            };
             // Fetched once each pass, when a step first needs it.
             let mut catalog = None;
             self.checked_removals = false;
@@ -862,14 +872,21 @@ impl<'a> KeyClient<'a> {
                     pending.clear();
                 } else {
                     tokio::time::sleep(pause).await;
-                    let fresh = self.pending_needs().await?;
-                    pending.retain(|need| fresh.contains(need));
+                    match self.pending_needs().await {
+                        Err(error) if let Some(wait) = slow_down(&error) => {
+                            self.wrap_later(wait);
+                            return Ok(());
+                        }
+                        fresh => {
+                            let fresh = fresh?;
+                            pending.retain(|need| fresh.contains(need));
+                        }
+                    }
                 }
             }
             // Shuffled so members that wake together start on different devices, and
             // refreshed every 20 wraps to skip needs another member already met.
             pending.shuffle(&mut StdRng::from_seed(*keys::random_key()?));
-            let mut slowed = false;
             while !pending.is_empty() {
                 let rest = pending.split_off(pending.len().min(WRAP_BATCH));
                 let mut posts = Vec::new();
@@ -907,37 +924,58 @@ impl<'a> KeyClient<'a> {
                         fingerprint(device.signing_key().as_bytes()),
                     ));
                 }
-                // Posted a few at a time, multiplexed on one HTTP/2 connection, and one at
-                // a time for the rest of the pass once the server asks to slow down. A
-                // post asked to slow down waits as asked and tries again; any other
+                wrapped |= !posts.is_empty();
+                // Posted a few at a time, multiplexed on one HTTP/2 connection. Asked to
+                // slow down, the posts not sent yet stop and the rest waits for a later
+                // sync (`Step::Wrap`), so the connection never waits here. Any other
                 // failure fails the sync, as when they went one at a time.
+                let mut limited = None;
                 {
                     let api = &*self;
+                    let stop = &std::sync::atomic::AtomicBool::new(false);
                     let mut replies = futures_util::stream::iter(posts)
                         .map(|(body, person, device)| async move {
-                            let mut tries = 0;
-                            let reply = super::chat::slowed_down(|| {
-                                tries += 1;
-                                api.request(Method::POST, "/v1/keys").json(&body).send()
-                            })
-                            .await?;
+                            if stop.load(Ordering::Relaxed) {
+                                return Ok((false, None));
+                            }
+                            let reply = (api.request(Method::POST, "/v1/keys").json(&body))
+                                .send()
+                                .await?;
+                            if let Some(super::RateLimited(wait)) =
+                                super::RateLimited::from_response(&reply)
+                            {
+                                stop.store(true, Ordering::Relaxed);
+                                return Ok((false, Some(wait)));
+                            }
                             let raced = key_state_raced(reply).await?;
                             if !raced {
                                 tracing::info!(%person, %device, "wrapped key for device");
                             }
-                            Ok::<_, anyhow::Error>((raced, tries > 1))
+                            Ok::<_, anyhow::Error>((raced, None))
                         })
-                        .buffer_unordered(if slowed { 1 } else { WRAP_POSTS });
+                        .buffer_unordered(WRAP_POSTS);
                     while let Some(reply) = replies.next().await {
-                        let (raced, limited) = reply?;
+                        let (raced, wait) = reply?;
                         refetch |= raced;
-                        slowed |= limited;
+                        limited = limited.max(wait);
                     }
+                }
+                if let Some(wait) = limited {
+                    self.wrap_later(wait);
+                    return Ok(());
                 }
                 pending = rest;
                 if !pending.is_empty() {
-                    let fresh = self.pending_needs().await?;
-                    pending.retain(|need| fresh.contains(need));
+                    match self.pending_needs().await {
+                        Err(error) if let Some(wait) = slow_down(&error) => {
+                            self.wrap_later(wait);
+                            return Ok(());
+                        }
+                        fresh => {
+                            let fresh = fresh?;
+                            pending.retain(|need| fresh.contains(need));
+                        }
+                    }
                 }
             }
             if !refetch && !self.changes.has_changed()? {
@@ -949,10 +987,17 @@ impl<'a> KeyClient<'a> {
     /// The needs the server lists now: all a refresh between wraps looks at, so it
     /// skips the device list and the checks a full `key_state` makes.
     async fn pending_needs(&self) -> Result<Vec<keys::KeyNeed>> {
-        let reply =
-            super::chat::slowed_down(|| self.request(Method::GET, "/v1/keys").send()).await?;
-        let state: KeyState = (reply.error_for_status())?.json().await?;
+        let reply = self.request(Method::GET, "/v1/keys").send().await?;
+        let state: KeyState = super::RateLimited::check(reply)?.json().await?;
         Ok(state.pending)
+    }
+
+    /// The server asked to slow down mid-wrap: the next `Step::Wrap` (or any sync after
+    /// `wait`) wraps the rest, right away, without the pause.
+    fn wrap_later(&mut self, wait: Duration) {
+        tracing::info!(?wait, "asked to slow down; wrapping the rest later");
+        let wait = wait.clamp(Duration::from_secs(1), WRAP_SLOW_DOWN_MAX);
+        self.wrap_at = Some(std::time::Instant::now() + wait);
     }
 
     async fn key_state(&mut self) -> Result<KeyState> {
@@ -960,7 +1005,10 @@ impl<'a> KeyClient<'a> {
         let keys = self.request(Method::GET, "/v1/keys").send();
         let devices = self.request(Method::GET, "/v1/member-devices").send();
         let (state, devices) = tokio::try_join!(
-            async { Ok::<KeyState, anyhow::Error>(keys.await?.error_for_status()?.json().await?) },
+            async {
+                let reply = super::RateLimited::check(keys.await?)?;
+                Ok::<KeyState, anyhow::Error>(reply.json().await?)
+            },
             async { Ok(devices.await?.error_for_status()?.json().await?) },
         )?;
         for excluded in state
@@ -2266,6 +2314,15 @@ fn dm_allows(
         Some(DmPin::With { peer, .. }) => dm_member(me, peer, person),
         Some(DmPin::Blocked) => person == me,
     }
+}
+
+/// How long a 429 asked to wait, if `error` is one.
+fn slow_down(error: &anyhow::Error) -> Option<Duration> {
+    if let Some(super::RateLimited(wait)) = error.downcast_ref() {
+        return Some(*wait);
+    }
+    let status = error.downcast_ref::<reqwest::Error>()?.status()?;
+    (status == StatusCode::TOO_MANY_REQUESTS).then_some(Duration::from_secs(1))
 }
 
 async fn key_state_raced(reply: Response) -> Result<bool> {
