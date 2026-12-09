@@ -3,7 +3,15 @@
 <!--
 One source for the in-app "What's new" page and the website roadmap's Shipped timeline.
 Format (parsed by crates/client/src/whats_new.rs, keep it strict):
-  - `## Unreleased
+  - `## Unreleased` first, then `## vX.Y.Z - YYYY-MM-DD`, newest first.
+  - Under each heading only `- ` bullets, one line each, short and user-facing.
+Every user-visible change adds one line under Unreleased in the same PR. A release moves
+Unreleased under the new version and date.
+-->
+
+## Unreleased
+
+- On Android, Backspace deletes in a filled password field, and the keyboard's Done key always goes to the field you pressed it in, once per press.
 
 ## v0.15.0 - 2026-12-07
 

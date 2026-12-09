@@ -41,20 +41,37 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 import android.util.Log;
 import android.view.KeyEvent;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.Selection;
 import android.view.inputmethod.EditorInfo;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.content.FileProvider;
 import com.google.androidgamesdk.GameActivity;
+import com.google.androidgamesdk.gametextinput.InputConnection;
+import com.google.androidgamesdk.gametextinput.Settings;
 
 /**
- * GameActivity, counting presses of the keyboard's Done key. winit drops editor
- * actions, so the app reads the count and turns each new press into Enter
- * (crates/client/src/android.rs). Other actions (Next, Search) are not Enter.
+ * GameActivity, counting what the keyboard does besides editing its text: presses
+ * of its Done key, which winit drops, and deletions before the start of its text
+ * (a secret field's is empty). The app reads the counts and turns each into Enter
+ * or Backspace (crates/client/src/android.rs). Other actions (Next, Search) are
+ * not Enter. The counts start at 0 for each focused field, numbered by the app
+ * (editorOwner), so a press always goes to the field it was made in. All of these
+ * are used on the UI thread only.
  */
 public class MainActivity extends GameActivity {
-    public static volatile int editorActions;
+    public static long editorOwner;
+    public static int editorActions;
+    public static int deletedBefore;
+
+    public static void editorOwner(long owner) {
+        editorOwner = owner;
+        editorActions = 0;
+        deletedBefore = 0;
+    }
 
     private static final int MICROPHONE = 1;
     private static final int CAMERA = 2;
@@ -570,6 +587,59 @@ public class MainActivity extends GameActivity {
             editorActions++;
         }
         super.onEditorAction(action);
+    }
+
+    /**
+     * GameActivity's keyboard connection, counting what Backspace would delete before
+     * the start of the keyboard's text: there the field has text the keyboard doesn't
+     * (all of it for a secret field). The view's connection is swapped for this one
+     * before anything uses it; GameActivity offers no other way in.
+     */
+    @Override
+    protected InputEnabledSurfaceView createSurfaceView() {
+        InputEnabledSurfaceView view = super.createSurfaceView();
+        EditorInfo info = view.getEditorInfo();
+        // As GameActivity sets it up.
+        InputConnection connection = new DeletingConnection(view,
+                new Settings(info, info.inputType == InputType.TYPE_NULL)).setListener(this);
+        try {
+            java.lang.reflect.Field field = InputEnabledSurfaceView.class.getDeclaredField("mInputConnection");
+            field.setAccessible(true);
+            field.set(view, connection);
+        } catch (ReflectiveOperationException error) {
+            Log.e("RustTalk", "Backspace stays within the keyboard's text", error);
+        }
+        return view;
+    }
+
+    private static final int MAX_DELETE = 1 << 16;
+
+    private final class DeletingConnection extends InputConnection {
+        DeletingConnection(android.view.View view, Settings settings) {
+            super(MainActivity.this, view, settings);
+        }
+
+        // Backspace (KEYCODE_DEL) also comes here.
+        @Override
+        public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+            count(before, true);
+            return super.deleteSurroundingTextInCodePoints(before, after);
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int before, int after) {
+            count(before, false);
+            return super.deleteSurroundingText(before, after);
+        }
+
+        private void count(int before, boolean codePoints) {
+            Editable text = getEditable();
+            int start = Math.min(Selection.getSelectionStart(text), Selection.getSelectionEnd(text));
+            if (start < 0) return;
+            int there = codePoints ? Character.codePointCount(text, 0, start) : start;
+            // The app deletes no more than the field has before its cursor.
+            if (before > there) deletedBefore += Math.min(before - there, MAX_DELETE);
+        }
     }
 
     /**
