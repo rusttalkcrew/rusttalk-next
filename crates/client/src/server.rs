@@ -316,6 +316,11 @@ impl Server {
             || (channel.flags.iter()).any(|(role, flags)| flags & 2 != 0 && roles.contains(role))
     }
 
+    /// A room this device can be in a call in: a voice channel, or a DM here (#829).
+    pub fn is_room(&self, id: &Id) -> bool {
+        self.is_voice(id) || self.dir.dms.iter().any(|dm| dm.channel == *id)
+    }
+
     /// Find a text channel or DM by ID: (title, is a DM).
     pub fn chat_title(&self, id: &Id) -> Option<(String, bool)> {
         if let Some(dm) = self.dir.dms.iter().find(|dm| dm.channel == *id) {

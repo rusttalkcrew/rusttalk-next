@@ -125,6 +125,24 @@ pub fn update(phone: &mut Phone, generation: u64, event: Event) {
     }
 }
 
+/// A phone call in progress, for tests elsewhere.
+#[cfg(test)]
+pub(crate) fn dialed(phone: &mut Phone) {
+    let (control, _) = unbounded_channel();
+    phone.call = Some(Active {
+        generation: phone::call::next_generation(),
+        label: "Phone".into(),
+        status: Status::Talking,
+        since: None,
+        control,
+    });
+}
+
+/// Whether the leave question waits to join `channel` on server `index`.
+pub fn asking_to_join(phone: &Phone, index: usize, channel: &Id) -> bool {
+    matches!(phone.confirm, Some(Leave::Join(at, pending)) if at == index && pending == *channel)
+}
+
 /// Leave the call, or ask first while a phone is in it.
 pub fn leave_or_ask(home: &mut Home, then: Leave) -> bool {
     if home.voice.phone.call.is_none() {

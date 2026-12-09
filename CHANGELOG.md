@@ -11,6 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Call someone straight from your DM with them: the 📞 button in the DM, or Call in their menu. It rings with Accept and Decline, the call shows above the chat, and it ends when either of you hangs up. Settings → Privacy → "Allow calls from" picks who can ring you. Calls are end-to-end encrypted like voice channels; the server learns that you two called, not what was said.
 - On a new device, a server whose keys haven't arrived yet says "Waiting for keys" with a short hint, instead of showing "New server" and "channel" as if it were empty. Names show as soon as the keys arrive.
 - On phones, Settings → Notifications no longer shows desktop notification switches that did nothing there, and the picture viewer's buttons are bigger and easier to tap.
 - On Android, Backspace deletes in a filled password field, and the keyboard's Done key always goes to the field you pressed it in, once per press.

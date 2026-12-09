@@ -793,7 +793,9 @@ deletes its ciphertext and wraps.
 
 Before joining, RustTalk derives a 32-byte key with HKDF-SHA256 using
 the current voice channel epoch key as input, the default zero salt and
-the following ASCII label and binary context as info.
+the following ASCII label and binary context as info. A call in a DM (#829)
+uses the DM's current epoch key and channel ID in the same way, so only its two
+people hold the media key.
 
 ```text
 "rusttalk-media-v1" || server_id (32 bytes) || channel_id (32 bytes) ||

@@ -69,6 +69,7 @@
 
 **🎙️ Voice and video**
 - Voice channels with push-to-talk or voice activation
+- Private calls from a DM, ringing with Accept and Decline
 - AI noise removal (DeepFilterNet) and automatic sensitivity
 - Camera and screen or window sharing at a real 60 fps
 - Share the sound of single apps or the whole system

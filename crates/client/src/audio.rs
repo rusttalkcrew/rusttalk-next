@@ -132,6 +132,8 @@ pub struct Settings {
     /// Who may message this person directly. Enforced here, since servers don't know
     /// who is a friend.
     pub allow_dms: crate::friends::AllowDms,
+    /// Who may call this person in a DM. Enforced here too.
+    pub allow_calls: crate::friends::AllowCalls,
     /// Older apps' form of `allow_dms` (true: message requests), kept in step for
     /// this person's devices that still run one.
     pub friends_only: bool,
@@ -267,6 +269,7 @@ impl Default for Settings {
             language: "system".into(),
             clock: "auto".into(),
             allow_dms: Default::default(),
+            allow_calls: Default::default(),
             friends_only: false,
             channels_width: crate::home::layout::CHANNELS_WIDTH,
             members_width: crate::home::layout::MEMBERS_WIDTH,

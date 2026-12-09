@@ -330,12 +330,25 @@ async fn require_voice_read(
     channel: &str,
     person: &[u8],
 ) -> ApiResult<()> {
-    decode::<32>(channel)?;
-    let kind = messages::readable_kind(db, channel, person).await?;
-    if kind != "voice" {
+    if require_call_read(db, channel, person).await? != "voice" {
         return Err(ApiError::bad_request("not_a_voice_channel"));
     }
     Ok(())
+}
+
+/// A room someone can be in: a voice channel, or a DM, whose only readers are its two people.
+/// Returns the channel's kind.
+async fn require_call_read(
+    db: &mut SqliteConnection,
+    channel: &str,
+    person: &[u8],
+) -> ApiResult<String> {
+    decode::<32>(channel)?;
+    let kind = messages::readable_kind(db, channel, person).await?;
+    if kind != "voice" && kind != "dm" {
+        return Err(ApiError::bad_request("not_a_voice_channel"));
+    }
+    Ok(kind)
 }
 
 #[derive(Serialize)]
@@ -352,10 +365,10 @@ pub async fn token(
     Path(channel): Path<String>,
 ) -> ApiResult<Json<Token>> {
     let (mut tx, actor) = authenticate_read(&app, &headers).await?;
-    require_voice_read(&mut tx, &channel, &actor.person).await?;
+    let kind = require_call_read(&mut tx, &channel, &actor.person).await?;
     timeouts::refuse(&mut tx, &actor.person).await?;
     let sources = publish_sources(&mut tx, &channel, &actor.person).await?;
-    let can_publish_data = messages::can_write(&mut tx, &channel, &actor.person, "voice").await?;
+    let can_publish_data = messages::can_write(&mut tx, &channel, &actor.person, &kind).await?;
     let (audio_kbps, member_limit): (i64, i64) =
         query_as("SELECT audio_kbps, member_limit FROM channels WHERE id = ?")
             .bind(&channel)
@@ -470,13 +483,19 @@ pub(crate) async fn publish_sources(
     {
         return Ok(sources);
     }
-    if channels::has_flag(db, channel, person, channels::SPEAK).await? {
+    // A DM has no permission rows: both its people may speak and share.
+    let dm = query_scalar::<_, String>("SELECT kind FROM channels WHERE id = ?")
+        .bind(channel)
+        .fetch_optional(&mut *db)
+        .await?
+        .is_some_and(|kind| kind == "dm");
+    if dm || channels::has_flag(db, channel, person, channels::SPEAK).await? {
         // A moderator's mute silences them fully: app audio could carry the microphone too.
         if !moderation::muted(db, person).await? {
             sources.extend([TrackSource::Microphone, TrackSource::ScreenShareAudio]);
         }
     }
-    if channels::has_flag(db, channel, person, channels::VIDEO).await? {
+    if dm || channels::has_flag(db, channel, person, channels::VIDEO).await? {
         sources.extend([TrackSource::Camera, TrackSource::ScreenShare]);
     }
     Ok(sources)
@@ -530,13 +549,13 @@ pub async fn participants(
     Path(channel): Path<String>,
 ) -> ApiResult<Json<Presence>> {
     let (mut tx, actor) = authenticate_read(&app, &headers).await?;
-    require_voice_read(&mut tx, &channel, &actor.person).await?;
+    require_call_read(&mut tx, &channel, &actor.person).await?;
     tx.commit().await?;
     let active = configured(&app)?.active(&channel).await?;
 
     // Recheck access after the network call, which can overlap a kick or permission change.
     let (mut tx, _) = authenticate_read(&app, &headers).await?;
-    require_voice_read(&mut tx, &channel, &actor.person).await?;
+    require_call_read(&mut tx, &channel, &actor.person).await?;
     let readers = reader_identities(&app, &mut tx, &channel).await?;
     tx.commit().await?;
     Ok(Json(presence(&active, &readers)))
@@ -663,20 +682,20 @@ async fn decide(
     let Some(person) = readers.get(device) else {
         return Ok(Action::Remove);
     };
+    let kind: Option<String> = query_scalar("SELECT kind FROM channels WHERE id = ?")
+        .bind(channel)
+        .fetch_optional(&mut *db)
+        .await?;
+    let kind = kind.as_deref().unwrap_or("");
     if data {
         // Readers stay to receive; a sender that lost write leaves.
-        let kind: Option<String> = query_scalar("SELECT kind FROM channels WHERE id = ?")
-            .bind(channel)
-            .fetch_optional(&mut *db)
-            .await?;
         let lost = participant.permission.can_publish_data
-            && !messages::can_write(&mut db, channel, person, kind.as_deref().unwrap_or(""))
-                .await?;
+            && !messages::can_write(&mut db, channel, person, kind).await?;
         return Ok(if lost { Action::Remove } else { Action::Keep });
     }
     // Grants follow the current flags both ways, so lifting a mute gives the microphone back.
     let mut permission = participant.permission.clone();
-    permission.can_publish_data = messages::can_write(&mut db, channel, person, "voice").await?;
+    permission.can_publish_data = messages::can_write(&mut db, channel, person, kind).await?;
     let mut allowed: Vec<i32> = (publish_sources(&mut db, channel, person).await?.into_iter())
         .map(|source| source as i32)
         .collect();
@@ -725,7 +744,7 @@ async fn relay_acceptance(
     if data {
         require_chat_read(&mut tx, &channel, &actor.person).await?;
     } else {
-        require_voice_read(&mut tx, &channel, &actor.person).await?;
+        require_call_read(&mut tx, &channel, &actor.person).await?;
     }
     let device = actor
         .device
@@ -832,17 +851,16 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    #[tokio::test]
-    async fn only_voice_tokens_allow_updating_own_metadata() -> anyhow::Result<()> {
+    const API_KEY: &str = "test-key";
+    const API_SECRET: &str = "test-secret-with-at-least-32-characters";
+
+    async fn test_app(dir: &std::path::Path) -> anyhow::Result<App> {
         rusttalk_core::pinned_tls::install_crypto_provider();
-        let dir = tempfile::tempdir()?;
-        let db = crate::store::open(dir.path()).await?;
-        let api_key = "test-key";
-        let api_secret = "test-secret-with-at-least-32-characters";
-        let verifier = TokenVerifier::with_api_key(api_key, api_secret);
-        let app = App {
-            emoji: crate::emoji::Emoji::open(dir.path(), &db).await?.into(),
-            files: crate::files::Files::open(dir.path(), &db).await?.into(),
+        let db = crate::store::open(dir).await?;
+        let (api_key, api_secret) = (API_KEY, API_SECRET);
+        Ok(App {
+            emoji: crate::emoji::Emoji::open(dir, &db).await?.into(),
+            files: crate::files::Files::open(dir, &db).await?.into(),
             db,
             key: Arc::new(ed25519_dalek::SigningKey::from_bytes(&[7; 32])),
             changes: tokio::sync::broadcast::channel(128).0,
@@ -863,7 +881,186 @@ mod tests {
             stats: Default::default(),
             listing_changed: tokio::sync::watch::channel(()).0,
             joins: Default::default(),
+        })
+    }
+
+    /// A member with one session, whose bearer token is `[person; 32]`.
+    async fn signed_in(app: &App, person: u8) -> anyhow::Result<HeaderMap> {
+        sqlx::query("INSERT INTO members (person_id, joined_at) VALUES (?, 0)")
+            .bind([person; 32].as_slice())
+            .execute(&app.db)
+            .await?;
+        sqlx::query("INSERT INTO sessions (token_hash, person_id, device_id, ip, expires_at, session_id) VALUES (?, ?, ?, '192.0.2.1', ?, ?)")
+            .bind(crate::store::hash(&[person; 32]).as_slice()).bind([person; 32].as_slice())
+            .bind([person + 100; 32].as_slice()).bind(i64::MAX).bind([person].as_slice())
+            .execute(&app.db).await?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            format!("Bearer {}", encode(&[person; 32])).parse()?,
+        );
+        headers.insert("x-forwarded-for", "192.0.2.1".parse()?);
+        Ok(headers)
+    }
+
+    #[tokio::test]
+    async fn only_the_two_people_of_a_dm_get_into_its_call() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = test_app(dir.path()).await?;
+        let verifier = TokenVerifier::with_api_key(API_KEY, API_SECRET);
+        let (ann, ben, owner) = (
+            signed_in(&app, 1).await?,
+            signed_in(&app, 2).await?,
+            signed_in(&app, 3).await?,
+        );
+        sqlx::query("UPDATE server_settings SET owner_person_id = ?")
+            .bind([3_u8; 32].as_slice())
+            .execute(&app.db)
+            .await?;
+        let dm = encode(&[30; 32]);
+        sqlx::query("INSERT INTO channels (id, kind, position, dm_first, dm_second) VALUES (?, 'dm', 0, ?, ?)")
+            .bind(&dm).bind([1_u8; 32].as_slice()).bind([2_u8; 32].as_slice())
+            .execute(&app.db).await?;
+
+        for headers in [ann, ben] {
+            let Json(call) = token(State(app.clone()), headers, Path(dm.clone()))
+                .await
+                .unwrap();
+            let claims = verifier.verify(&call.token)?;
+            assert_eq!(claims.video.room, dm);
+            assert!(claims.video.can_publish() && claims.video.can_publish_data());
+            let mut sources = claims.video.can_publish_sources.clone();
+            sources.sort();
+            assert_eq!(
+                sources,
+                ["camera", "microphone", "screen_share", "screen_share_audio"]
+            );
+        }
+        // Not even the owner, who reads every channel, can join or watch a DM's call.
+        let refused = token(State(app.clone()), owner.clone(), Path(dm.clone())).await;
+        assert_eq!(refused.err().map(|e| e.code), Some("channel_read_denied"));
+        let roster = participants(State(app.clone()), owner.clone(), Path(dm.clone())).await;
+        assert_eq!(roster.err().map(|e| e.code), Some("channel_read_denied"));
+        // A moderator's voice mute holds in DM calls too.
+        sqlx::query("UPDATE members SET voice_muted = 1 WHERE person_id = ?")
+            .bind([2_u8; 32].as_slice())
+            .execute(&app.db)
+            .await?;
+        let mut db = app.db.acquire().await?;
+        let sources = publish_sources(&mut db, &dm, &[2; 32]).await?;
+        assert_eq!(sources, [TrackSource::Camera, TrackSource::ScreenShare]);
+        drop(db);
+        // A text channel still has no call.
+        sqlx::query("INSERT INTO categories (id, position, name_ct) VALUES ('cat', 0, x'00')")
+            .execute(&app.db)
+            .await?;
+        sqlx::query("INSERT INTO channels (id, kind, category_id, position, name_ct) VALUES (?, 'text', 'cat', 0, x'00')")
+            .bind(encode(&[31; 32]))
+            .execute(&app.db)
+            .await?;
+        let text = token(State(app), owner, Path(encode(&[31; 32]))).await;
+        assert_eq!(text.err().map(|e| e.code), Some("not_a_voice_channel"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dm_calls_keep_their_grants_refuse_timeouts_and_moderators_moves() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let app = test_app(dir.path()).await?;
+        let (ann, ben) = (signed_in(&app, 1).await?, signed_in(&app, 2).await?);
+        // Ann owns the server, so she may move and remove people.
+        sqlx::query("UPDATE server_settings SET owner_person_id = ?")
+            .bind([1_u8; 32].as_slice())
+            .execute(&app.db)
+            .await?;
+        let dm = encode(&[30; 32]);
+        sqlx::query("INSERT INTO channels (id, kind, position, dm_first, dm_second) VALUES (?, 'dm', 0, ?, ?)")
+            .bind(&dm).bind([1_u8; 32].as_slice()).bind([2_u8; 32].as_slice())
+            .execute(&app.db).await?;
+        sqlx::query("INSERT INTO categories (id, position, name_ct) VALUES ('cat', 0, x'00')")
+            .execute(&app.db)
+            .await?;
+        let lounge = encode(&[31; 32]);
+        sqlx::query("INSERT INTO channels (id, kind, category_id, position, name_ct) VALUES (?, 'voice', 'cat', 0, x'00')")
+            .bind(&lounge).execute(&app.db).await?;
+
+        // LiveKit's check gives both people of a DM everything, and keeps a stranger out.
+        let readers = HashMap::from([("ben".to_owned(), vec![2_u8; 32])]);
+        let participant = |identity: &str| Participant {
+            identity: identity.into(),
+            state: String::new(),
+            permission: ParticipantPermission::default(),
         };
+        let Action::Update(granted) =
+            decide(&app, &dm, false, &participant("ben"), &readers).await?
+        else {
+            panic!("ben's grants should follow the DM");
+        };
+        assert!(granted.can_publish && granted.can_publish_data);
+        let all = [
+            TrackSource::Camera,
+            TrackSource::Microphone,
+            TrackSource::ScreenShare,
+            TrackSource::ScreenShareAudio,
+        ];
+        let mut all = all.map(|source| source as i32).to_vec();
+        all.sort_unstable();
+        assert_eq!(granted.can_publish_sources, all);
+        let kept = Participant {
+            permission: granted,
+            ..participant("ben")
+        };
+        assert!(matches!(
+            decide(&app, &dm, false, &kept, &readers).await?,
+            Action::Keep
+        ));
+        assert!(matches!(
+            decide(&app, &dm, false, &participant("stranger"), &readers).await?,
+            Action::Remove
+        ));
+
+        // A timeout keeps them out of DM calls too.
+        sqlx::query("INSERT INTO timeouts (person_id, ends_at) VALUES (?, ?)")
+            .bind([2_u8; 32].as_slice())
+            .bind(i64::MAX)
+            .execute(&app.db)
+            .await?;
+        let refused = token(State(app.clone()), ben, Path(dm.clone())).await;
+        assert_eq!(refused.err().map(|e| e.code), Some("timed_out"));
+
+        // A DM's call is no voice channel to take anyone out of, or move them into.
+        let target = encode(&[2; 32]);
+        let removed = moderation::remove(
+            State(app.clone()),
+            ann.clone(),
+            Path((dm.clone(), target.clone())),
+        )
+        .await;
+        assert_eq!(removed.err().map(|e| e.code), Some("not_a_voice_channel"));
+        let to = |channel: &str| {
+            Ok(Json(
+                serde_json::from_value(json!({ "to": channel })).unwrap(),
+            ))
+        };
+        for (from, into) in [(&dm, &lounge), (&lounge, &dm)] {
+            let moved = moderation::move_to(
+                State(app.clone()),
+                ann.clone(),
+                Path((from.clone(), target.clone())),
+                to(into),
+            )
+            .await;
+            assert_eq!(moved.err().map(|e| e.code), Some("not_a_voice_channel"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_voice_tokens_allow_updating_own_metadata() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = test_app(dir.path()).await?;
+        let verifier = TokenVerifier::with_api_key(API_KEY, API_SECRET);
         let channel = encode(&[20; 32]);
         let person = [1_u8; 32];
         sqlx::query("INSERT INTO members (person_id, joined_at) VALUES (?, 0)")

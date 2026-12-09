@@ -452,7 +452,7 @@ pub fn join_now(home: &mut Home, index: usize, channel: Id) {
         return;
     }
     cancel_invitation_join(home);
-    home.servers[index].open = Some(channel);
+    show_room(home, index, channel);
     if home.voice.in_call(&home.servers[index], &channel) {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
@@ -480,6 +480,23 @@ pub fn join_now(home: &mut Home, index: usize, channel: Id) {
     }
 }
 
+/// Whether this device is in, or about to join, `channel` on server `index`: a phone may
+/// still be asking for the microphone, or a computer whether to end its phone call.
+pub(crate) fn joining(voice: &Voice, servers: &[Server], index: usize, channel: &Id) -> bool {
+    let server = &servers[index];
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if (voice.pending_join.as_ref())
+        .is_some_and(|(address, pending, _)| *address == server.address && pending == channel)
+    {
+        return true;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if phone::asking_to_join(&voice.phone, index, channel) {
+        return true;
+    }
+    voice.in_call(server, channel)
+}
+
 pub(crate) fn join_ready(home: &mut Home, index: usize, channel: Id, _now: f64) -> bool {
     home.voice.sounds.switching();
     leave(home);
@@ -489,9 +506,16 @@ pub(crate) fn join_ready(home: &mut Home, index: usize, channel: Id, _now: f64) 
         home.toast = Some((t!("voice.unavailable").into(), _now + 6.0));
         return false;
     }
-    home.servers[index].open = Some(channel);
+    show_room(home, index, channel);
     connect(home, index, channel);
     true
+}
+
+/// A voice channel opens on its server; a DM call shows in the DM, which is open already.
+fn show_room(home: &mut Home, index: usize, channel: Id) {
+    if home.servers[index].is_voice(&channel) {
+        home.servers[index].open = Some(channel);
+    }
 }
 
 fn connect(home: &mut Home, index: usize, channel: Id) {
@@ -589,7 +613,7 @@ pub fn frame(ctx: &egui::Context, home: &mut Home) {
                 if let Some(index) = home.servers.iter().position(|s| {
                     s.address == address
                         && s.status == crate::server::Status::Online
-                        && s.is_voice(&channel)
+                        && s.is_room(&channel)
                 }) {
                     if let Some(id) = home.voice.pending_invitation.take() {
                         home.check_voice_destination(index, id);
@@ -957,7 +981,8 @@ pub fn moderation_menu(
             request = Some(Admin::VoiceMute(person, !muted));
         }
     }
-    if perms.move_members {
+    // A DM's call has no other room to go to, and nobody else can take its people out.
+    if perms.move_members && server.is_voice(channel) {
         let others: Vec<_> = (server.dir.categories.iter())
             .flat_map(|category| &category.channels)
             .filter(|other| other.voice && other.id != *channel)
