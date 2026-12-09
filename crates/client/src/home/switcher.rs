@@ -261,7 +261,7 @@ fn settings() -> Vec<Entry> {
             icon: page.icon,
         })
         .collect();
-    for (tab, label) in options() {
+    for (tab, label) in options(crate::settings::PHONE) {
         if let Some(page) = pages.iter().find(|page| page.id == tab) {
             entries.push(Entry {
                 target: Target::Setting(tab, label),
@@ -274,9 +274,10 @@ fn settings() -> Vec<Entry> {
     entries
 }
 
-/// The main options of each Settings page, by their section titles.
-fn options() -> Vec<(Tab, &'static str)> {
-    vec![
+/// The main options of each Settings page, by their section titles. Phones have
+/// no desktop notification switches.
+fn options(phone: bool) -> Vec<(Tab, &'static str)> {
+    let mut options = vec![
         (Tab::Profile, t!("settings.profile")),
         (Tab::Profile, t!("settings.your_id")),
         (Tab::Privacy, t!("keys.section")),
@@ -301,7 +302,9 @@ fn options() -> Vec<(Tab, &'static str)> {
         (Tab::Network, t!("route.connection_section")),
         (Tab::Notifications, t!("settings.desktop_notifications")),
         (Tab::Notifications, t!("sounds.section")),
-    ]
+    ];
+    options.retain(|(_, label)| !(phone && *label == t!("settings.desktop_notifications")));
+    options
 }
 
 /// Every server this device is on.
@@ -714,6 +717,14 @@ fn go(home: &mut Home, target: &Target, now: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phones_offer_no_desktop_notification_switches() {
+        let desktop = t!("settings.desktop_notifications");
+        let has = |phone| options(phone).iter().any(|(_, label)| *label == desktop);
+        assert!(has(false));
+        assert!(!has(true));
+    }
 
     #[test]
     fn a_symbol_at_the_start_narrows_the_search() {
