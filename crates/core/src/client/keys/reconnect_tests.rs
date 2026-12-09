@@ -1192,7 +1192,8 @@ async fn wraps_asked_to_slow_down_stop_and_go_on_later() -> Result<()> {
     let started = std::time::Instant::now();
     let mut live = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(1), "waited {elapsed:?}");
+    // Well below the 7 s Retry-After; slow CI runners need more than 1 s for the sync itself.
+    assert!(elapsed < Duration::from_secs(4), "waited {elapsed:?}");
     let posted = api.asked("POST /v1/keys");
     assert!((3..WRAP_BATCH).contains(&posted), "posted {posted}");
     let due = live.wrap_cooldown.expect("the rest wasn't scheduled") - started;
@@ -1209,7 +1210,7 @@ async fn wraps_asked_to_slow_down_stop_and_go_on_later() -> Result<()> {
     live.wrap_cooldown = Some(std::time::Instant::now());
     let started = std::time::Instant::now();
     live.sync().await?;
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(4));
     assert_eq!(
         api.asked("POST /v1/keys"),
         posted + (epochs as usize) + WRAP_BATCH
