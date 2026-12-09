@@ -37,7 +37,9 @@ jobs:
 
   windows-client:
     runs-on: windows-latest
-    timeout-minutes: 25
+    # The tests take ~20 min; saving the Rust cache afterwards on main can take
+    # several more, so 25 cancelled green runs (#833).
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
