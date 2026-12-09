@@ -192,8 +192,10 @@ pub struct KeyClient<'a> {
     rekey_failures: u32,
     /// See `defer_wraps`.
     defer_wraps: bool,
-    /// When the deferred wrap pause ends, or the wait a 429 asked for.
+    /// When the deferred wrap pause ends.
     wrap_at: Option<std::time::Instant>,
+    /// Until when a 429 asked this device not to wrap; the sync after it wraps the rest.
+    wrap_cooldown: Option<std::time::Instant>,
     /// Passes in a row asked to slow down before any wrap went out, to back off.
     wrap_slow_downs: u32,
     /// This device's turn for the rotation of a scope's epoch, and whether a sync left it
@@ -371,6 +373,7 @@ impl<'a> KeyClient<'a> {
             rekey_failures: 0,
             defer_wraps: false,
             wrap_at: None,
+            wrap_cooldown: None,
             wrap_slow_downs: 0,
             rotate_at: None,
             rotate_held: false,
@@ -565,11 +568,17 @@ impl<'a> KeyClient<'a> {
     /// `sync`; `connecting` skips the pause before wrapping, as the needs found then
     /// are old and the other members had their turn. `urgent` skips the rotation turn.
     async fn sync_inner(&mut self, connecting: bool, urgent: bool) -> Result<()> {
-        // The deferred pause is over: this sync wraps right away.
-        let paused = (self.wrap_at).is_some_and(|at| at <= std::time::Instant::now());
+        // The deferred pause or a 429's wait is over: this sync wraps right away.
+        let now = std::time::Instant::now();
+        let paused = (self.wrap_at).is_some_and(|at| at <= now);
         if paused {
             self.wrap_at = None;
         }
+        let cooled = (self.wrap_cooldown).is_some_and(|at| at <= now);
+        if cooled {
+            self.wrap_cooldown = None;
+        }
+        let paused = paused || cooled;
         // This sync looks at any held rotation again, and holds it again if its turn
         // hasn't come.
         let held = std::mem::take(&mut self.rotate_held);
@@ -866,7 +875,9 @@ impl<'a> KeyClient<'a> {
                 }
             }
             // A 429 asked to wait: other syncs leave the wraps to `Step::Wrap` meanwhile.
-            if !connecting && (self.wrap_at).is_some_and(|at| at > std::time::Instant::now()) {
+            let cooling = !connecting
+                && (self.wrap_cooldown).is_some_and(|at| at > std::time::Instant::now());
+            if cooling {
                 pending.clear();
             }
             pending.retain(|need| {
@@ -1003,6 +1014,10 @@ impl<'a> KeyClient<'a> {
             }
             let changed = self.changes.has_changed()?;
             if !refetch && !changed {
+                // Not cut short by a 429: the next one starts its back-off afresh.
+                if !cooling {
+                    self.wrap_slow_downs = 0;
+                }
                 return Ok(());
             }
             wrap_race = !changed;
@@ -1024,7 +1039,7 @@ impl<'a> KeyClient<'a> {
         let backoff = Duration::from_secs(1 << (self.wrap_slow_downs - 1).min(6));
         let wait = wait.max(backoff).min(WRAP_SLOW_DOWN_MAX);
         tracing::info!(?wait, "asked to slow down; wrapping the rest later");
-        self.wrap_at = Some(std::time::Instant::now() + wait);
+        self.wrap_cooldown = Some(std::time::Instant::now() + wait);
     }
 
     async fn key_state(&mut self) -> Result<KeyState> {
@@ -1754,7 +1769,7 @@ impl<'a> KeyClient<'a> {
                 return Ok(None);
             }
             let held = (self.rotate_at).filter(|_| self.rotate_held);
-            let wrap_at = [self.wrap_at, held.map(|(_, _, at)| at)]
+            let wrap_at = [self.wrap_at, self.wrap_cooldown, held.map(|(_, _, at)| at)]
                 .into_iter()
                 .flatten()
                 .min();

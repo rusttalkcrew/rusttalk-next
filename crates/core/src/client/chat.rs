@@ -300,13 +300,8 @@ impl super::FileClient {
 impl KeyClient<'_> {
     /// Fetch readable channels and categories, with names still encrypted.
     pub async fn catalog(&self) -> Result<Catalog> {
-        Ok(self
-            .request(Method::GET, "/v1/catalog")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        let reply = self.request(Method::GET, "/v1/catalog").send().await?;
+        Ok(super::RateLimited::check(reply)?.json().await?)
     }
 
     /// Open or create a DM with a current member and reconcile its key envelopes.

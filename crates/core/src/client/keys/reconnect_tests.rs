@@ -1195,18 +1195,18 @@ async fn wraps_asked_to_slow_down_stop_and_go_on_later() -> Result<()> {
     assert!(elapsed < Duration::from_secs(1), "waited {elapsed:?}");
     let posted = api.asked("POST /v1/keys");
     assert!((3..WRAP_BATCH).contains(&posted), "posted {posted}");
-    let due = live.wrap_at.expect("the rest wasn't scheduled") - started;
+    let due = live.wrap_cooldown.expect("the rest wasn't scheduled") - started;
     assert!(due > Duration::from_secs(6) && due <= Duration::from_secs(8));
 
     // The next pass, once due, wraps what the server still lists, without the pause.
-    live.wrap_at = Some(std::time::Instant::now());
+    live.wrap_cooldown = Some(std::time::Instant::now());
     live.sync().await?;
     assert_eq!(api.asked("POST /v1/keys"), posted + epochs as usize);
-    assert!(live.wrap_at.is_none());
+    assert!(live.wrap_cooldown.is_none());
 
     // A refresh between batches asked to slow down ends the pass the same way.
     api.set("GET /v1/keys", vec![listed.clone(), slow, listed]);
-    live.wrap_at = Some(std::time::Instant::now());
+    live.wrap_cooldown = Some(std::time::Instant::now());
     let started = std::time::Instant::now();
     live.sync().await?;
     assert!(started.elapsed() < Duration::from_secs(1));
@@ -1215,7 +1215,7 @@ async fn wraps_asked_to_slow_down_stop_and_go_on_later() -> Result<()> {
         posted + (epochs as usize) + WRAP_BATCH
     );
     assert!(
-        live.wrap_at
+        live.wrap_cooldown
             .is_some_and(|at| at - started > Duration::from_secs(6))
     );
     Ok(())
@@ -1270,13 +1270,55 @@ async fn a_caller_needing_the_key_gets_it_although_wraps_are_asked_to_slow_down(
     api.set("POST /v1/keys", vec![(429, "{}".into())]);
     live.sync_now().await?;
     assert!(live.current_key(space())? == (2, &new), "not the new key");
-    assert!(live.wrap_at.is_some(), "the wrap wasn't put off");
+    assert!(live.wrap_cooldown.is_some(), "the wrap wasn't put off");
 
     // The wrap goes out on the next pass.
     api.set("POST /v1/keys", vec![(200, "{}".into())]);
-    live.wrap_at = Some(std::time::Instant::now());
+    live.wrap_cooldown = Some(std::time::Instant::now());
     live.sync().await?;
     assert_eq!(api.asked("POST /v1/keys"), 2);
-    assert!(live.wrap_at.is_none());
+    assert!(live.wrap_cooldown.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_epoch_creator_waits_only_for_a_429() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    let (_, me) = DeviceIdentity::create("reader")?;
+    let (_, newcomer) = DeviceIdentity::create("newcomer")?;
+    let key = keys::random_key()?;
+    let slot = (space(), 1);
+    // This device made epoch 1: it wraps without waiting its turn.
+    let made = wrap(SERVER, slot, &key, plain(SERVER, slot, &key), &me, &me)?;
+    let mut listed = state(&[slot], vec![made]);
+    listed.pending = vec![KeyNeed {
+        scope: space(),
+        epoch: 1,
+        device: encode(newcomer.certificate.signing_key().as_bytes()),
+    }];
+    api.devices(&[&me, &newcomer]);
+    api.keys(&[listed]);
+    api.set("POST /v1/keys", vec![(200, "{}".into())]);
+    let mut live = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    live.defer_wraps();
+    assert_eq!(api.asked("POST /v1/keys"), 1);
+    let later = std::time::Instant::now() + Duration::from_secs(30);
+
+    // An ordinary pause, or a failed sync's retry, doesn't hold its wraps back.
+    live.wrap_at = Some(later);
+    live.sync().await?;
+    assert_eq!(api.asked("POST /v1/keys"), 2);
+
+    // A 429's wait does, until it is over.
+    live.wrap_cooldown = Some(later);
+    live.sync().await?;
+    assert_eq!(api.asked("POST /v1/keys"), 2);
+    live.wrap_cooldown = Some(std::time::Instant::now());
+    live.sync().await?;
+    assert_eq!(api.asked("POST /v1/keys"), 3);
+    assert!(live.wrap_cooldown.is_none());
+    assert!(live.wrap_at == Some(later), "the pause was changed");
     Ok(())
 }
