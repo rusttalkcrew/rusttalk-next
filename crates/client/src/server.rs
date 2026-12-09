@@ -208,7 +208,11 @@ impl Server {
     }
 
     pub fn name(&self) -> &str {
-        self.dir.name.as_deref().unwrap_or(&self.label)
+        match &self.dir.name {
+            Some(name) => name,
+            None if self.dir.server_name_pending => t!("server.keys_pending"),
+            None => &self.label,
+        }
     }
 
     pub fn member_name(&self, person: &Id) -> String {
@@ -363,6 +367,11 @@ pub struct Directory {
     /// This person has a name here this device can't read yet (no key for its
     /// epoch), so it must not be taken for having no name.
     pub my_name_hidden: bool,
+    /// The server, a category or a channel has a name sealed under a key this device
+    /// hasn't received yet (a new device waiting for another one to share it).
+    pub keys_pending: bool,
+    /// The server's own name is one of them: it has a name, just not readable yet.
+    pub server_name_pending: bool,
     pub me: Id,
     pub perms: Perms,
     pub categories: Vec<Category>,

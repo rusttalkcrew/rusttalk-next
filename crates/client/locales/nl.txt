@@ -813,6 +813,9 @@ role.member = Lid
 role.new = Nieuwe rol
 server.default_category = Kanalen
 server.default_channel = kanaal
+server.keys_pending = Wachten op sleutels
+server.keys_pending_help = Wachten op sleutels. Open RustTalk op je andere apparaat, of wacht tot een ander lid online is.
+server.locked_channel = vergrendeld kanaal
 
 # crates/client/src/call.rs
 call.quality_720 = 720p — licht voor trage verbindingen
