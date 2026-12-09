@@ -307,6 +307,11 @@ pub(super) struct Listing {
     dms: Vec<Dm>,
     // Owner, owner-bound ciphertext hash, original image bytes.
     pictures: Vec<(Id, Id, String)>,
+    // Names still waiting for keys, so a cached start explains them (#834).
+    #[serde(default)]
+    keys_pending: bool,
+    #[serde(default)]
+    server_name_pending: bool,
 }
 
 impl Listing {
@@ -359,6 +364,8 @@ impl Listing {
                 .map(|m| (m.person, m.name.clone(), m.hide_offline))
                 .collect(),
             pictures: photos,
+            keys_pending: dir.keys_pending,
+            server_name_pending: dir.server_name_pending,
         };
         state.store().write("directory", &listing);
     }
@@ -375,6 +382,8 @@ impl Listing {
         }
         Directory {
             name: self.name,
+            keys_pending: self.keys_pending,
+            server_name_pending: self.server_name_pending,
             categories: self.categories,
             icon: by_owner.remove(&state.server_id),
             members: self
@@ -719,6 +728,22 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The waiting flags survive the cache, and caches from before them still load (#834).
+    #[test]
+    fn listing_keeps_the_waiting_for_keys_flags() {
+        let old = r#"{"name":null,"categories":[],"members":[],"dms":[],"pictures":[]}"#;
+        let old: Listing = serde_json::from_str(old).unwrap();
+        assert!(!old.keys_pending && !old.server_name_pending);
+        let listing = Listing {
+            keys_pending: true,
+            server_name_pending: true,
+            ..Listing::default()
+        };
+        let json = serde_json::to_vec(&listing).unwrap();
+        let back: Listing = serde_json::from_slice(&json).unwrap();
+        assert!(back.keys_pending && back.server_name_pending);
+    }
 
     // The child gets only a profile path. No decoded pictures, keys or chat objects
     // can survive in memory, and the listening socket never answers a TLS handshake.

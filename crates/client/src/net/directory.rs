@@ -550,7 +550,7 @@ async fn rebuild(
             &state.pictures,
             &no_banners(),
         )?;
-        let dir = build(
+        let (dir, waiting) = build(
             client,
             catalog,
             members,
@@ -560,11 +560,11 @@ async fn rebuild(
             emoji,
             &|id: &Id, hash: Option<&str>| pictures.get(&picture_key(id, hash?)).cloned(),
         )?;
-        Ok((dir, pictures))
+        Ok((dir, pictures, waiting))
     })();
     // Whatever fails, the last sources stay: reports check their recipients against the
     // members and roles in them (see `visible_reviewers`).
-    let (mut dir, pictures) = match built {
+    let (mut dir, pictures, waiting) = match built {
         Ok(built) => built,
         Err(error) => {
             state.raw = Some(sources);
@@ -647,6 +647,7 @@ async fn rebuild(
     state.raw = Some(sources);
     state.last = Some(dir.clone());
     state.named = client.has_space_key();
+    state.waiting_epochs = waiting;
     ctx.send(Update::Directory(url.clone(), Box::new(dir)));
     if let Some(channel) = deleted {
         leave_voice(ctx, url, client, state);
@@ -689,7 +690,7 @@ fn build(
     space: &Value,
     emoji: &Value,
     picture: &impl Fn(&Id, Option<&str>) -> Option<Picture>,
-) -> Result<Directory> {
+) -> Result<(Directory, HashSet<i64>)> {
     let bytes = |kind: Metadata, id: &[u8], ct: Option<&str>| {
         let plain = client.decrypt_metadata(kind, id, ct?);
         if let Err(error) = &plain {
@@ -699,6 +700,24 @@ fn build(
     };
     let text = |kind: Metadata, id: &[u8], ct: Option<&str>| {
         Some(String::from_utf8_lossy(&bytes(kind, id, ct)?).into_owned())
+    };
+    // Server, category and channel names sealed under a space key epoch this device
+    // hasn't received yet: `Err(true)` until it arrives, so the app can say so instead of
+    // using defaults. Every unheld epoch is kept, also one past a stale `latest`, to
+    // reload once its key arrives (#834).
+    let waiting = std::cell::RefCell::new(HashSet::new());
+    let keys_pending = std::cell::Cell::new(false);
+    let latest = client.latest_epoch(client.space());
+    let held = |epoch| client.key(client.space(), epoch).is_some();
+    let name = |kind: Metadata, id: &[u8], ct: Option<&str>| {
+        sealed_name(text(kind, id, ct), kind, ct, latest, held).map_err(|unheld| match unheld {
+            Some((epoch, on_its_way)) => {
+                waiting.borrow_mut().insert(epoch);
+                keys_pending.set(keys_pending.get() || on_its_way);
+                on_its_way
+            }
+            None => false,
+        })
     };
     let strings = |value: &Value| -> Vec<String> {
         value
@@ -783,12 +802,15 @@ fn build(
     let mut categories: Vec<Category> = (catalog.categories.iter())
         .map(|category| Category {
             id: Some(category.id),
-            name: text(
+            name: name(
                 Metadata::CategoryName,
                 &category.id,
                 Some(&category.name_ct),
             )
-            .unwrap_or_else(|| t!("server.default_category").into()),
+            .unwrap_or_else(|missing| match missing {
+                true => t!("server.keys_pending").into(),
+                false => t!("server.default_category").into(),
+            }),
             channels: Vec::new(),
         })
         .collect();
@@ -809,12 +831,15 @@ fn build(
         }
         let entry = Channel {
             id: channel.id,
-            name: text(
+            name: name(
                 Metadata::ChannelName,
                 &channel.id,
                 channel.name_ct.as_deref(),
             )
-            .unwrap_or_else(|| t!("server.default_channel").into()),
+            .unwrap_or_else(|missing| match missing {
+                true => t!("server.locked_channel").into(),
+                false => t!("server.default_channel").into(),
+            }),
             topic: text(
                 Metadata::ChannelTopic,
                 &channel.id,
@@ -978,11 +1003,14 @@ fn build(
             .find(|c| !c.page && !c.voice && !c.forum)
             .map(|c| c.id)
     };
-    Ok(Directory {
+    let server_name = name(Metadata::ServerName, &server_id, space["name_ct"].as_str());
+    let directory = Directory {
         system_messages_supported,
         system_messages,
         first_text_channel,
-        name: text(Metadata::ServerName, &server_id, space["name_ct"].as_str()),
+        name: server_name.as_ref().ok().cloned(),
+        server_name_pending: server_name == Err(true),
+        keys_pending: keys_pending.get(),
         icon: picture(&server_id, space["icon_hash"].as_str()),
         status: serde_json::from_value(me["status"].clone()).ok(),
         hide_offline: me["hide_offline"].as_bool(),
@@ -1015,6 +1043,26 @@ fn build(
         packs_max: limit("max_packs"),
         calendar: None,
         lockdown: None,
+    };
+    Ok((directory, waiting.into_inner()))
+}
+
+/// A sealed name as decrypted, or why not: `Err(Some((epoch, on_its_way)))` while this
+/// device lacks that space key epoch, `Err(None)` when it is unset or can't be read for
+/// another reason. Only an epoch up to the newest the server lists is shown as on its way;
+/// a later one may be broken, or `latest` may be stale, so it is still watched for.
+fn sealed_name(
+    plain: Option<String>,
+    kind: Metadata,
+    ct: Option<&str>,
+    latest: Option<i64>,
+    held: impl Fn(i64) -> bool,
+) -> Result<String, Option<(i64, bool)>> {
+    plain.ok_or_else(|| {
+        let epoch = kind
+            .epoch(&rusttalk_core::auth::decode_bytes(ct?).ok()?)
+            .ok()?;
+        (!held(epoch)).then(|| (epoch, latest.is_none_or(|latest| epoch <= latest)))
     })
 }
 
@@ -1381,6 +1429,61 @@ fn changes(before: &Directory, after: &Directory) -> Vec<(Id, &'static str, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name is "waiting" only while it is sealed under an epoch this device lacks and
+    /// the server lists; anything else gets the usual defaults (#834).
+    #[test]
+    fn names_wait_only_for_keys_on_their_way() {
+        use rusttalk_core::keys::random_key;
+        let kind = Metadata::ChannelName;
+        let sealed = |epoch| {
+            encode(
+                &kind
+                    .seal(
+                        &[1; 32],
+                        &[2; 32],
+                        epoch,
+                        &random_key().unwrap(),
+                        b"general",
+                    )
+                    .unwrap(),
+            )
+        };
+        let (one, three) = (sealed(1), sealed(3));
+        let held = |epoch| epoch == 2;
+        let read = |plain: Option<&str>, ct: Option<&str>| {
+            sealed_name(plain.map(str::to_owned), kind, ct, Some(2), held)
+        };
+        assert_eq!(read(Some("general"), Some(&one)), Ok("general".into()));
+        assert_eq!(read(None, None), Err(None), "no name set");
+        assert_eq!(
+            read(None, Some(&one)),
+            Err(Some((1, true))),
+            "an older epoch still on its way"
+        );
+        assert_eq!(
+            read(None, Some("not base64!")),
+            Err(None),
+            "broken encoding"
+        );
+        assert_eq!(
+            read(None, Some(&encode(&[0; 4]))),
+            Err(None),
+            "too short for an epoch"
+        );
+        let two = sealed(2);
+        assert_eq!(
+            read(None, Some(&two)),
+            Err(None),
+            "key held, so it failed to open"
+        );
+        // Renamed right after a rotation this device hasn't synced yet: not shown as on its
+        // way, but still watched, so its key arriving reloads the name.
+        assert_eq!(read(None, Some(&three)), Err(Some((3, false))));
+        // Before the server lists any epoch, a missing key is still taken as on its way.
+        let unknown = sealed_name(None, kind, Some(&three), None, held);
+        assert_eq!(unknown, Err(Some((3, true))));
+    }
 
     #[test]
     fn a_picture_must_match_the_hash_it_was_announced_with() {

@@ -1053,6 +1053,21 @@ fn bio_editor(ui: &mut Ui, home: &mut Home) {
 /// pick their own level and mute from their right-click menus.
 fn notifications_page(ui: &mut Ui, home: &mut Home) {
     let mut prefs = home.notify.prefs().clone();
+    desktop_notifications(ui, &mut prefs, PHONE);
+    let mut audio = home.voice.audio.settings();
+    call_sounds(ui, &mut audio.call_sounds);
+    home.voice.audio.set_settings(audio);
+    ui::page_section(ui, t!("settings.servers_and_channels"));
+    ui.weak(t!("settings.servers_and_channels_help"));
+    home.notify.set_prefs(prefs);
+}
+
+/// The pop-up switches. Phones have no desktop pop-ups (`Notify::present`), so
+/// they show none; the choices still sync to this person's computers.
+fn desktop_notifications(ui: &mut Ui, prefs: &mut crate::notify::Prefs, phone: bool) {
+    if phone {
+        return;
+    }
     ui::page_section(ui, t!("settings.desktop_notifications"));
     ui::toggle_row(
         ui,
@@ -1074,12 +1089,6 @@ fn notifications_page(ui: &mut Ui, home: &mut Home) {
             t!("settings.unfocused_only_help"),
         );
     });
-    let mut audio = home.voice.audio.settings();
-    call_sounds(ui, &mut audio.call_sounds);
-    home.voice.audio.set_settings(audio);
-    ui::page_section(ui, t!("settings.servers_and_channels"));
-    ui.weak(t!("settings.servers_and_channels_help"));
-    home.notify.set_prefs(prefs);
 }
 
 fn call_sounds(ui: &mut Ui, prefs: &mut crate::sounds::Preferences) {
@@ -1406,6 +1415,24 @@ mod tests {
             Tab::WhatsNew,
         ] {
             assert!(listed(tab, true) && listed(tab, false));
+        }
+    }
+
+    #[test]
+    fn phones_show_no_desktop_notification_switches() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        for phone in [false, true] {
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(390.0, 844.0))
+                .build_ui(|ui| {
+                    crate::ui::install(ui.ctx());
+                    desktop_notifications(ui, &mut crate::notify::Prefs::default(), phone);
+                });
+            harness.run();
+            let shown = (harness.query_all_by_label(t!("settings.unfocused_only")))
+                .next()
+                .is_some();
+            assert_eq!(shown, !phone, "phone: {phone}");
         }
     }
 }
