@@ -221,6 +221,7 @@ pub struct PendingVoice {
     diagram_share_keys: HashMap<i64, Key>,
     ring_keys: HashMap<i64, Key>,
     watch_keys: HashMap<i64, Key>,
+    held_keys: Vec<(i64, [u8; 32])>,
 }
 
 impl PendingVoice {
@@ -281,6 +282,7 @@ impl PendingVoice {
             diagram_share_keys: self.diagram_share_keys,
             ring_keys: self.ring_keys,
             watch_keys: self.watch_keys,
+            held_keys: self.held_keys,
             phone_consent: Default::default(),
             stats: stats::Sampler::default(),
             files: live_file::LiveFiles::default(),
@@ -344,12 +346,21 @@ impl KeyClient<'_> {
             diagram_share_keys: self.name_keys(channel, diagram::SHARE_LABEL),
             ring_keys: self.name_keys(channel, ring::LABEL),
             watch_keys: self.name_keys(channel, watch::LABEL),
+            held_keys: self.held_keys(channel),
         })
     }
 
     /// Reconcile keys if needed, request a scoped token, and connect with the current epoch.
     pub async fn join_voice(&mut self, channel: &[u8; 32]) -> Result<VoiceRoom> {
         self.prepare_voice(channel).await?.connect().await
+    }
+
+    // Which channel keys `name_keys` derives from, so a call can tell when they changed.
+    // Each key's commitment stands in for it, so no copy of a secret key is kept.
+    pub(super) fn held_keys(&self, channel: &[u8; 32]) -> Vec<(i64, [u8; 32])> {
+        let mut held: Vec<_> = self.held_commitments(scope(channel)).collect();
+        held.sort_unstable_by_key(|(epoch, _)| *epoch);
+        held
     }
 
     // Name keys for every held epoch, so app names published before a rotation still decrypt.
@@ -429,6 +440,8 @@ pub struct VoiceRoom {
     /// Seal the ring for a voice request; only the current epoch's is used.
     ring_keys: HashMap<i64, Key>,
     watch_keys: HashMap<i64, Key>,
+    /// The channel keys the maps above were derived from; see `sync_key`.
+    held_keys: Vec<(i64, [u8; 32])>,
     phone_consent: phone::Consent,
     stats: stats::Sampler,
     files: live_file::LiveFiles,
@@ -475,6 +488,23 @@ impl VoiceRoom {
             "key client belongs to a different server"
         );
         let (epoch, key) = keys.current_key(scope(&self.channel))?;
+        // This runs after every API event; most leave the channel's keys as they were.
+        let held = keys.held_keys(&self.channel);
+        if held != self.held_keys {
+            self.rebuild_name_keys(keys);
+            self.held_keys = held;
+        }
+        if epoch <= self.epoch {
+            return Ok(false);
+        }
+        let key = media_key(key, &self.server.server_id, &self.channel, epoch);
+        install_key(&self.provider, &key, epoch)?;
+        self.epoch = epoch;
+        self.switch_senders();
+        Ok(true)
+    }
+
+    fn rebuild_name_keys(&mut self, keys: &KeyClient<'_>) {
         self.name_keys = keys.name_keys(&self.channel, track_name::APP_AUDIO);
         self.screen_names = keys.name_keys(&self.channel, track_name::SCREEN);
         self.stream_names = keys.name_keys(&self.channel, track_name::STREAM_AUDIO);
@@ -493,14 +523,6 @@ impl VoiceRoom {
             watch_keys: self.watch_keys.clone(),
         };
         self.grants.wake();
-        if epoch <= self.epoch {
-            return Ok(false);
-        }
-        let key = media_key(key, &self.server.server_id, &self.channel, epoch);
-        install_key(&self.provider, &key, epoch)?;
-        self.epoch = epoch;
-        self.switch_senders();
-        Ok(true)
     }
 
     fn switch_senders(&self) {

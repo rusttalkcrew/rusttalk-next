@@ -535,8 +535,8 @@ pub async fn authenticate(app: &App, headers: &HeaderMap) -> ApiResult<(WriteTx,
         Some(tx) => tx,
         None => {
             // The writer is busy: refuse unknown or expired sessions from a snapshot first, so
-            // they never queue for the writer turn.
-            drop(authenticate_read(app, headers).await?);
+            // they never queue for the writer turn. Only the check below charges the limiter.
+            drop(snapshot_actor(app, &token_hash, ip.clone()).await?);
             write(&app.db).await?
         }
     };
@@ -555,11 +555,21 @@ pub async fn authenticate_read(
     headers: &HeaderMap,
 ) -> ApiResult<(Transaction<'static, Sqlite>, Actor)> {
     let (token_hash, ip) = credentials(headers)?;
+    let (tx, actor) = snapshot_actor(app, &token_hash, ip).await?;
+    app.limits.request(&actor)?;
+    Ok((tx, actor))
+}
+
+/// The session's actor from a snapshot, without charging the limiter.
+async fn snapshot_actor(
+    app: &App,
+    token_hash: &[u8; 32],
+    ip: String,
+) -> ApiResult<(Transaction<'static, Sqlite>, Actor)> {
     let mut tx = app.db.begin().await?;
-    let actor = actor(&mut tx, &token_hash, ip)
+    let actor = actor(&mut tx, token_hash, ip)
         .await?
         .map_err(|_| ApiError::unauthorized("token_expired"))?;
-    app.limits.request(&actor)?;
     Ok((tx, actor))
 }
 
@@ -1013,5 +1023,29 @@ mod tests {
         drop(busy);
         assert_eq!(signed_in.await.unwrap().unwrap(), vec![3]);
         assert_sessions_untouched(&app).await;
+    }
+
+    #[tokio::test]
+    async fn a_write_behind_a_busy_writer_charges_the_limiter_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::testing::app(dir.path(), 1).await.unwrap();
+        let busy = write(&app.db).await.unwrap();
+        let signed_in = tokio::spawn({
+            let app = app.clone();
+            async move {
+                authenticate(&app, &crate::testing::as_person(1))
+                    .await
+                    .map(drop)
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!signed_in.is_finished(), "the write queues for the writer");
+        drop(busy);
+        signed_in.await.unwrap().unwrap();
+        let charged = app
+            .limits
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(charged, 1);
     }
 }

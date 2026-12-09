@@ -814,7 +814,9 @@ impl Notify {
         {
             self.shown += 1;
         }
-        if cfg!(test) {
+        // Phones have no desktop notification service for notify-rust to reach;
+        // real phone notifications are their own feature.
+        if cfg!(test) || crate::settings::PHONE {
             return;
         }
         let body: String = match body.chars().count() > PREVIEW_CHARS {

@@ -1632,6 +1632,105 @@ fn a_banner_picture_reaches_the_servers_that_store_them() {
     assert!(pictures(&mut channels[0]).is_empty());
     let address = home.servers[0].address.to_string();
     assert!(!(home.voice.audio.settings().profile_pending.banner_picture).contains_key(&address));
+
+    // Still to upload to a server that lists one it hasn't loaded: it loads that one to
+    // compare, and waits (#825).
+    let me = home.servers[1].dir.me;
+    for member in home.servers[1].dir.members.edit().iter_mut() {
+        if member.person == me {
+            member.banner_picture = BannerPicture::Loading([0xb1; 32]);
+        }
+    }
+    let mut settings = home.voice.audio.settings();
+    let second = home.servers[1].address.to_string();
+    (settings.profile_pending.banner_picture).insert(second, Some(digest));
+    home.voice.audio.set_settings(settings);
+    home.profile_loaded(1);
+    let sent: Vec<_> = std::iter::from_fn(|| channels[1].try_recv().ok()).collect();
+    assert!(matches!(sent[..], [Command::LoadBannerPicture([0xb1, ..])]));
+}
+
+/// Banner pictures load only when something shows them (#825): the directory alone asks
+/// for none; a card asks for its member's once, by click or by touch, and Settings asks
+/// for mine.
+#[test]
+fn banner_pictures_load_only_when_a_card_or_settings_shows_them() {
+    const ANNS: [u8; 32] = [0xa1; 32];
+    const MINE: [u8; 32] = [0xa2; 32];
+    for size in [Vec2::new(1100.0, 700.0), Vec2::new(390.0, 844.0)] {
+        let mut h = demo_window(size, true);
+        let home = home_mut(&mut h);
+        home.layout.list = false;
+        let mut settings = home.voice.audio.settings();
+        settings.banner.picture = Some([0xa3; 32]);
+        home.voice.audio.set_settings(settings);
+        let mut channels = Vec::new();
+        for server in &mut home.servers {
+            let (sent, commands) = tokio::sync::mpsc::unbounded_channel();
+            server.commands = sent;
+            let me = server.dir.me;
+            for member in server.dir.members.edit().iter_mut() {
+                if member.person == me {
+                    member.banner_picture = BannerPicture::Loading(MINE);
+                } else if member.name.as_deref() == Some("Ann") {
+                    member.banner_picture = BannerPicture::Loading(ANNS);
+                }
+            }
+            channels.push(commands);
+        }
+        let mut asked = || {
+            (channels.iter_mut())
+                .flat_map(|commands| std::iter::from_fn(|| commands.try_recv().ok()))
+                .filter_map(|command| match command {
+                    Command::LoadBannerPicture(key) => Some(key),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        h.run_steps(4);
+        assert!(asked().is_empty(), "the directory alone loads no banner");
+
+        let phone = home_mut(&mut h).layout.phone;
+        let open_ann = |h: &mut Harness<'static, Option<Screen>>| {
+            let ann = (h.query_all_by_role_and_label(egui::Role::Button, "Ann"))
+                .min_by(|a, b| a.rect().width().total_cmp(&b.rect().width()))
+                .expect("Ann");
+            if phone {
+                let at = ann.rect().center();
+                super::touch::finger(h, TouchPhase::Start, at);
+                super::touch::finger(h, TouchPhase::End, at);
+            } else {
+                ann.click();
+            }
+            h.run_steps(4);
+            h.get_by_label(&t!("person.more", name = "Ann"));
+        };
+        open_ann(&mut h);
+        assert_eq!(asked(), [ANNS], "her card loads her banner, once");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        open_ann(&mut h);
+        assert!(asked().is_empty(), "a card shown again doesn't ask again");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+
+        home_mut(&mut h).settings = Some(Tab::Profile);
+        h.run_steps(4);
+        if h.query_by_label(t!("settings.banner_edit")).is_none() {
+            h.query_all_by_label(t!("settings.my_account"))
+                .next()
+                .expect("My account")
+                .click();
+            h.run_steps(4);
+        }
+        h.get_by_label(t!("settings.banner_edit"));
+        let mine = asked();
+        assert!(!mine.is_empty() && mine.iter().all(|key| *key == MINE));
+        assert!(
+            mine.len() <= home_mut(&mut h).servers.len(),
+            "each server once"
+        );
+    }
 }
 
 /// A photo-like picture to upload as a banner: sky, sea and a sun.

@@ -826,6 +826,9 @@ role.member = Member
 role.new = New role
 server.default_category = Channels
 server.default_channel = channel
+server.keys_pending = Waiting for keys
+server.keys_pending_help = Waiting for keys. Open RustTalk on your other device, or wait until another member is online.
+server.locked_channel = locked channel
 
 # crates/client/src/call.rs
 call.quality_720 = 720p — light on slow connections

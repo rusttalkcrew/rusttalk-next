@@ -542,9 +542,15 @@ async fn rebuild(
     // Shown with the pictures already decoded; the serve loop loads the rest when idle,
     // from the disk cache or the server.
     let built = (|| -> Result<_> {
-        let (pictures, _, _) =
-            known_pictures(client.space().id, members, space, emoji, &state.pictures)?;
-        let dir = build(
+        let (pictures, _, _) = known_pictures(
+            client.space().id,
+            members,
+            space,
+            emoji,
+            &state.pictures,
+            &no_banners(),
+        )?;
+        let (dir, waiting) = build(
             client,
             catalog,
             members,
@@ -554,11 +560,11 @@ async fn rebuild(
             emoji,
             &|id: &Id, hash: Option<&str>| pictures.get(&picture_key(id, hash?)).cloned(),
         )?;
-        Ok((dir, pictures))
+        Ok((dir, pictures, waiting))
     })();
     // Whatever fails, the last sources stay: reports check their recipients against the
     // members and roles in them (see `visible_reviewers`).
-    let (mut dir, pictures) = match built {
+    let (mut dir, pictures, waiting) = match built {
         Ok(built) => built,
         Err(error) => {
             state.raw = Some(sources);
@@ -641,6 +647,7 @@ async fn rebuild(
     state.raw = Some(sources);
     state.last = Some(dir.clone());
     state.named = client.has_space_key();
+    state.waiting_epochs = waiting;
     ctx.send(Update::Directory(url.clone(), Box::new(dir)));
     if let Some(channel) = deleted {
         leave_voice(ctx, url, client, state);
@@ -683,7 +690,7 @@ fn build(
     space: &Value,
     emoji: &Value,
     picture: &impl Fn(&Id, Option<&str>) -> Option<Picture>,
-) -> Result<Directory> {
+) -> Result<(Directory, HashSet<i64>)> {
     let bytes = |kind: Metadata, id: &[u8], ct: Option<&str>| {
         let plain = client.decrypt_metadata(kind, id, ct?);
         if let Err(error) = &plain {
@@ -693,6 +700,24 @@ fn build(
     };
     let text = |kind: Metadata, id: &[u8], ct: Option<&str>| {
         Some(String::from_utf8_lossy(&bytes(kind, id, ct)?).into_owned())
+    };
+    // Server, category and channel names sealed under a space key epoch this device
+    // hasn't received yet: `Err(true)` until it arrives, so the app can say so instead of
+    // using defaults. Every unheld epoch is kept, also one past a stale `latest`, to
+    // reload once its key arrives (#834).
+    let waiting = std::cell::RefCell::new(HashSet::new());
+    let keys_pending = std::cell::Cell::new(false);
+    let latest = client.latest_epoch(client.space());
+    let held = |epoch| client.key(client.space(), epoch).is_some();
+    let name = |kind: Metadata, id: &[u8], ct: Option<&str>| {
+        sealed_name(text(kind, id, ct), kind, ct, latest, held).map_err(|unheld| match unheld {
+            Some((epoch, on_its_way)) => {
+                waiting.borrow_mut().insert(epoch);
+                keys_pending.set(keys_pending.get() || on_its_way);
+                on_its_way
+            }
+            None => false,
+        })
     };
     let strings = |value: &Value| -> Vec<String> {
         value
@@ -777,12 +802,15 @@ fn build(
     let mut categories: Vec<Category> = (catalog.categories.iter())
         .map(|category| Category {
             id: Some(category.id),
-            name: text(
+            name: name(
                 Metadata::CategoryName,
                 &category.id,
                 Some(&category.name_ct),
             )
-            .unwrap_or_else(|| t!("server.default_category").into()),
+            .unwrap_or_else(|missing| match missing {
+                true => t!("server.keys_pending").into(),
+                false => t!("server.default_category").into(),
+            }),
             channels: Vec::new(),
         })
         .collect();
@@ -803,12 +831,15 @@ fn build(
         }
         let entry = Channel {
             id: channel.id,
-            name: text(
+            name: name(
                 Metadata::ChannelName,
                 &channel.id,
                 channel.name_ct.as_deref(),
             )
-            .unwrap_or_else(|| t!("server.default_channel").into()),
+            .unwrap_or_else(|missing| match missing {
+                true => t!("server.locked_channel").into(),
+                false => t!("server.default_channel").into(),
+            }),
             topic: text(
                 Metadata::ChannelTopic,
                 &channel.id,
@@ -903,8 +934,10 @@ fn build(
                 .and_then(|clear| crate::banner::Banner::received(&clear)),
             banner_picture: match banner_hash(row) {
                 None => BannerPicture::None,
-                Some(hash) => (picture(&person, Some(&hash)))
-                    .map_or(BannerPicture::Loading, BannerPicture::Shown),
+                Some(hash) => (picture(&person, Some(&hash))).map_or_else(
+                    || BannerPicture::Loading(picture_key(&person, &hash)),
+                    BannerPicture::Shown,
+                ),
             },
             guestbook: serde_json::from_value(row["guestbook"].clone()).ok(),
             voice_muted: row["voice_muted"].as_bool().unwrap_or_default(),
@@ -970,11 +1003,14 @@ fn build(
             .find(|c| !c.page && !c.voice && !c.forum)
             .map(|c| c.id)
     };
-    Ok(Directory {
+    let server_name = name(Metadata::ServerName, &server_id, space["name_ct"].as_str());
+    let directory = Directory {
         system_messages_supported,
         system_messages,
         first_text_channel,
-        name: text(Metadata::ServerName, &server_id, space["name_ct"].as_str()),
+        name: server_name.as_ref().ok().cloned(),
+        server_name_pending: server_name == Err(true),
+        keys_pending: keys_pending.get(),
         icon: picture(&server_id, space["icon_hash"].as_str()),
         status: serde_json::from_value(me["status"].clone()).ok(),
         hide_offline: me["hide_offline"].as_bool(),
@@ -1007,6 +1043,26 @@ fn build(
         packs_max: limit("max_packs"),
         calendar: None,
         lockdown: None,
+    };
+    Ok((directory, waiting.into_inner()))
+}
+
+/// A sealed name as decrypted, or why not: `Err(Some((epoch, on_its_way)))` while this
+/// device lacks that space key epoch, `Err(None)` when it is unset or can't be read for
+/// another reason. Only an epoch up to the newest the server lists is shown as on its way;
+/// a later one may be broken, or `latest` may be stale, so it is still watched for.
+fn sealed_name(
+    plain: Option<String>,
+    kind: Metadata,
+    ct: Option<&str>,
+    latest: Option<i64>,
+    held: impl Fn(i64) -> bool,
+) -> Result<String, Option<(i64, bool)>> {
+    plain.ok_or_else(|| {
+        let epoch = kind
+            .epoch(&rusttalk_core::auth::decode_bytes(ct?).ok()?)
+            .ok()?;
+        (!held(epoch)).then(|| (epoch, latest.is_none_or(|latest| epoch <= latest)))
     })
 }
 
@@ -1053,14 +1109,22 @@ fn matches_hash(ct: &str, hash: &str) -> bool {
         .is_ok_and(|bytes| encode(&Sha256::digest(&bytes)[..16]) == hash)
 }
 
+/// No banner pictures asked for, where only the decoded pictures and keys matter.
+fn no_banners() -> HashSet<[u8; 32]> {
+    HashSet::new()
+}
+
 /// The pictures these sources show: those already decoded in `last`, those to load, and
-/// the keys of all of them, which the disk cache keeps.
+/// the keys of all of them, which the disk cache keeps. Banner pictures are only loaded
+/// once a card, the Settings preview or the editor asks for them, by key, in `banners`
+/// (#825): avatars, the icon and emoji load with the directory.
 fn known_pictures(
     space_id: Id,
     members: &Value,
     space: &Value,
     emoji: &Value,
     last: &HashMap<[u8; 32], Picture>,
+    banners: &HashSet<[u8; 32]>,
 ) -> Result<(Pictures, Vec<Missing>, HashSet<[u8; 32]>)> {
     let mut wanted = Vec::new();
     for row in members.as_array().into_iter().flatten() {
@@ -1107,6 +1171,7 @@ fn known_pictures(
             Some(known) => {
                 pictures.insert(key, known.clone());
             }
+            None if matches!(kind, Metadata::BannerPicture) && !banners.contains(&key) => {}
             None => missing.push(Missing {
                 kind,
                 id,
@@ -1146,13 +1211,16 @@ pub(super) fn start_pictures(
     let Some(sources) = &state.raw else {
         return Ok(None);
     };
-    let (_, missing, _) = known_pictures(
+    let (_, missing, keys) = known_pictures(
         client.space().id,
         &sources.members,
         &sources.space,
         &sources.emoji,
         &state.pictures,
+        &state.banners,
     )?;
+    // A banner asked for that is no longer listed isn't loaded later either.
+    state.banners.retain(|key| keys.contains(key));
     let store = state.cache.clone().expect("started server");
     let files = client.file_client();
     Ok(Some(find_pictures(files, missing, store)))
@@ -1256,6 +1324,7 @@ pub(super) async fn finish_pictures(
         &sources.space,
         &sources.emoji,
         &state.pictures,
+        &no_banners(),
     )?;
     let Decoded { mut pictures, new } = decoded;
     pictures.retain(|key, _| keys.contains(key));
@@ -1361,6 +1430,61 @@ fn changes(before: &Directory, after: &Directory) -> Vec<(Id, &'static str, Stri
 mod tests {
     use super::*;
 
+    /// A name is "waiting" only while it is sealed under an epoch this device lacks and
+    /// the server lists; anything else gets the usual defaults (#834).
+    #[test]
+    fn names_wait_only_for_keys_on_their_way() {
+        use rusttalk_core::keys::random_key;
+        let kind = Metadata::ChannelName;
+        let sealed = |epoch| {
+            encode(
+                &kind
+                    .seal(
+                        &[1; 32],
+                        &[2; 32],
+                        epoch,
+                        &random_key().unwrap(),
+                        b"general",
+                    )
+                    .unwrap(),
+            )
+        };
+        let (one, three) = (sealed(1), sealed(3));
+        let held = |epoch| epoch == 2;
+        let read = |plain: Option<&str>, ct: Option<&str>| {
+            sealed_name(plain.map(str::to_owned), kind, ct, Some(2), held)
+        };
+        assert_eq!(read(Some("general"), Some(&one)), Ok("general".into()));
+        assert_eq!(read(None, None), Err(None), "no name set");
+        assert_eq!(
+            read(None, Some(&one)),
+            Err(Some((1, true))),
+            "an older epoch still on its way"
+        );
+        assert_eq!(
+            read(None, Some("not base64!")),
+            Err(None),
+            "broken encoding"
+        );
+        assert_eq!(
+            read(None, Some(&encode(&[0; 4]))),
+            Err(None),
+            "too short for an epoch"
+        );
+        let two = sealed(2);
+        assert_eq!(
+            read(None, Some(&two)),
+            Err(None),
+            "key held, so it failed to open"
+        );
+        // Renamed right after a rotation this device hasn't synced yet: not shown as on its
+        // way, but still watched, so its key arriving reloads the name.
+        assert_eq!(read(None, Some(&three)), Err(Some((3, false))));
+        // Before the server lists any epoch, a missing key is still taken as on its way.
+        let unknown = sealed_name(None, kind, Some(&three), None, held);
+        assert_eq!(unknown, Err(Some((3, true))));
+    }
+
     #[test]
     fn a_picture_must_match_the_hash_it_was_announced_with() {
         let ct = encode(&[7; 64]);
@@ -1371,12 +1495,14 @@ mod tests {
         assert!(!matches_hash("not base64!", &hash));
         // Banners are keyed apart from avatars, but checked against the server's hash.
         let row = json!({"person_id": encode(&[1; 32]), "banner_picture_hash": hash});
+        let asked = HashSet::from([picture_key(&[1; 32], &format!("banner-picture/{hash}"))]);
         let (_, missing, _) = known_pictures(
             [0; 32],
             &json!([row]),
             &Value::Null,
             &Value::Null,
             &HashMap::new(),
+            &asked,
         )
         .unwrap();
         assert_eq!(missing[0].hash, hash);
@@ -1426,13 +1552,21 @@ mod tests {
         // The server gives both the same hash: they still get keys of their own.
         let members =
             json!([{"person_id": a, "avatar_hash": "same", "banner_picture_hash": "same"}]);
-        let (_, missing, _) =
-            known_pictures([9; 32], &members, &json!({}), &json!({}), &HashMap::new())?;
+        let banner = picture_key(&[1; 32], "banner-picture/same");
+        let (_, missing, _) = known_pictures(
+            [9; 32],
+            &members,
+            &json!({}),
+            &json!({}),
+            &HashMap::new(),
+            &HashSet::from([banner]),
+        )?;
         let missing: Vec<_> = (missing.iter())
             .map(|m| (m.key, m.path.clone(), m.field))
             .collect();
         assert_eq!(missing.len(), 2);
         assert_ne!(missing[0].0, missing[1].0);
+        assert_eq!(missing[1].0, banner);
         assert_eq!(missing[1].1, format!("/v1/members/{a}/banner-picture"));
         assert_eq!(missing[1].2, "banner_picture_ct");
         // A banner picture decodes only at its one size; an avatar-sized one doesn't.
@@ -1498,7 +1632,8 @@ mod tests {
             // Not shown anymore, so dropped.
             (picture_key(&[2; 32], "old"), known),
         ]);
-        let (pictures, missing, keys) = known_pictures([9; 32], &members, &space, &emoji, &last)?;
+        let (pictures, missing, keys) =
+            known_pictures([9; 32], &members, &space, &emoji, &last, &no_banners())?;
         assert_eq!(
             pictures.keys().collect::<Vec<_>>(),
             [&picture_key(&[1; 32], "known")]
@@ -1530,6 +1665,49 @@ mod tests {
             picture_key(&[3; 32], "smile"),
         ];
         assert_eq!(keys, HashSet::from(shown));
+        Ok(())
+    }
+
+    #[test]
+    fn banner_pictures_load_only_once_something_asks_for_them() -> Result<()> {
+        let (a, b) = (encode(&[1; 32]), encode(&[2; 32]));
+        let members = json!([
+            {"person_id": a, "banner_picture_hash": "one"},
+            {"person_id": b, "banner_picture_hash": "two"},
+        ]);
+        let (one, two) = (
+            picture_key(&[1; 32], "banner-picture/one"),
+            picture_key(&[2; 32], "banner-picture/two"),
+        );
+        let none = HashMap::new();
+        // A directory load fetches no banner pictures, but the disk cache keeps them.
+        let (_, missing, keys) = known_pictures(
+            [9; 32],
+            &members,
+            &json!({}),
+            &json!({}),
+            &none,
+            &no_banners(),
+        )?;
+        assert!(missing.is_empty());
+        assert_eq!(keys, HashSet::from([one, two]));
+        // A card asks for one: only that one loads.
+        let asked = HashSet::from([two]);
+        let (_, missing, _) =
+            known_pictures([9; 32], &members, &json!({}), &json!({}), &none, &asked)?;
+        let missing: Vec<_> = missing.iter().map(|m| (m.key, m.path.clone())).collect();
+        assert_eq!(missing, [(two, format!("/v1/members/{b}/banner-picture"))]);
+        // Once decoded it stays without asking, and isn't fetched again.
+        let [width, height] = rusttalk_core::client::BANNER_PICTURE_SIZE;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(width, height))
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)?;
+        let shown = decoded(Metadata::BannerPicture, bytes.get_ref()).context("decodes")?;
+        let last = HashMap::from([(two, shown)]);
+        let (pictures, missing, _) =
+            known_pictures([9; 32], &members, &json!({}), &json!({}), &last, &asked)?;
+        assert!(missing.is_empty());
+        assert!(pictures.contains_key(&two));
         Ok(())
     }
 

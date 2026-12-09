@@ -56,6 +56,9 @@ pub struct Server {
     pub commands: UnboundedSender<Command>,
     /// "View server as": `dir` shows the preview, this keeps what the server sent.
     pub view_as: Option<crate::home::view_as::ViewAs>,
+    /// Banner pictures asked for since this server last came online, so a card shown
+    /// again doesn't ask again (#825).
+    pub banners_asked: std::cell::RefCell<std::collections::HashSet<[u8; 32]>>,
 }
 
 #[derive(Clone)]
@@ -205,7 +208,11 @@ impl Server {
     }
 
     pub fn name(&self) -> &str {
-        self.dir.name.as_deref().unwrap_or(&self.label)
+        match &self.dir.name {
+            Some(name) => name,
+            None if self.dir.server_name_pending => t!("server.keys_pending"),
+            None => &self.label,
+        }
     }
 
     pub fn member_name(&self, person: &Id) -> String {
@@ -228,6 +235,18 @@ impl Server {
 
     pub fn member(&self, person: &Id) -> Option<&Member> {
         self.dir.members.get(person)
+    }
+
+    /// This member's banner picture, loading it if it isn't yet: banner pictures only
+    /// load when something shows them (#825).
+    pub fn banner_picture<'a>(&self, member: &'a Member) -> Option<&'a Picture> {
+        if let BannerPicture::Loading(key) = member.banner_picture
+            && self.status == Status::Online
+            && self.banners_asked.borrow_mut().insert(key)
+        {
+            self.send(Command::LoadBannerPicture(key));
+        }
+        member.banner_picture.shown()
     }
 
     pub fn send(&self, command: Command) {
@@ -353,6 +372,11 @@ pub struct Directory {
     /// This person has a name here this device can't read yet (no key for its
     /// epoch), so it must not be taken for having no name.
     pub my_name_hidden: bool,
+    /// The server, a category or a channel has a name sealed under a key this device
+    /// hasn't received yet (a new device waiting for another one to share it).
+    pub keys_pending: bool,
+    /// The server's own name is one of them: it has a name, just not readable yet.
+    pub server_name_pending: bool,
     pub me: Id,
     pub perms: Perms,
     pub categories: Vec<Category>,
@@ -746,8 +770,9 @@ impl Drop for MembersEdit<'_> {
 pub enum BannerPicture {
     #[default]
     None,
-    /// Listed, but not fetched or decoded yet, or it failed to decode.
-    Loading,
+    /// Listed, but not fetched or decoded yet, or it failed to decode. Loaded only when
+    /// shown, by this key ([`Server::banner_picture`]).
+    Loading([u8; 32]),
     Shown(Picture),
 }
 

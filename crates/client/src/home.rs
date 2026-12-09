@@ -1021,9 +1021,15 @@ impl Home {
             if let Some(banner) = settings.reported_banner(&server.address, mine.banner, stored) {
                 server.send(Command::SetBanner(banner));
             }
+            // Waiting to upload mine, it has to see what this server shows (#825).
+            if let Some(Some(_)) =
+                (settings.profile_pending.banner_picture).get(server.address.as_str())
+            {
+                server.banner_picture(mine);
+            }
             let shown = match &mine.banner_picture {
                 BannerPicture::None => crate::profile::ShownPicture::None,
-                BannerPicture::Loading => crate::profile::ShownPicture::Loading,
+                BannerPicture::Loading(_) => crate::profile::ShownPicture::Loading,
                 BannerPicture::Shown(picture) => crate::profile::ShownPicture::Picture(picture.key),
             };
             let stored = server.dir.banner_pictures;
@@ -1133,11 +1139,17 @@ impl Home {
     fn own_banner_picture(&self, digest: [u8; 32]) -> Option<Picture> {
         let chosen = (self.banner_picture.iter()).find(|picture| picture.key == digest);
         chosen.cloned().or_else(|| {
-            (self.servers.iter())
-                .filter_map(|server| server.member(&server.dir.me))
-                .filter_map(|me| me.banner_picture.shown())
+            let mine = (self.servers.iter())
+                .filter_map(|server| Some((server, server.member(&server.dir.me)?)));
+            let found = (mine.clone())
+                .filter_map(|(_, me)| me.banner_picture.shown())
                 .find(|picture| picture.key == digest)
-                .cloned()
+                .cloned();
+            if found.is_none() {
+                // Not loaded anywhere yet: each server that lists one loads it (#825).
+                mine.for_each(|(server, me)| _ = server.banner_picture(me));
+            }
+            found
         })
     }
 
@@ -1390,7 +1402,11 @@ impl Home {
         let mention = !(viewing && self.focused) && notify::counts(rule, arrival);
         let alert = !self.dnd();
         // Our own chime is heard even when the system keeps its notifications quiet.
-        let chimed = alert && mention && prefs.sound && self.voice.audio.message();
+        // Phones hide the sound switch, so a computer's choice can't silence them.
+        let chimed = alert
+            && mention
+            && (crate::settings::PHONE || prefs.sound)
+            && self.voice.audio.message();
         if alert && notify::should_notify(prefs, rule, arrival, self.focused, viewing) {
             let sender = server.member_name(&msg.person);
             let title = match server.channel(&channel) {
@@ -1813,6 +1829,10 @@ impl Home {
                     }
                 }
                 let online = status == Status::Online;
+                if server.status != status {
+                    // A banner asked for while offline was dropped: shown again, it asks again.
+                    server.banners_asked.get_mut().clear();
+                }
                 server.status = status;
                 self.load_dms(index);
                 if online {
@@ -2939,6 +2959,9 @@ pub fn show(
                             let hint = match &server.status {
                                 Status::Stopped(reason) => reason.clone(),
                                 Status::Connecting => t!("common.connecting").into(),
+                                _ if server.dir.keys_pending => {
+                                    t!("server.keys_pending_help").into()
+                                }
                                 _ if server.dir.categories.is_empty()
                                     && server.dir.perms.manage_channels =>
                                 {
@@ -3338,6 +3361,7 @@ fn server_button(ui: &mut Ui, home: &mut Home, index: usize) -> Response {
     // when a sync moves another server into this place.
     let button = ui.push_id(server.known.server_id, |ui| match &server.dir.icon {
         Some(icon) => rail_icon(ui, icon, selected),
+        None if server.dir.server_name_pending => rail_button(ui, "🔒", selected),
         None => rail_button(ui, &initials(server.name()), selected),
     });
     let button = rail_order::draggable(button.inner);
@@ -3811,7 +3835,10 @@ fn channel_list(ui: &mut Ui, home: &mut Home, index: usize) {
         }
         Status::Online => {}
     }
-    if online && perms.owner && server.dir.name.is_none() {
+    if server.dir.keys_pending {
+        ui.add(Label::new(ui::caption(t!("server.keys_pending_help"))).wrap());
+    }
+    if online && perms.owner && server.dir.name.is_none() && !server.dir.server_name_pending {
         ui.add_space(6.0);
         if ui::primary(ui, t!("home.name_your_server")).clicked() {
             home.dialog = Some(Dialog::ServerName(index, String::new()));
@@ -5251,6 +5278,7 @@ pub(crate) fn new_server(
         names: HashMap::new(),
         commands,
         view_as: None,
+        banners_asked: Default::default(),
     }
 }
 
@@ -9575,6 +9603,7 @@ mod tests {
     mod gallery;
     mod image_reload;
     mod joining;
+    mod keys_pending;
     mod link_names;
     mod lockdown;
     mod long_chat;

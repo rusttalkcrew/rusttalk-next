@@ -120,6 +120,10 @@ pub struct Verified {
 
 /// Wraps between refreshes of the still-missing set.
 const WRAP_BATCH: usize = 20;
+/// Wraps posted at once.
+const WRAP_POSTS: usize = 4;
+/// The longest a 429 puts the rest of the wraps off for.
+const WRAP_SLOW_DOWN_MAX: Duration = Duration::from_secs(60);
 
 /// The window that shared key work (a rotation, or wraps for a device) is spread over,
 /// one turn per device, and the fewest turns it is cut into: 250 ms apart in small groups.
@@ -190,6 +194,10 @@ pub struct KeyClient<'a> {
     defer_wraps: bool,
     /// When the deferred wrap pause ends.
     wrap_at: Option<std::time::Instant>,
+    /// Until when a 429 asked this device not to wrap; the sync after it wraps the rest.
+    wrap_cooldown: Option<std::time::Instant>,
+    /// Passes in a row asked to slow down before any wrap went out, to back off.
+    wrap_slow_downs: u32,
     /// This device's turn for the rotation of a scope's epoch, and whether a sync left it
     /// for `next_step` to wake up for (with `defer_wraps`).
     rotate_at: Option<(Scope, i64, std::time::Instant)>,
@@ -365,6 +373,8 @@ impl<'a> KeyClient<'a> {
             rekey_failures: 0,
             defer_wraps: false,
             wrap_at: None,
+            wrap_cooldown: None,
+            wrap_slow_downs: 0,
             rotate_at: None,
             rotate_held: false,
             links: HashMap::new(),
@@ -465,6 +475,23 @@ impl<'a> KeyClient<'a> {
         self.keys.get(&(scope, epoch)).map(|held| &held.key)
     }
 
+    /// The newest epoch the server lists for a scope, whether its key is held here or not.
+    pub fn latest_epoch(&self, scope: Scope) -> Option<i64> {
+        (self.scopes.iter())
+            .filter(|state| state.scope == scope)
+            .map(|state| state.epoch)
+            .max()
+    }
+
+    /// The commitment of every verified epoch key held for a scope.
+    #[cfg(feature = "voice")]
+    pub(super) fn held_commitments(&self, scope: Scope) -> impl Iterator<Item = (i64, [u8; 32])> {
+        self.keys
+            .iter()
+            .filter(move |((held, _), _)| *held == scope)
+            .map(|((_, epoch), held)| (*epoch, held.commitment))
+    }
+
     /// Every verified epoch key held for a scope.
     #[cfg(feature = "voice")]
     pub(super) fn epoch_keys(&self, scope: Scope) -> impl Iterator<Item = (i64, &Key)> {
@@ -549,11 +576,17 @@ impl<'a> KeyClient<'a> {
     /// `sync`; `connecting` skips the pause before wrapping, as the needs found then
     /// are old and the other members had their turn. `urgent` skips the rotation turn.
     async fn sync_inner(&mut self, connecting: bool, urgent: bool) -> Result<()> {
-        // The deferred pause is over: this sync wraps right away.
-        let paused = (self.wrap_at).is_some_and(|at| at <= std::time::Instant::now());
+        // The deferred pause or a 429's wait is over: this sync wraps right away.
+        let now = std::time::Instant::now();
+        let paused = (self.wrap_at).is_some_and(|at| at <= now);
         if paused {
             self.wrap_at = None;
         }
+        let cooled = (self.wrap_cooldown).is_some_and(|at| at <= now);
+        if cooled {
+            self.wrap_cooldown = None;
+        }
+        let paused = paused || cooled;
         // This sync looks at any held rotation again, and holds it again if its turn
         // hasn't come.
         let held = std::mem::take(&mut self.rotate_held);
@@ -581,12 +614,23 @@ impl<'a> KeyClient<'a> {
     async fn reconcile(&mut self, connecting: bool, paused: bool, urgent: bool) -> Result<()> {
         let mut waited = false;
         let mut attempted = HashSet::new();
+        // Looping only because a wrap raced: a 429 now just puts the rest off.
+        let mut wrap_race = false;
         loop {
-            let state = self.key_state().await?;
+            let after_wraps = std::mem::take(&mut wrap_race);
+            let state = match self.key_state().await {
+                Err(error) if after_wraps && let Some(wait) = slow_down(&error) => {
+                    self.wrap_later(wait);
+                    return Ok(());
+                }
+                state => state?,
+            };
+            // Fetched once each pass, when a step first needs it.
+            let mut catalog = None;
             self.checked_removals = false;
             self.changes.borrow_and_update();
-            let sibling =
-                self.create_protected_epochs && self.find_rotations(&state.scopes).await?;
+            let sibling = self.create_protected_epochs
+                && self.find_rotations(&state.scopes, &mut catalog).await?;
             self.checked_removals = true;
             let missing: HashSet<_> = state
                 .scopes
@@ -679,7 +723,7 @@ impl<'a> KeyClient<'a> {
                 {
                     learned = true;
                     let key = key.clone();
-                    self.learn_dms().await?;
+                    self.learn_dms(&mut catalog).await?;
                     let bound = self.pair_bound(&context, &key, &wrapped.excluded);
                     opened = Ok((key, bound));
                 }
@@ -822,10 +866,27 @@ impl<'a> KeyClient<'a> {
             }
 
             self.rotation_retry = retry.then(|| std::time::Instant::now() + backoff(1));
+            // This device's own new keys first, so a wrap asked to slow down can't leave
+            // the sync without them.
+            if refetch {
+                continue;
+            }
             let mut pending = state.pending;
             if pending.iter().any(|need| need.scope.kind == Kind::Channel) {
                 // Learn which channels are DMs before wrapping any channel key.
-                self.learn_dms().await?;
+                match self.learn_dms(&mut catalog).await {
+                    Err(error) if after_wraps && let Some(wait) = slow_down(&error) => {
+                        self.wrap_later(wait);
+                        return Ok(());
+                    }
+                    learned => learned?,
+                }
+            }
+            // A 429 asked to wait: other syncs leave the wraps to `Step::Wrap` meanwhile.
+            let cooling = !connecting
+                && (self.wrap_cooldown).is_some_and(|at| at > std::time::Instant::now());
+            if cooling {
+                pending.clear();
             }
             pending.retain(|need| {
                 self.keys
@@ -849,8 +910,16 @@ impl<'a> KeyClient<'a> {
                     pending.clear();
                 } else {
                     tokio::time::sleep(pause).await;
-                    let fresh = self.key_state().await?.pending;
-                    pending.retain(|need| fresh.contains(need));
+                    match self.pending_needs().await {
+                        Err(error) if let Some(wait) = slow_down(&error) => {
+                            self.wrap_later(wait);
+                            return Ok(());
+                        }
+                        fresh => {
+                            let fresh = fresh?;
+                            pending.retain(|need| fresh.contains(need));
+                        }
+                    }
                 }
             }
             // Shuffled so members that wake together start on different devices, and
@@ -858,6 +927,7 @@ impl<'a> KeyClient<'a> {
             pending.shuffle(&mut StdRng::from_seed(*keys::random_key()?));
             while !pending.is_empty() {
                 let rest = pending.split_off(pending.len().min(WRAP_BATCH));
+                let mut posts = Vec::new();
                 for need in pending {
                     let (Some(held), Some(device)) = (
                         self.keys.get(&(need.scope, need.epoch)),
@@ -886,26 +956,98 @@ impl<'a> KeyClient<'a> {
                         commitment: held.commitment,
                     };
                     let envelope = context.wrap(key, device, self.identity)?;
-                    tracing::info!(
-                        person = %fingerprint(device.person_id()),
-                        device = %fingerprint(device.signing_key().as_bytes()),
-                        "wrapping key for device"
-                    );
-                    let reply = self.request(Method::POST, "/v1/keys")
-                        .json(&json!({"scope": need.scope, "epoch": need.epoch, "device": need.device, "envelope": encode(&envelope)}))
-                        .send().await?;
-                    refetch |= key_state_raced(reply).await?;
+                    posts.push((
+                        json!({"scope": need.scope, "epoch": need.epoch, "device": need.device, "envelope": encode(&envelope)}),
+                        fingerprint(device.person_id()),
+                        fingerprint(device.signing_key().as_bytes()),
+                    ));
+                }
+                // Posted a few at a time, multiplexed on one HTTP/2 connection. Asked to
+                // slow down, the posts not sent yet stop and the rest waits for a later
+                // sync (`Step::Wrap`), so the connection never waits here. Any other
+                // failure fails the sync, as when they went one at a time.
+                let mut limited = None;
+                let mut sent = false;
+                {
+                    let api = &*self;
+                    let stop = &std::sync::atomic::AtomicBool::new(false);
+                    let mut replies = futures_util::stream::iter(posts)
+                        .map(|(body, person, device)| async move {
+                            if stop.load(Ordering::Relaxed) {
+                                return Ok((false, None, false));
+                            }
+                            let reply = (api.request(Method::POST, "/v1/keys").json(&body))
+                                .send()
+                                .await?;
+                            if let Some(super::RateLimited(wait)) =
+                                super::RateLimited::from_response(&reply)
+                            {
+                                stop.store(true, Ordering::Relaxed);
+                                return Ok((false, Some(wait), false));
+                            }
+                            let raced = key_state_raced(reply).await?;
+                            if !raced {
+                                tracing::info!(%person, %device, "wrapped key for device");
+                            }
+                            Ok::<_, anyhow::Error>((raced, None, !raced))
+                        })
+                        .buffer_unordered(WRAP_POSTS);
+                    while let Some(reply) = replies.next().await {
+                        let (raced, wait, done) = reply?;
+                        refetch |= raced;
+                        limited = limited.max(wait);
+                        sent |= done;
+                    }
+                }
+                if sent {
+                    self.wrap_slow_downs = 0;
+                }
+                if let Some(wait) = limited {
+                    self.wrap_later(wait);
+                    return Ok(());
                 }
                 pending = rest;
                 if !pending.is_empty() {
-                    let fresh = self.key_state().await?.pending;
-                    pending.retain(|need| fresh.contains(need));
+                    match self.pending_needs().await {
+                        Err(error) if let Some(wait) = slow_down(&error) => {
+                            self.wrap_later(wait);
+                            return Ok(());
+                        }
+                        fresh => {
+                            let fresh = fresh?;
+                            pending.retain(|need| fresh.contains(need));
+                        }
+                    }
                 }
             }
-            if !refetch && !self.changes.has_changed()? {
+            let changed = self.changes.has_changed()?;
+            if !refetch && !changed {
+                // Not cut short by a 429: the next one starts its back-off afresh.
+                if !cooling {
+                    self.wrap_slow_downs = 0;
+                }
                 return Ok(());
             }
+            wrap_race = !changed;
         }
+    }
+
+    /// The needs the server lists now: all a refresh between wraps looks at, so it
+    /// skips the device list and the checks a full `key_state` makes.
+    async fn pending_needs(&self) -> Result<Vec<keys::KeyNeed>> {
+        let reply = self.request(Method::GET, "/v1/keys").send().await?;
+        let state: KeyState = super::RateLimited::check(reply)?.json().await?;
+        Ok(state.pending)
+    }
+
+    /// The server asked to slow down mid-wrap: the next `Step::Wrap` wraps the rest,
+    /// right away, without the pause. Passes in a row that wrapped nothing wait longer.
+    fn wrap_later(&mut self, wait: Duration) {
+        self.wrap_slow_downs = self.wrap_slow_downs.saturating_add(1);
+        let backoff = Duration::from_secs(1 << (self.wrap_slow_downs - 1).min(6));
+        let wait = wait.max(backoff).min(WRAP_SLOW_DOWN_MAX);
+        tracing::info!(?wait, "asked to slow down; wrapping the rest later");
+        self.wrap_cooldown = Some(std::time::Instant::now() + wait);
     }
 
     async fn key_state(&mut self) -> Result<KeyState> {
@@ -913,8 +1055,11 @@ impl<'a> KeyClient<'a> {
         let keys = self.request(Method::GET, "/v1/keys").send();
         let devices = self.request(Method::GET, "/v1/member-devices").send();
         let (state, devices) = tokio::try_join!(
-            async { Ok::<KeyState, anyhow::Error>(keys.await?.error_for_status()?.json().await?) },
-            async { Ok(devices.await?.error_for_status()?.json().await?) },
+            async {
+                let reply = super::RateLimited::check(keys.await?)?;
+                Ok::<KeyState, anyhow::Error>(reply.json().await?)
+            },
+            async { Ok(super::RateLimited::check(devices.await?)?.json().await?) },
         )?;
         for excluded in state
             .scopes
@@ -1487,8 +1632,9 @@ impl<'a> KeyClient<'a> {
     }
 
     /// Pin the DMs the catalog lists. One pinned to someone else keeps its pin.
-    pub(super) async fn learn_dms(&mut self) -> Result<()> {
-        for channel in self.catalog().await?.channels {
+    /// `catalog` is the one this sync pass already fetched, if any.
+    pub(super) async fn learn_dms(&mut self, catalog: &mut Option<super::Catalog>) -> Result<()> {
+        for channel in &self.catalog_once(catalog).await?.channels {
             if channel.kind == "dm"
                 && let Some(peer) = channel.peer.as_deref()
                 && !self.bind_dm(channel.id, decode(peer)?)
@@ -1499,14 +1645,23 @@ impl<'a> KeyClient<'a> {
         Ok(())
     }
 
+    /// `catalog`, fetched now unless it already was: one fetch serves a whole sync pass.
+    pub(super) async fn catalog_once<'c>(
+        &self,
+        catalog: &'c mut Option<super::Catalog>,
+    ) -> Result<&'c super::Catalog> {
+        if catalog.is_none() {
+            *catalog = Some(self.catalog().await?);
+        }
+        Ok(catalog.as_ref().expect("just fetched"))
+    }
+
     pub(super) async fn sync_devices(&mut self) -> Result<()> {
-        let listed: Vec<MemberDevice> = self
+        let reply = self
             .request(Method::GET, "/v1/member-devices")
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        let listed: Vec<MemberDevice> = super::RateLimited::check(reply)?.json().await?;
         self.apply_listed_devices(listed)
     }
 
@@ -1622,7 +1777,7 @@ impl<'a> KeyClient<'a> {
                 return Ok(None);
             }
             let held = (self.rotate_at).filter(|_| self.rotate_held);
-            let wrap_at = [self.wrap_at, held.map(|(_, _, at)| at)]
+            let wrap_at = [self.wrap_at, self.wrap_cooldown, held.map(|(_, _, at)| at)]
                 .into_iter()
                 .flatten()
                 .min();
@@ -2209,6 +2364,15 @@ fn dm_allows(
     }
 }
 
+/// How long a 429 asked to wait, if `error` is one.
+fn slow_down(error: &anyhow::Error) -> Option<Duration> {
+    if let Some(super::RateLimited(wait)) = error.downcast_ref() {
+        return Some(*wait);
+    }
+    let status = error.downcast_ref::<reqwest::Error>()?.status()?;
+    (status == StatusCode::TOO_MANY_REQUESTS).then_some(Duration::from_secs(1))
+}
+
 async fn key_state_raced(reply: Response) -> Result<bool> {
     let Err(error) = reply.error_for_status_ref() else {
         return Ok(false);
@@ -2661,6 +2825,70 @@ mod tests {
         assert!(!client.key_fresh(scope), "device removal not synced yet");
         client.changes.borrow_and_update();
         assert!(client.key_fresh(scope));
+        Ok(())
+    }
+
+    #[cfg(feature = "voice")]
+    #[tokio::test]
+    async fn a_call_rebuilds_its_name_keys_only_when_the_channel_keys_change() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let server = Server::for_test(3, profile.path());
+        let (_, identity) = DeviceIdentity::create("reader")?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let socket = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let events = EventStream::from_raw_socket(
+            tokio_tungstenite::MaybeTlsStream::Plain(crate::route::RouteStream::Direct(socket)),
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let session = Session {
+            token: String::new(),
+            expires_at: 0,
+        };
+        let mut client = KeyClient::from_stream(&server, &identity, &session, None, events)?;
+        let channel = [5; 32];
+        let scope = Scope {
+            kind: Kind::Channel,
+            id: channel,
+        };
+        let hold = |client: &mut KeyClient<'_>, epoch: i64| -> Result<()> {
+            let key = keys::random_key()?;
+            let context = EnvelopeContext::new(server.known_server().server_id, scope, epoch, &key);
+            client.keys.insert(
+                (scope, epoch),
+                HeldKey {
+                    key: key.clone(),
+                    envelope: encode(&context.wrap(&key, &identity.certificate, &identity)?),
+                    sender: *identity.certificate.person_id(),
+                    sender_device: identity.certificate.signing_key().to_bytes(),
+                    commitment: context.commitment,
+                    excluded: Excluded::new(),
+                    pair_bound: false,
+                },
+            );
+            Ok(())
+        };
+        hold(&mut client, 2)?;
+        hold(&mut client, 1)?;
+        let held = client.held_keys(&channel);
+        assert_eq!(held.iter().map(|(e, _)| *e).collect::<Vec<_>>(), [1, 2]);
+
+        // Chat and presence leave the keys alone, so `sync_key` skips the rebuild.
+        let chat = Update::Event(Event::VoiceChanged {
+            channel: encode(&channel),
+            people: None,
+            unknown: None,
+        });
+        client.receive(Message::Text(serde_json::to_string(&chat)?.into()))?;
+        assert_eq!(client.held_keys(&channel), held);
+
+        // A new epoch, or a different key for one, does trigger it.
+        hold(&mut client, 3)?;
+        let rotated = client.held_keys(&channel);
+        assert_ne!(rotated, held);
+        hold(&mut client, 3)?;
+        assert_ne!(client.held_keys(&channel), rotated);
         Ok(())
     }
 

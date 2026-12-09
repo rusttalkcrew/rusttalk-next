@@ -12,6 +12,23 @@ Unreleased under the new version and date.
 ## Unreleased
 
 - Call someone straight from your DM with them: the 📞 button in the DM, or Call in their menu. It rings with Accept and Decline, the call shows above the chat, and it ends when either of you hangs up. Settings → Privacy → "Allow calls from" picks who can ring you. Calls are end-to-end encrypted like voice channels; the server learns that you two called, not what was said.
+- On a new device, a server whose keys haven't arrived yet says "Waiting for keys" with a short hint, instead of showing "New server" and "channel" as if it were empty. Names show as soon as the keys arrive.
+- On phones, Settings → Notifications no longer shows desktop notification switches that did nothing there, and the picture viewer's buttons are bigger and easier to tap.
+- On Android, Backspace deletes in a filled password field, and the keyboard's Done key always goes to the field you pressed it in, once per press.
+- Key sync asks the server for the channel list once instead of up to three times, so it finishes sooner.
+- During a call, chat messages and status changes no longer make the app redo the call's key work each time, so busy channels use less CPU.
+- When someone new joins, the apps already online hand them the keys several at a time instead of one by one, so they can read channels sooner.
+- When the server is busy, a change you make counts once against the rate limit instead of twice, so busy servers slow you down less often.
+
+## v0.15.0 - 2026-12-07
+
+- Profile cards have a guestbook: others leave you a short note, and you choose whether notes need your approval first, show right away, or the guestbook is closed (Settings → Profile). Each server has its own guestbook. Moderators can remove notes.
+- Pick your own profile banner in Settings → Profile: style, colours, mood and shape size, with Shuffle and a way back to the default.
+- Profile cards now have a banner on top. Everyone gets one made from their key, so no two look the same. It's drawn by the app, not uploaded.
+- Show your local time on your profile card, if you want: others see the time where you are and how far ahead or behind it is. It's off by default and only shares your offset from UTC.
+- Set a custom status with an emoji and a short text from the status menu. It can clear itself after 30 minutes, 1 or 4 hours or at midnight, and shows on your profile card, in the member list and in the bottom bar.
+- The Friends page has its tabs beside its title, a search and a count, and an Active now column with the voice channels friends are in; a Quick switcher button sits above the DM list.
+- A first friend request to someone you never messaged no longer gets lost when their app changes the new chat's key at once. If that key comes late or sending fails, Friends says Waiting to send until a server has it, and it goes out again after a restart.
 - Avatars, server icons, emoji and banner pictures are checked against the hash the server announced, so a server can't pass off an older picture as the current one.
 - When people leave a busy server, the apps still online no longer all race to make the new keys, so people joining get their keys reliably.
 - Profile cards show the banner across the whole top with a bigger picture over its edge, and Message beside a … menu with everything else.
@@ -30,18 +47,11 @@ Unreleased under the new version and date.
 - A short connection drop shows the server as reconnecting instead of offline, uploads keep going through it, and their percentage no longer jumps back.
 - Profile cards show a strip of colours made from the person's key, so two people with the same name and picture look different.
 - Your reactions, poll votes, edits and deletes show at once, also on far-away servers, and go back if they fail.
-- Profile cards have a guestbook: others leave you a short note, and you choose whether notes need your approval first, show right away, or the guestbook is closed (Settings → Profile). Each server has its own guestbook. Moderators can remove notes.
-- Pick your own profile banner in Settings → Profile: style, colours, mood and shape size, with Shuffle and a way back to the default.
-- Profile cards now have a banner on top. Everyone gets one made from their key, so no two look the same. It's drawn by the app, not uploaded.
-- Show your local time on your profile card, if you want: others see the time where you are and how far ahead or behind it is. It's off by default and only shares your offset from UTC.
-- Set a custom status with an emoji and a short text from the status menu. It can clear itself after 30 minutes, 1 or 4 hours or at midnight, and shows on your profile card, in the member list and in the bottom bar.
 - Direct messages are sorted by their newest message, so a DM moves to the top when a message comes in or you send one.
 - A click on someone's tile in a call focuses it and another click lets go; Profile in their right-click menu opens their card, in full screen too.
-- The Friends page has its tabs beside its title, a search and a count, and an Active now column with the voice channels friends are in; a Quick switcher button sits above the DM list.
 - The quick switcher is a plain search box with one-line results, finds servers too, and narrows with @ (people), # (text channels), ! (voice channels) and * (servers); Settings are found by typing.
 - A voice channel's header floats over the call with the call's own buttons and shows while the pointer is on it; the show or hide chat button sits at the call's bottom left.
 - Put servers in folders: drop a server onto another, or use Move to folder in its menu. Click a folder to open or close it, and give it a name and colour in Folder settings. Folders are the same on all your devices.
-- A first friend request to someone you never messaged no longer gets lost when their app changes the new chat's key at once. If that key comes late or sending fails, Friends says Waiting to send until a server has it, and it goes out again after a restart.
 
 ## v0.13.0 - 2026-12-01
 

@@ -239,7 +239,7 @@ impl<'a> Person<'a> {
         // Their own banner, or the one from their key: no card is empty.
         let banner = (member.and_then(|m| m.banner))
             .unwrap_or_else(|| crate::banner::Banner::from_key(&self.person));
-        let picture = member.and_then(|m| m.banner_picture.shown());
+        let picture = member.and_then(|m| self.server.banner_picture(m));
         self.header(ui, member, &name, picture, &banner);
         ui.add_space(ui::SPACE_S);
         ui.vertical(|ui| {
@@ -759,7 +759,7 @@ mod tests {
         home.servers[0].dir.perms.delete_messages = true;
         for member in home.servers[0].dir.members.edit().iter_mut() {
             if member.person == BOB {
-                member.banner_picture = crate::server::BannerPicture::Loading;
+                member.banner_picture = crate::server::BannerPicture::Loading([5; 32]);
             }
         }
         harness.run_steps(2);

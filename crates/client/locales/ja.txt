@@ -813,6 +813,9 @@ role.member = メンバー
 role.new = 新しいロール
 server.default_category = チャンネル
 server.default_channel = チャンネル
+server.keys_pending = 鍵を待っています
+server.keys_pending_help = 鍵が届くのを待っています。別の端末で RustTalk を開くか、ほかのメンバーがオンラインになるまでお待ちください。
+server.locked_channel = ロック中のチャンネル
 
 # crates/client/src/call.rs
 call.quality_720 = 720p — 遅い回線でも軽い
