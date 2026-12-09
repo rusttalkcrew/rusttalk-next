@@ -319,6 +319,30 @@ impl Bridge {
 }
 
 impl Bridge {
+    /// The keyboard deleted `count` characters before its buffer's start, where
+    /// the field has text the buffer doesn't (all of it for a secret): Backspace
+    /// for each. When the buffer starts at the field's cursor, it moves back with
+    /// it and stays in step; otherwise the moved cursor starts it over.
+    pub fn delete_before(&mut self, count: usize, events: &mut Vec<Event>) {
+        let Some((from, to)) = self.expected else {
+            return;
+        };
+        // Backspace before the field's start does nothing.
+        for _ in 0..count.min(to) {
+            events.push(Event::Key {
+                key: Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        if from == to && from == self.anchor {
+            self.anchor -= count.min(from);
+            self.expected = Some((self.anchor, self.anchor));
+        }
+    }
+
     /// Whether the field's cursor is where the last change left it, so the
     /// buffer still stands for the text around it.
     pub fn follows(&self, cursor: (usize, usize)) -> bool {
@@ -567,7 +591,8 @@ pub enum Step {
     Wipe,
     /// Set the keyboard type (and the length cap it clears).
     Settings(Kind),
-    /// Note the action key count: later presses belong to the new field.
+    /// Count the keyboard's Done presses (and Android's deletions before the
+    /// buffer) afresh: later ones belong to the new field.
     CountActions,
 }
 
@@ -832,6 +857,38 @@ pub mod tests {
             steps,
             [Step::Wipe, Step::CountActions, Step::Settings(Kind::Normal)]
         );
+    }
+
+    #[test]
+    fn backspace_before_the_buffer_reaches_the_field() {
+        // A secret field: the buffer starts empty at the end of its text.
+        let mut field = Field::new("hunter2", false, (7, 7));
+        field.bridge.start(field.cursor(), Seed::default());
+        field.keyboard("x", (1, 1));
+        // Backspace three times: the "x" goes from the buffer, then two characters
+        // the keyboard never had.
+        field.keyboard("", (0, 0));
+        let mut events = Vec::new();
+        field.bridge.delete_before(2, &mut events);
+        field.frame(events);
+        assert_eq!(field.text, "hunte");
+        // Still in step: typing goes on at the cursor.
+        assert!(!field.keyboard("r", (1, 1)).restart);
+        assert_eq!(field.text, "hunter");
+        assert_eq!(field.cursor(), (6, 6));
+    }
+
+    #[test]
+    fn backspace_before_the_buffer_stops_at_the_fields_start() {
+        let mut field = Field::new("ab", false, (2, 2));
+        field.bridge.start(field.cursor(), Seed::default());
+        let mut events = Vec::new();
+        field.bridge.delete_before(5, &mut events);
+        assert_eq!(events.len(), 2);
+        field.frame(events);
+        assert_eq!(field.text, "");
+        assert!(!field.keyboard("c", (1, 1)).restart);
+        assert_eq!(field.text, "c");
     }
 
     #[test]

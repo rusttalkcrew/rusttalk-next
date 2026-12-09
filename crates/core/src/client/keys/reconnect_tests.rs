@@ -1038,3 +1038,43 @@ async fn a_caller_needing_the_key_rotates_without_waiting_its_turn() -> Result<(
     assert!(started.elapsed() < turn, "waited for the turn");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_key_sync_fetches_the_catalog_once() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let server = Server::for_test(3, profile.path()).at(api.url.clone(), SERVER);
+    let (words, me) = DeviceIdentity::create("reader")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let (peer_words, peer) = DeviceIdentity::create("peer")?;
+    let phone = DeviceIdentity::add_device(&peer_words, "peer phone")?;
+    let key = keys::random_key()?;
+    let slot = (channel(8), 1);
+    let held = wrap(SERVER, slot, &key, plain(SERVER, slot, &key), &me, &sibling)?;
+    // A removed device keeps rotations checked, and a channel need learns the DMs.
+    let person = *peer.certificate.person_id();
+    let phone_key = phone.certificate.signing_key().to_bytes();
+    let removal = crate::identity::revoke_device(&peer_words, &person, phone_key)?;
+    let mut listed = state(&[slot], vec![held]);
+    listed.revocations = vec![(encode(&person), encode(&removal.to_bytes()))];
+    listed.pending = vec![KeyNeed {
+        scope: slot.0,
+        epoch: 1,
+        device: encode(peer.certificate.signing_key().as_bytes()),
+    }];
+    api.devices(&[&me, &sibling, &peer, &phone]);
+    api.keys(&[listed]);
+    api.catalog(slot.0, None);
+    api.set("GET /v1/members", vec![(200, "[]".into())]);
+    api.set("POST /v1/keys", vec![(200, "{}".into())]);
+    let mut live = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    assert!(live.key(slot.0, 1) == Some(&key));
+    assert_eq!(api.asked("GET /v1/members"), 1, "rotations weren't checked");
+    assert_eq!(api.asked("POST /v1/keys"), 1, "the need wasn't wrapped");
+    assert_eq!(api.asked("GET /v1/catalog"), 1);
+
+    // The next sync fetches it again, once.
+    live.sync().await?;
+    assert_eq!(api.asked("GET /v1/catalog"), 2);
+    Ok(())
+}

@@ -184,7 +184,7 @@ impl KeyClient<'_> {
             .collect::<Result<_, _>>()?;
         // DMs may not be pinned yet this session: pin those the catalog lists first.
         if !self.dms.contains_key(channel) {
-            self.learn_dms().await?;
+            self.learn_dms(&mut None).await?;
         }
         let pinned = self.dms.contains_key(channel);
         recipients(dm, pinned, &listed, sender, visible).context(RecipientsUnchecked)

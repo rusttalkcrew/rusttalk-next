@@ -473,6 +473,15 @@ impl<'a> KeyClient<'a> {
             .max()
     }
 
+    /// The commitment of every verified epoch key held for a scope.
+    #[cfg(feature = "voice")]
+    pub(super) fn held_commitments(&self, scope: Scope) -> impl Iterator<Item = (i64, [u8; 32])> {
+        self.keys
+            .iter()
+            .filter(move |((held, _), _)| *held == scope)
+            .map(|((_, epoch), held)| (*epoch, held.commitment))
+    }
+
     /// Every verified epoch key held for a scope.
     #[cfg(feature = "voice")]
     pub(super) fn epoch_keys(&self, scope: Scope) -> impl Iterator<Item = (i64, &Key)> {
@@ -591,10 +600,12 @@ impl<'a> KeyClient<'a> {
         let mut attempted = HashSet::new();
         loop {
             let state = self.key_state().await?;
+            // Fetched once each pass, when a step first needs it.
+            let mut catalog = None;
             self.checked_removals = false;
             self.changes.borrow_and_update();
-            let sibling =
-                self.create_protected_epochs && self.find_rotations(&state.scopes).await?;
+            let sibling = self.create_protected_epochs
+                && self.find_rotations(&state.scopes, &mut catalog).await?;
             self.checked_removals = true;
             let missing: HashSet<_> = state
                 .scopes
@@ -687,7 +698,7 @@ impl<'a> KeyClient<'a> {
                 {
                     learned = true;
                     let key = key.clone();
-                    self.learn_dms().await?;
+                    self.learn_dms(&mut catalog).await?;
                     let bound = self.pair_bound(&context, &key, &wrapped.excluded);
                     opened = Ok((key, bound));
                 }
@@ -833,7 +844,7 @@ impl<'a> KeyClient<'a> {
             let mut pending = state.pending;
             if pending.iter().any(|need| need.scope.kind == Kind::Channel) {
                 // Learn which channels are DMs before wrapping any channel key.
-                self.learn_dms().await?;
+                self.learn_dms(&mut catalog).await?;
             }
             pending.retain(|need| {
                 self.keys
@@ -1495,8 +1506,9 @@ impl<'a> KeyClient<'a> {
     }
 
     /// Pin the DMs the catalog lists. One pinned to someone else keeps its pin.
-    pub(super) async fn learn_dms(&mut self) -> Result<()> {
-        for channel in self.catalog().await?.channels {
+    /// `catalog` is the one this sync pass already fetched, if any.
+    pub(super) async fn learn_dms(&mut self, catalog: &mut Option<super::Catalog>) -> Result<()> {
+        for channel in &self.catalog_once(catalog).await?.channels {
             if channel.kind == "dm"
                 && let Some(peer) = channel.peer.as_deref()
                 && !self.bind_dm(channel.id, decode(peer)?)
@@ -1505,6 +1517,17 @@ impl<'a> KeyClient<'a> {
             }
         }
         Ok(())
+    }
+
+    /// `catalog`, fetched now unless it already was: one fetch serves a whole sync pass.
+    pub(super) async fn catalog_once<'c>(
+        &self,
+        catalog: &'c mut Option<super::Catalog>,
+    ) -> Result<&'c super::Catalog> {
+        if catalog.is_none() {
+            *catalog = Some(self.catalog().await?);
+        }
+        Ok(catalog.as_ref().expect("just fetched"))
     }
 
     pub(super) async fn sync_devices(&mut self) -> Result<()> {
@@ -2669,6 +2692,70 @@ mod tests {
         assert!(!client.key_fresh(scope), "device removal not synced yet");
         client.changes.borrow_and_update();
         assert!(client.key_fresh(scope));
+        Ok(())
+    }
+
+    #[cfg(feature = "voice")]
+    #[tokio::test]
+    async fn a_call_rebuilds_its_name_keys_only_when_the_channel_keys_change() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let server = Server::for_test(3, profile.path());
+        let (_, identity) = DeviceIdentity::create("reader")?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let socket = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let events = EventStream::from_raw_socket(
+            tokio_tungstenite::MaybeTlsStream::Plain(crate::route::RouteStream::Direct(socket)),
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let session = Session {
+            token: String::new(),
+            expires_at: 0,
+        };
+        let mut client = KeyClient::from_stream(&server, &identity, &session, None, events)?;
+        let channel = [5; 32];
+        let scope = Scope {
+            kind: Kind::Channel,
+            id: channel,
+        };
+        let hold = |client: &mut KeyClient<'_>, epoch: i64| -> Result<()> {
+            let key = keys::random_key()?;
+            let context = EnvelopeContext::new(server.known_server().server_id, scope, epoch, &key);
+            client.keys.insert(
+                (scope, epoch),
+                HeldKey {
+                    key: key.clone(),
+                    envelope: encode(&context.wrap(&key, &identity.certificate, &identity)?),
+                    sender: *identity.certificate.person_id(),
+                    sender_device: identity.certificate.signing_key().to_bytes(),
+                    commitment: context.commitment,
+                    excluded: Excluded::new(),
+                    pair_bound: false,
+                },
+            );
+            Ok(())
+        };
+        hold(&mut client, 2)?;
+        hold(&mut client, 1)?;
+        let held = client.held_keys(&channel);
+        assert_eq!(held.iter().map(|(e, _)| *e).collect::<Vec<_>>(), [1, 2]);
+
+        // Chat and presence leave the keys alone, so `sync_key` skips the rebuild.
+        let chat = Update::Event(Event::VoiceChanged {
+            channel: encode(&channel),
+            people: None,
+            unknown: None,
+        });
+        client.receive(Message::Text(serde_json::to_string(&chat)?.into()))?;
+        assert_eq!(client.held_keys(&channel), held);
+
+        // A new epoch, or a different key for one, does trigger it.
+        hold(&mut client, 3)?;
+        let rotated = client.held_keys(&channel);
+        assert_ne!(rotated, held);
+        hold(&mut client, 3)?;
+        assert_ne!(client.held_keys(&channel), rotated);
         Ok(())
     }
 

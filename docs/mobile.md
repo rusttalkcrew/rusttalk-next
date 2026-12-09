@@ -147,7 +147,9 @@ messages and reading them again after a restart.
   there. Password and recovery-word fields never give the keyboard their text:
   the field says it is secret before anything is shared, its buffer starts
   empty, and on focus the cursor goes to the end, as in Android password fields
-  (Backspace deletes from there). Each change to the buffer (text, selection, composed word) becomes the same
+  (Backspace deletes from there: `MainActivity` counts what the keyboard
+  deletes before the start of its buffer, and the app turns that into
+  Backspace in the field). Each change to the buffer (text, selection, composed word) becomes the same
   change at the same place in the field, through the field's cursor and egui
   text and delete events. Moving the cursor in the field starts the buffer over
   there. Reading and setting the buffer happen on the Java thread, where the
@@ -163,7 +165,8 @@ messages and reading them again after a restart.
   up (a hardware keyboard) is checked every 500 ms.
 - **Enter**: winit drops the keyboard's action key, so `MainActivity` (the only
   Java in the app) counts presses of Done (not Next or Search) and the app turns
-  each into one Enter for the field that had focus when it came. The key shows
+  each into one Enter, one a frame, for the field that had focus when it came:
+  the count starts over, numbered, each time focus moves. The key shows
   Done. Newlines are text, also a lone one from Enter on a hardware
   keyboard or a paste, so nothing is sent by accident.
 - **Clipboard** (`src/phone_clipboard.rs`): egui-winit's clipboard is only a
