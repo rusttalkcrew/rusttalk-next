@@ -221,7 +221,7 @@ pub struct PendingVoice {
     diagram_share_keys: HashMap<i64, Key>,
     ring_keys: HashMap<i64, Key>,
     watch_keys: HashMap<i64, Key>,
-    held_keys: Vec<(i64, Key)>,
+    held_keys: Vec<(i64, [u8; 32])>,
 }
 
 impl PendingVoice {
@@ -355,11 +355,10 @@ impl KeyClient<'_> {
         self.prepare_voice(channel).await?.connect().await
     }
 
-    // The channel keys `name_keys` derives from, so a call can tell when they changed.
-    pub(super) fn held_keys(&self, channel: &[u8; 32]) -> Vec<(i64, Key)> {
-        let mut held: Vec<_> = (self.epoch_keys(scope(channel)))
-            .map(|(epoch, key)| (epoch, key.clone()))
-            .collect();
+    // Which channel keys `name_keys` derives from, so a call can tell when they changed.
+    // Each key's commitment stands in for it, so no copy of a secret key is kept.
+    pub(super) fn held_keys(&self, channel: &[u8; 32]) -> Vec<(i64, [u8; 32])> {
+        let mut held: Vec<_> = self.held_commitments(scope(channel)).collect();
         held.sort_unstable_by_key(|(epoch, _)| *epoch);
         held
     }
@@ -442,7 +441,7 @@ pub struct VoiceRoom {
     ring_keys: HashMap<i64, Key>,
     watch_keys: HashMap<i64, Key>,
     /// The channel keys the maps above were derived from; see `sync_key`.
-    held_keys: Vec<(i64, Key)>,
+    held_keys: Vec<(i64, [u8; 32])>,
     phone_consent: phone::Consent,
     stats: stats::Sampler,
     files: live_file::LiveFiles,

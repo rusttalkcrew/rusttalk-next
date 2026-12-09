@@ -465,6 +465,15 @@ impl<'a> KeyClient<'a> {
         self.keys.get(&(scope, epoch)).map(|held| &held.key)
     }
 
+    /// The commitment of every verified epoch key held for a scope.
+    #[cfg(feature = "voice")]
+    pub(super) fn held_commitments(&self, scope: Scope) -> impl Iterator<Item = (i64, [u8; 32])> {
+        self.keys
+            .iter()
+            .filter(move |((held, _), _)| *held == scope)
+            .map(|((_, epoch), held)| (*epoch, held.commitment))
+    }
+
     /// Every verified epoch key held for a scope.
     #[cfg(feature = "voice")]
     pub(super) fn epoch_keys(&self, scope: Scope) -> impl Iterator<Item = (i64, &Key)> {
