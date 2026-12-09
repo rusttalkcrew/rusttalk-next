@@ -1401,7 +1401,11 @@ impl Home {
         let mention = !(viewing && self.focused) && notify::counts(rule, arrival);
         let alert = !self.dnd();
         // Our own chime is heard even when the system keeps its notifications quiet.
-        let chimed = alert && mention && prefs.sound && self.voice.audio.message();
+        // Phones hide the sound switch, so a computer's choice can't silence them.
+        let chimed = alert
+            && mention
+            && (crate::settings::PHONE || prefs.sound)
+            && self.voice.audio.message();
         if alert && notify::should_notify(prefs, rule, arrival, self.focused, viewing) {
             let sender = server.member_name(&msg.person);
             let title = match server.channel(&channel) {

@@ -183,7 +183,7 @@ enum Picture {
     Failed,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Saving {
     /// How far (0 to 1), and where to.
     Busy(f32, PathBuf),
@@ -2542,6 +2542,30 @@ fn tool(ui: &mut Ui, icon: &str, label: &str) -> Response {
     button
 }
 
+/// How saving the picture in the viewer is going, if it was saved.
+fn save_status(ui: &mut Ui, saving: Option<&Saving>) {
+    match saving {
+        Some(Saving::Busy(done, _)) => {
+            ui.add(egui::ProgressBar::new(*done).desired_width(100.0));
+        }
+        Some(Saving::Done) => {
+            ui.label(RichText::new(t!("call.saved")).color(OVERLAY_TEXT));
+        }
+        Some(Saving::Failed) => {
+            ui::error_text(ui, Some(t!("files.save_failed")));
+        }
+        _ => {}
+    }
+}
+
+/// The file's name in the room left of the viewer's tools, cut short to fit.
+fn name_label(ui: &mut Ui, name: &str) {
+    let name = ui::bold(name).color(ON_FILL);
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add(egui::Label::new(name).truncate());
+    });
+}
+
 /// The picture viewer over the whole window: zoom, rotate, save, open, close (also Esc).
 pub fn viewer(ctx: &egui::Context, files: &mut Files) {
     let Some(view) = files.viewer.as_ref() else {
@@ -2572,15 +2596,20 @@ pub fn viewer(ctx: &egui::Context, files: &mut Files) {
             ui.set_max_size(screen.size());
             let backdrop = ui.interact(screen, ui.scope_id().with("dismiss"), Sense::click());
             Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
-                // On a phone the tools take the whole row: the name goes below them.
+                // On a phone the tools take the whole row, closer together, so seven
+                // full-size tap targets fit at 360 pt: the name and save progress go
+                // below them. Wider, the name gets what the tools leave and is cut short.
                 let narrow = ui::is_phone(ctx);
+                let saving = files.saves.get(&file.file.id).cloned();
                 ui.horizontal(|ui| {
-                    if !narrow {
-                        ui.label(ui::bold(&file.name).color(ON_FILL));
+                    if narrow {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         close = tool(ui, "×", t!("common.close")).clicked();
-                        ui.add_space(12.0);
+                        if !narrow {
+                            ui.add_space(12.0);
+                        }
                         if album
                             .as_ref()
                             .is_some_and(|(_, _, shot)| shot.jump.is_some())
@@ -2606,23 +2635,20 @@ pub fn viewer(ctx: &egui::Context, files: &mut Files) {
                         if tool(ui, "➕", t!("files.zoom_in")).clicked() {
                             view.zoom = (view.zoom * 1.25).min(8.0);
                         }
-                        match files.saves.get(&file.file.id) {
-                            Some(Saving::Busy(done, _)) => {
-                                ui.add(egui::ProgressBar::new(*done).desired_width(100.0));
-                            }
-                            Some(Saving::Done) => {
-                                ui.label(RichText::new(t!("call.saved")).color(OVERLAY_TEXT));
-                            }
-                            Some(Saving::Failed) => {
-                                ui::error_text(ui, Some(t!("files.save_failed")));
-                            }
-                            _ => {}
+                        if !narrow {
+                            save_status(ui, saving.as_ref());
+                            name_label(ui, &file.name);
                         }
                     });
                 });
                 if narrow {
                     ui.add_space(8.0);
-                    ui.add(egui::Label::new(ui::bold(&file.name).color(ON_FILL)).truncate());
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            save_status(ui, saving.as_ref());
+                            name_label(ui, &file.name);
+                        });
+                    });
                 }
                 if let Some((_, _, shot)) = album.as_ref().filter(|(.., s)| !s.caption.is_empty()) {
                     ui.label(ui::caption(&shot.caption).color(OVERLAY_TEXT));
@@ -2973,19 +2999,50 @@ mod tests {
 
     #[test]
     fn viewer_tools_are_full_tap_targets_on_touch_screens() {
-        for touch in [false, true] {
-            let mut harness = lightbox_size(true, Vec2::new(390.0, 844.0));
+        for (touch, width, gallery) in [
+            (false, 390.0, false),
+            (true, 390.0, false),
+            (true, 390.0, true),
+            (true, 360.0, true),
+            (true, 640.0, true),
+        ] {
+            let mut harness = lightbox_size(true, Vec2::new(width, 844.0));
+            if gallery {
+                // The most a toolbar holds: Jump, and a save under way.
+                let files = harness.state_mut();
+                let view = files.viewer.as_mut().unwrap();
+                let shot = Shot {
+                    address: view.address.clone(),
+                    commands: view.commands.clone(),
+                    file: view.file.clone(),
+                    caption: String::new(),
+                    jump: Some(([1; 32], [2; 32], [3; 32])),
+                };
+                view.album = Some((vec![shot], 0));
+                view.file.name =
+                    "A very long file name that would run under the buttons.png".into();
+                let id = view.file.file.id;
+                files
+                    .saves
+                    .insert(id, Saving::Busy(0.5, PathBuf::from("/x")));
+            }
             let image = painted_image(&harness);
             // A tap on the picture tells the viewer this is a touch screen.
             click(&mut harness, image.center(), touch);
             assert!(harness.state().viewer.is_some());
             let side = if touch { ui::TOUCH_TARGET } else { 36.0 };
-            let tools = [
+            let mut tools = vec![
                 t!("common.close"),
+                t!("files.open_default"),
+                t!("common.save"),
                 t!("files.rotate"),
                 t!("files.zoom_out"),
                 t!("files.zoom_in"),
             ];
+            if gallery {
+                tools.push(t!("gallery.jump"));
+            }
+            let mut leftmost = width;
             for label in tools {
                 let rect = harness.get_by_label(label).rect();
                 assert!(
@@ -2993,9 +3050,28 @@ mod tests {
                     "{label}: {rect:?}"
                 );
                 assert!(
-                    rect.left() >= 0.0 && rect.right() <= 390.0,
-                    "{label} on screen"
+                    rect.left() >= 0.0 && rect.right() <= width,
+                    "{label} on screen at {width}: {rect:?}"
                 );
+                leftmost = leftmost.min(rect.left());
+            }
+            if gallery {
+                let name = harness.state().viewer.as_ref().unwrap().file.name.clone();
+                let name = harness.get_by_label(&name).rect();
+                let bar = harness.get_by_role(egui::accesskit::Role::ProgressIndicator);
+                let bar = bar.rect();
+                for (what, rect) in [("name", name), ("progress", bar)] {
+                    let row = rect.top() > harness.get_by_label(t!("common.close")).rect().bottom();
+                    // Below the tools on a phone, left of them when wider; on screen.
+                    assert!(
+                        row || rect.right() <= leftmost,
+                        "{what} at {width}: {rect:?}"
+                    );
+                    assert!(
+                        rect.left() >= 0.0 && rect.right() <= width,
+                        "{what} at {width}"
+                    );
+                }
             }
         }
     }
