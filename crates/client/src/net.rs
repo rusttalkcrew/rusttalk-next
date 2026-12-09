@@ -1991,6 +1991,9 @@ async fn serve(
                 state.revalidate(ctx, url, &records, Some(client));
                 apply_keys(ctx, url, client, state);
                 save_pins(ctx, url, client, state);
+                if let Err(error) = reload_names(ctx, url, client, state).await {
+                    tracing::warn!(%error, "reloading names after key sync failed");
+                }
                 reload_loaded(ctx, url, client, state).await;
             }
             // `next_step`, not `next_update`: other arms win every 2 s in a call, and the
@@ -2061,6 +2064,9 @@ async fn serve(
                     Ok(()) => {
                         apply_keys(ctx, url, client, state);
                         save_pins(ctx, url, client, state);
+                        if let Err(error) = reload_names(ctx, url, client, state).await {
+                            tracing::warn!(%error, "reloading names after key sync failed");
+                        }
                         if let Err(error) = retry_messages(ctx, url, client, state).await {
                             tracing::warn!(%error, "retrying messages after re-key failed");
                         }
@@ -2357,6 +2363,10 @@ async fn recover_voice(
         if let Ok(room) = result {
             voice::leave_room(room).await;
         }
+        // The new session may have brought keys; the full reload below is skipped.
+        if let Err(error) = reload_names(ctx, url, client, state).await {
+            tracing::warn!(%error, "reloading names after key sync failed");
+        }
         for command in std::mem::take(queued) {
             run_command(ctx, url, client, state, command).await;
         }
@@ -2404,6 +2414,9 @@ async fn recover_voice(
                     if let Some(left) = voice::close(ctx, state) {
                         ctx.send(Update::Call(url.clone(), left, None));
                         voice::send_room(ctx, url, client, state, left);
+                    }
+                    if let Err(error) = reload_names(ctx, url, client, state).await {
+                        tracing::warn!(%error, "reloading names after key sync failed");
                     }
                     for command in std::mem::take(queued) {
                         run_command(ctx, url, client, state, command).await;
@@ -2456,6 +2469,9 @@ async fn recover_voice(
         }
         Err(error) => {
             tracing::warn!(%error, attempt, "recovering voice failed");
+            if let Err(error) = reload_names(ctx, url, client, state).await {
+                tracing::warn!(%error, "reloading names after key sync failed");
+            }
             let denied = error
                 .downcast_ref::<reqwest::Error>()
                 .and_then(reqwest::Error::status)
@@ -4996,6 +5012,8 @@ mod names_tests {
     #[test]
     fn names_reload_only_for_the_keys_they_wait_for() {
         let waiting = HashSet::from([1]);
+        // An epoch past the stale newest one was recorded too, and its key now arrived.
+        assert!(names_unlocked(&HashSet::from([3]), |epoch| epoch == 3));
         assert!(
             !names_unlocked(&waiting, |epoch| epoch == 3),
             "an unrelated key"

@@ -703,15 +703,18 @@ fn build(
     };
     // Server, category and channel names sealed under a space key epoch this device
     // hasn't received yet: `Err(true)` until it arrives, so the app can say so instead of
-    // using defaults, and the epochs, to reload once one of them arrives (#834).
+    // using defaults. Every unheld epoch is kept, also one past a stale `latest`, to
+    // reload once its key arrives (#834).
     let waiting = std::cell::RefCell::new(HashSet::new());
+    let keys_pending = std::cell::Cell::new(false);
     let latest = client.latest_epoch(client.space());
     let held = |epoch| client.key(client.space(), epoch).is_some();
     let name = |kind: Metadata, id: &[u8], ct: Option<&str>| {
-        sealed_name(text(kind, id, ct), kind, ct, latest, held).map_err(|epoch| match epoch {
-            Some(epoch) => {
+        sealed_name(text(kind, id, ct), kind, ct, latest, held).map_err(|unheld| match unheld {
+            Some((epoch, on_its_way)) => {
                 waiting.borrow_mut().insert(epoch);
-                true
+                keys_pending.set(keys_pending.get() || on_its_way);
+                on_its_way
             }
             None => false,
         })
@@ -1007,7 +1010,7 @@ fn build(
         first_text_channel,
         name: server_name.as_ref().ok().cloned(),
         server_name_pending: server_name == Err(true),
-        keys_pending: !waiting.borrow().is_empty(),
+        keys_pending: keys_pending.get(),
         icon: picture(&server_id, space["icon_hash"].as_str()),
         status: serde_json::from_value(me["status"].clone()).ok(),
         hide_offline: me["hide_offline"].as_bool(),
@@ -1044,21 +1047,22 @@ fn build(
     Ok((directory, waiting.into_inner()))
 }
 
-/// A sealed name as decrypted, or why not: `Err(Some(epoch))` while it waits for that
-/// space key epoch, `Err(None)` when it is unset or can't be read for another reason. An
-/// epoch past the newest the server lists is broken, not on its way.
+/// A sealed name as decrypted, or why not: `Err(Some((epoch, on_its_way)))` while this
+/// device lacks that space key epoch, `Err(None)` when it is unset or can't be read for
+/// another reason. Only an epoch up to the newest the server lists is shown as on its way;
+/// a later one may be broken, or `latest` may be stale, so it is still watched for.
 fn sealed_name(
     plain: Option<String>,
     kind: Metadata,
     ct: Option<&str>,
     latest: Option<i64>,
     held: impl Fn(i64) -> bool,
-) -> Result<String, Option<i64>> {
+) -> Result<String, Option<(i64, bool)>> {
     plain.ok_or_else(|| {
         let epoch = kind
             .epoch(&rusttalk_core::auth::decode_bytes(ct?).ok()?)
             .ok()?;
-        (latest.is_none_or(|latest| epoch <= latest) && !held(epoch)).then_some(epoch)
+        (!held(epoch)).then(|| (epoch, latest.is_none_or(|latest| epoch <= latest)))
     })
 }
 
@@ -1454,7 +1458,7 @@ mod tests {
         assert_eq!(read(None, None), Err(None), "no name set");
         assert_eq!(
             read(None, Some(&one)),
-            Err(Some(1)),
+            Err(Some((1, true))),
             "an older epoch still on its way"
         );
         assert_eq!(
@@ -1473,10 +1477,12 @@ mod tests {
             Err(None),
             "key held, so it failed to open"
         );
-        assert_eq!(read(None, Some(&three)), Err(None), "past the newest epoch");
+        // Renamed right after a rotation this device hasn't synced yet: not shown as on its
+        // way, but still watched, so its key arriving reloads the name.
+        assert_eq!(read(None, Some(&three)), Err(Some((3, false))));
         // Before the server lists any epoch, a missing key is still taken as on its way.
         let unknown = sealed_name(None, kind, Some(&three), None, held);
-        assert_eq!(unknown, Err(Some(3)));
+        assert_eq!(unknown, Err(Some((3, true))));
     }
 
     #[test]
