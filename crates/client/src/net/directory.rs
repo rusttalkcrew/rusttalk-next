@@ -646,7 +646,7 @@ async fn rebuild(
     super::reports::pin_first_owner(&ctx.data, &state.server_id, &visible_in(&sources));
     state.raw = Some(sources);
     state.last = Some(dir.clone());
-    state.named = client.has_space_key();
+    state.named = client.has_space_key() && !dir.keys_pending;
     ctx.send(Update::Directory(url.clone(), Box::new(dir)));
     if let Some(channel) = deleted {
         leave_voice(ctx, url, client, state);
@@ -699,6 +699,15 @@ fn build(
     };
     let text = |kind: Metadata, id: &[u8], ct: Option<&str>| {
         Some(String::from_utf8_lossy(&bytes(kind, id, ct)?).into_owned())
+    };
+    // Server, category and channel names sealed under a key this device hasn't received
+    // yet: `Err(true)` until it arrives, so the app can say so instead of using defaults.
+    let keys_pending = std::cell::Cell::new(false);
+    let name = |kind: Metadata, id: &[u8], ct: Option<&str>| {
+        let name = text(kind, id, ct);
+        let missing = name.is_none() && ct.is_some_and(|ct| key_missing(client, kind, ct));
+        keys_pending.set(keys_pending.get() || missing);
+        name.ok_or(missing)
     };
     let strings = |value: &Value| -> Vec<String> {
         value
@@ -783,12 +792,15 @@ fn build(
     let mut categories: Vec<Category> = (catalog.categories.iter())
         .map(|category| Category {
             id: Some(category.id),
-            name: text(
+            name: name(
                 Metadata::CategoryName,
                 &category.id,
                 Some(&category.name_ct),
             )
-            .unwrap_or_else(|| t!("server.default_category").into()),
+            .unwrap_or_else(|missing| match missing {
+                true => t!("server.keys_pending").into(),
+                false => t!("server.default_category").into(),
+            }),
             channels: Vec::new(),
         })
         .collect();
@@ -809,12 +821,15 @@ fn build(
         }
         let entry = Channel {
             id: channel.id,
-            name: text(
+            name: name(
                 Metadata::ChannelName,
                 &channel.id,
                 channel.name_ct.as_deref(),
             )
-            .unwrap_or_else(|| t!("server.default_channel").into()),
+            .unwrap_or_else(|missing| match missing {
+                true => t!("server.locked_channel").into(),
+                false => t!("server.default_channel").into(),
+            }),
             topic: text(
                 Metadata::ChannelTopic,
                 &channel.id,
@@ -982,7 +997,8 @@ fn build(
         system_messages_supported,
         system_messages,
         first_text_channel,
-        name: text(Metadata::ServerName, &server_id, space["name_ct"].as_str()),
+        name: name(Metadata::ServerName, &server_id, space["name_ct"].as_str()).ok(),
+        keys_pending: keys_pending.get(),
         icon: picture(&server_id, space["icon_hash"].as_str()),
         status: serde_json::from_value(me["status"].clone()).ok(),
         hide_offline: me["hide_offline"].as_bool(),
@@ -1016,6 +1032,14 @@ fn build(
         calendar: None,
         lockdown: None,
     })
+}
+
+/// Whether `ct` is sealed under a space key epoch this device doesn't hold yet.
+fn key_missing(client: &KeyClient<'_>, kind: Metadata, ct: &str) -> bool {
+    rusttalk_core::auth::decode_bytes(ct)
+        .ok()
+        .and_then(|bytes| kind.epoch(&bytes).ok())
+        .is_some_and(|epoch| client.key(client.space(), epoch).is_none())
 }
 
 /// A bio as decrypted, capped like the editor caps it, so nobody can send a huge card.

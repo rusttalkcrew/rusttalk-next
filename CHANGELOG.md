@@ -3,7 +3,15 @@
 <!--
 One source for the in-app "What's new" page and the website roadmap's Shipped timeline.
 Format (parsed by crates/client/src/whats_new.rs, keep it strict):
-  - `## Unreleased
+  - `## Unreleased` first, then `## vX.Y.Z - YYYY-MM-DD`, newest first.
+  - Under each heading only `- ` bullets, one line each, short and user-facing.
+Every user-visible change adds one line under Unreleased in the same PR. A release moves
+Unreleased under the new version and date.
+-->
+
+## Unreleased
+
+- On a new device, a server whose keys haven't arrived yet says "Waiting for keys" with a short hint, instead of showing "New server" and "channel" as if it were empty. Names show as soon as the keys arrive.
 
 ## v0.15.0 - 2026-12-07
 

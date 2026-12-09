@@ -952,7 +952,8 @@ struct State {
     /// What `last` was built from, so a notice can refetch only the part it changed.
     raw: Option<directory::Sources>,
     order_unavailable: bool,
-    /// Whether `last` was built with the space key.
+    /// Whether `last` was built with the space key and could read every server,
+    /// category and channel name.
     named: bool,
     /// Whether this server advertised an uninitialized, empty own avatar eligible for default repair.
     avatar_uninitialized: bool,
@@ -3255,7 +3256,8 @@ async fn on_event(
         Event::KeysNeeded(_) => {
             // Key work may have re-keyed a DM.
             save_pins(ctx, url, client, state);
-            // Names stay unreadable until the space key arrives, which can be after the first load.
+            // Names stay unreadable until their keys arrive, which can be after the first
+            // load; older epochs can come after the current one (#834).
             if !state.named && client.has_space_key() {
                 directory(ctx, url, client, state).await?;
             }
