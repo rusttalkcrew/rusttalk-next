@@ -849,7 +849,7 @@ impl<'a> KeyClient<'a> {
                     pending.clear();
                 } else {
                     tokio::time::sleep(pause).await;
-                    let fresh = self.key_state().await?.pending;
+                    let fresh = self.pending_needs().await?;
                     pending.retain(|need| fresh.contains(need));
                 }
             }
@@ -858,6 +858,7 @@ impl<'a> KeyClient<'a> {
             pending.shuffle(&mut StdRng::from_seed(*keys::random_key()?));
             while !pending.is_empty() {
                 let rest = pending.split_off(pending.len().min(WRAP_BATCH));
+                let mut posts = Vec::new();
                 for need in pending {
                     let (Some(held), Some(device)) = (
                         self.keys.get(&(need.scope, need.epoch)),
@@ -891,14 +892,20 @@ impl<'a> KeyClient<'a> {
                         device = %fingerprint(device.signing_key().as_bytes()),
                         "wrapping key for device"
                     );
-                    let reply = self.request(Method::POST, "/v1/keys")
-                        .json(&json!({"scope": need.scope, "epoch": need.epoch, "device": need.device, "envelope": encode(&envelope)}))
-                        .send().await?;
-                    refetch |= key_state_raced(reply).await?;
+                    posts.push(self.request(Method::POST, "/v1/keys")
+                        .json(&json!({"scope": need.scope, "epoch": need.epoch, "device": need.device, "envelope": encode(&envelope)})));
+                }
+                // Posted together, multiplexed on one HTTP/2 connection. The first
+                // failure fails the sync, as when they went one at a time.
+                let mut replies = futures_util::stream::iter(posts)
+                    .map(|post| async move { key_state_raced(post.send().await?).await })
+                    .buffer_unordered(8);
+                while let Some(raced) = replies.next().await {
+                    refetch |= raced?;
                 }
                 pending = rest;
                 if !pending.is_empty() {
-                    let fresh = self.key_state().await?.pending;
+                    let fresh = self.pending_needs().await?;
                     pending.retain(|need| fresh.contains(need));
                 }
             }
@@ -906,6 +913,16 @@ impl<'a> KeyClient<'a> {
                 return Ok(());
             }
         }
+    }
+
+    /// The needs the server lists now: all a refresh between wraps looks at, so it
+    /// skips the device list and the checks a full `key_state` makes.
+    async fn pending_needs(&self) -> Result<Vec<keys::KeyNeed>> {
+        let state: KeyState = (self.request(Method::GET, "/v1/keys").send().await?)
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(state.pending)
     }
 
     async fn key_state(&mut self) -> Result<KeyState> {

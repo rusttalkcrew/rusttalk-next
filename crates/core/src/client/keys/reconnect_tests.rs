@@ -1038,3 +1038,64 @@ async fn a_caller_needing_the_key_rotates_without_waiting_its_turn() -> Result<(
     assert!(started.elapsed() < turn, "waited for the turn");
     Ok(())
 }
+
+#[tokio::test]
+async fn wraps_go_out_in_batches_refreshing_only_the_needs() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    let (words, me) = DeviceIdentity::create("reader")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let (_, newcomer) = DeviceIdentity::create("newcomer")?;
+    // More needs than one batch: one refresh between the two.
+    let epochs = WRAP_BATCH as i64 + 5;
+    let mut held = Vec::new();
+    for epoch in 1..=epochs {
+        let key = keys::random_key()?;
+        let slot = (space(), epoch);
+        held.push(wrap(
+            SERVER,
+            slot,
+            &key,
+            plain(SERVER, slot, &key),
+            &me,
+            &sibling,
+        )?);
+    }
+    let needs = |last| {
+        let mut listed = state(&[(space(), epochs)], held.clone());
+        listed.pending = (1..=last)
+            .map(|epoch| KeyNeed {
+                scope: space(),
+                epoch,
+                device: encode(newcomer.certificate.signing_key().as_bytes()),
+            })
+            .collect();
+        listed
+    };
+    // One need was met by another member before the refresh.
+    let (listed, fresh) = (needs(epochs), needs(epochs - 1));
+    api.devices(&[&me, &sibling, &newcomer]);
+    api.keys(&[listed, fresh]);
+    api.set("POST /v1/keys", vec![(200, "{}".into())]);
+    connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    assert_eq!(api.asked("GET /v1/keys"), 2);
+    assert_eq!(
+        api.asked("GET /v1/member-devices"),
+        1,
+        "devices listed again"
+    );
+    let posted = api.asked("POST /v1/keys") as i64;
+    assert!((epochs - 1..=epochs).contains(&posted), "posted {posted}");
+
+    // A failed post fails the sync, as before.
+    let fail = tempfile::tempdir()?;
+    let server = api.server(fail.path(), SERVER);
+    api.set("POST /v1/keys", vec![(500, "{}".into())]);
+    assert!(
+        connect(&server, &me, Some(HashMap::new()), &Verified::default())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
