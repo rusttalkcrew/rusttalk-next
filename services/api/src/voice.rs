@@ -964,6 +964,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dm_calls_keep_their_grants_refuse_timeouts_and_moderators_moves() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let app = test_app(dir.path()).await?;
+        let (ann, ben) = (signed_in(&app, 1).await?, signed_in(&app, 2).await?);
+        // Ann owns the server, so she may move and remove people.
+        sqlx::query("UPDATE server_settings SET owner_person_id = ?")
+            .bind([1_u8; 32].as_slice())
+            .execute(&app.db)
+            .await?;
+        let dm = encode(&[30; 32]);
+        sqlx::query("INSERT INTO channels (id, kind, position, dm_first, dm_second) VALUES (?, 'dm', 0, ?, ?)")
+            .bind(&dm).bind([1_u8; 32].as_slice()).bind([2_u8; 32].as_slice())
+            .execute(&app.db).await?;
+        sqlx::query("INSERT INTO categories (id, position, name_ct) VALUES ('cat', 0, x'00')")
+            .execute(&app.db)
+            .await?;
+        let lounge = encode(&[31; 32]);
+        sqlx::query("INSERT INTO channels (id, kind, category_id, position, name_ct) VALUES (?, 'voice', 'cat', 0, x'00')")
+            .bind(&lounge).execute(&app.db).await?;
+
+        // LiveKit's check gives both people of a DM everything, and keeps a stranger out.
+        let readers = HashMap::from([("ben".to_owned(), vec![2_u8; 32])]);
+        let participant = |identity: &str| Participant {
+            identity: identity.into(),
+            state: String::new(),
+            permission: ParticipantPermission::default(),
+        };
+        let Action::Update(granted) =
+            decide(&app, &dm, false, &participant("ben"), &readers).await?
+        else {
+            panic!("ben's grants should follow the DM");
+        };
+        assert!(granted.can_publish && granted.can_publish_data);
+        let all = [
+            TrackSource::Camera,
+            TrackSource::Microphone,
+            TrackSource::ScreenShare,
+            TrackSource::ScreenShareAudio,
+        ];
+        let mut all = all.map(|source| source as i32).to_vec();
+        all.sort_unstable();
+        assert_eq!(granted.can_publish_sources, all);
+        let kept = Participant {
+            permission: granted,
+            ..participant("ben")
+        };
+        assert!(matches!(
+            decide(&app, &dm, false, &kept, &readers).await?,
+            Action::Keep
+        ));
+        assert!(matches!(
+            decide(&app, &dm, false, &participant("stranger"), &readers).await?,
+            Action::Remove
+        ));
+
+        // A timeout keeps them out of DM calls too.
+        sqlx::query("INSERT INTO timeouts (person_id, ends_at) VALUES (?, ?)")
+            .bind([2_u8; 32].as_slice())
+            .bind(i64::MAX)
+            .execute(&app.db)
+            .await?;
+        let refused = token(State(app.clone()), ben, Path(dm.clone())).await;
+        assert_eq!(refused.err().map(|e| e.code), Some("timed_out"));
+
+        // A DM's call is no voice channel to take anyone out of, or move them into.
+        let target = encode(&[2; 32]);
+        let removed = moderation::remove(
+            State(app.clone()),
+            ann.clone(),
+            Path((dm.clone(), target.clone())),
+        )
+        .await;
+        assert_eq!(removed.err().map(|e| e.code), Some("not_a_voice_channel"));
+        let to = |channel: &str| {
+            Ok(Json(
+                serde_json::from_value(json!({ "to": channel })).unwrap(),
+            ))
+        };
+        for (from, into) in [(&dm, &lounge), (&lounge, &dm)] {
+            let moved = moderation::move_to(
+                State(app.clone()),
+                ann.clone(),
+                Path((from.clone(), target.clone())),
+                to(into),
+            )
+            .await;
+            assert_eq!(moved.err().map(|e| e.code), Some("not_a_voice_channel"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn only_voice_tokens_allow_updating_own_metadata() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let app = test_app(dir.path()).await?;

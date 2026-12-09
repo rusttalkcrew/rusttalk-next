@@ -2817,6 +2817,9 @@ pub fn show(
         home.route_generation = current_route_gen;
         home.on_route_changed(updates);
     }
+    // Requests run out and calls ring and hang up in full screen too.
+    home.requests.expire(notify::unix_now());
+    home.calls_frame(now);
     let colors = ui::colors(ui);
     // Above everything, full screen too: who controls this screen, and the prompt.
     call::remote::sharer(ui, home);

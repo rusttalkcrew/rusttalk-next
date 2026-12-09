@@ -848,8 +848,8 @@ for them as new messages and ignore the data packet.
 
 A call between two people is a voice call in their DM's own room, on one server
 they share (#829): the one the DM is shown from, else any online one. The
-caller joins that room through the voice routes below and sends a voice request
-that names the DM itself as its channel, in that DM. A request naming the DM it
+caller joins that room through the voice routes below and, once connected, sends
+a voice request that names the DM itself as its channel, in that DM. A request naming the DM it
 came in is a call; one naming any other DM rings nowhere. The callee's app
 follows the voice request rules above, plus "Allow calls from" (Everyone, Friends,
 Nobody, kept on the device and synced like "Allow DMs from"). It offers Accept
@@ -858,7 +858,9 @@ stops ringing once the caller was seen in the room and left it.
 
 The caller's app hangs up after a decline, "I'll come later" or no answer while
 it is alone in the room, and once the other person has been gone from the room
-for 3 seconds. Apps keep a call's request in the DM's history as a "called" line;
+for 3 seconds. Either app also hangs up when the other person never came within
+15 seconds of it connecting, unless it is still ringing them. When both call at
+once, each finds the other in the room, which answers both calls. Apps keep a call's request in the DM's history as a "called" line;
 answers stay hidden. Apps before calls drop such a request, since the DM is not
 a voice channel they can open; servers before calls refuse the DM's token with
 `400 not_a_voice_channel`.

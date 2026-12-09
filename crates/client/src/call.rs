@@ -480,15 +480,16 @@ pub fn join_now(home: &mut Home, index: usize, channel: Id) {
     }
 }
 
-/// Whether this device is in, or about to join, `channel` on server `index`.
-pub(crate) fn joining(home: &Home, index: usize, channel: &Id) -> bool {
+/// Whether this device is in, or about to join, `channel` on `server`: a phone may still
+/// be asking for the microphone.
+pub(crate) fn joining(voice: &Voice, server: &Server, channel: &Id) -> bool {
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    if (home.voice.pending_join.as_ref()).is_some_and(|(server, pending, _)| {
-        *server == home.servers[index].address && pending == channel
-    }) {
+    if (voice.pending_join.as_ref())
+        .is_some_and(|(address, pending, _)| *address == server.address && pending == channel)
+    {
         return true;
     }
-    home.voice.in_call(&home.servers[index], channel)
+    voice.in_call(server, channel)
 }
 
 pub(crate) fn join_ready(home: &mut Home, index: usize, channel: Id, _now: f64) -> bool {
@@ -607,7 +608,7 @@ pub fn frame(ctx: &egui::Context, home: &mut Home) {
                 if let Some(index) = home.servers.iter().position(|s| {
                     s.address == address
                         && s.status == crate::server::Status::Online
-                        && s.is_voice(&channel)
+                        && s.is_room(&channel)
                 }) {
                     if let Some(id) = home.voice.pending_invitation.take() {
                         home.check_voice_destination(index, id);
@@ -975,7 +976,8 @@ pub fn moderation_menu(
             request = Some(Admin::VoiceMute(person, !muted));
         }
     }
-    if perms.move_members {
+    // A DM's call has no other room to go to, and nobody else can take its people out.
+    if perms.move_members && server.is_voice(channel) {
         let others: Vec<_> = (server.dir.categories.iter())
             .flat_map(|category| &category.channels)
             .filter(|other| other.voice && other.id != *channel)

@@ -9,7 +9,7 @@ use crate::{
     call,
     friends::{AllowCalls, Relation},
     notify,
-    server::{Id, Status},
+    server::{CallState, Id, Status},
     ui,
     voice_requests::State,
 };
@@ -18,6 +18,8 @@ use crate::{
 const RING_EVERY: f64 = 4.0;
 /// How long the other person may drop out of the room before the call ends, in seconds.
 const GONE: f64 = 3.0;
+/// How long a DM's room may stay empty of the other person when they were never in it.
+const ALONE: f64 = 15.0;
 /// The part of the DM the call takes above its chat, and its bounds.
 const STAGE_SHARE: f32 = 0.45;
 const STAGE_MIN: f32 = 160.0;
@@ -47,16 +49,20 @@ impl Home {
 
     /// The DM call with `peer` this device is in, or the one they are in.
     pub(super) fn dm_call(&self, peer: &Id) -> Option<(usize, Id)> {
-        self.replicas(peer).into_iter().find(|(index, channel)| {
-            let server = &self.servers[*index];
-            self.voice.in_call(server, channel)
-                || (server.voice.get(channel))
-                    .is_some_and(|peers| peers.iter().any(|p| p.person == *peer))
-        })
+        let replicas = self.replicas(peer);
+        let mine =
+            |(index, channel): &&(usize, Id)| self.voice.in_call(&self.servers[*index], channel);
+        let theirs = |(index, channel): &&(usize, Id)| {
+            (self.servers[*index].voice.get(channel))
+                .is_some_and(|peers| peers.iter().any(|p| p.person == *peer))
+        };
+        (replicas.iter().find(mine))
+            .or_else(|| replicas.iter().find(theirs))
+            .copied()
     }
 
-    /// Call `peer` in your DM: wait in its room and ring them. When they are in it
-    /// already, this joins them.
+    /// Call `peer` in your DM: wait in its room and ring them once in it. When they are
+    /// in it already, this joins them.
     pub(super) fn call(&mut self, peer: Id, now: f64) {
         if self.friends.relation(&peer) == Relation::Blocked || self.requests.waiting(&peer) {
             return;
@@ -74,20 +80,19 @@ impl Home {
         };
         call::join(self, index, channel);
         // A phone call may be asked about first, which leaves this call unstarted.
-        if !call::joining(self, index, &channel) {
+        if !call::joining(&self.voice, &self.servers[index], &channel) {
             return;
         }
-        let sent = notify::unix_now();
-        self.send_request(index, peer, *id, VoiceRequest::Ask(channel, sent));
+        // `calls_frame` rings them once this device is connected.
         let name = self.servers[index].member_name(&peer);
         let room = (self.servers[index].address.clone(), channel);
+        let sent = notify::unix_now();
         self.requests.asked(*id, peer, name, sent, Some(room));
-        self.voice.audio.ring();
-        self.requests.rang = now;
     }
 
     /// Once a frame: ring, close calls their caller gave up on, and hang up a DM call
-    /// that was declined, not answered, or that the other person left.
+    /// that was declined, not answered, that the other person left, or that nobody else
+    /// came to.
     pub(super) fn calls_frame(&mut self, time: f64) {
         let servers = &self.servers;
         let in_room = |server: &url::Url, channel: &Id, person: &Id| {
@@ -110,46 +115,85 @@ impl Home {
                 (servers.iter().find(|s| s.address == *server))
                     .is_some_and(|s| !s.is_voice(channel) && s.is_room(channel))
             });
+        let connected = current.is_some()
+            && (self.voice.call.as_ref()).is_some_and(|call| call.state == CallState::Connected);
         let others = current.as_ref().is_some_and(|(server, channel)| {
             (servers.iter().find(|s| s.address == *server)).is_some_and(|s| {
                 (s.voice.get(channel))
                     .is_some_and(|peers| peers.iter().any(|p| p.person != s.dir.me && !p.unknown))
             })
         });
-        let mut hang_up = false;
-        let mut ringing = false;
+        let voice = &self.voice;
+        let joining = |(server, channel): &(url::Url, Id)| {
+            (servers.iter().find(|s| s.address == *server))
+                .is_some_and(|s| call::joining(voice, s, channel))
+        };
+        let (mut hang_up, mut ringing, mut waiting) = (false, false, false);
+        let (mut met, mut dial) = (Vec::new(), None);
         self.requests.outgoing.retain(|sent| {
             let Some(room) = &sent.call else {
                 return true;
             };
-            let still = current.as_ref() == Some(room);
+            let here = current.as_ref() == Some(room);
             match sent.state {
-                // Leaving the room took the call back.
+                // Both called at once, or they came by themselves: that answers it.
+                State::Waiting if here && others => {
+                    met.push((sent.person, sent.id));
+                    true
+                }
                 State::Waiting => {
-                    ringing |= still;
+                    // Leaving the room, or a phone refused the microphone, took it back.
+                    let still = joining(room);
+                    if here && connected && !sent.sent {
+                        dial = Some((sent.id, sent.person, room.clone()));
+                    }
+                    ringing |= here && sent.sent;
+                    waiting |= here;
                     still
                 }
                 State::Answered(VoiceAnswer::Joining) => true,
                 _ => {
-                    hang_up |= still && !others;
+                    hang_up |= here && !others;
                     true
                 }
             }
         });
+        let now = notify::unix_now();
+        for (person, id) in met {
+            self.requests
+                .answered(&person, &id, VoiceAnswer::Joining, now);
+        }
+        // Ring them only once in the room, so a join that fails never rings.
+        if let Some((id, peer, (server, channel))) = dial
+            && let Some(index) = self.index(&server)
+        {
+            self.send_request(index, peer, id, VoiceRequest::Ask(channel, now));
+            self.requests.dialed(&id, now);
+            self.voice.audio.ring();
+            self.requests.rang = time;
+        }
 
-        match (&current, &mut self.requests.with) {
-            (Some((server, channel)), with) if others => {
-                *with = Some((server.clone(), *channel, None));
-            }
-            (Some((server, channel)), Some((was, room, gone)))
-                if was == server && room == channel =>
-            {
-                let since = *gone.get_or_insert(time);
-                if time - since >= GONE {
-                    hang_up = true;
+        // Nobody stays alone in a DM's room: once connected, the other person must
+        // come, or stay, unless they are still being called.
+        match current {
+            None => self.requests.with = None,
+            Some((server, channel)) => {
+                let with = &mut self.requests.with;
+                if !matches!(with, Some((s, c, ..)) if *s == server && *c == channel) {
+                    *with = Some((server, channel, false, None));
+                }
+                if let Some((_, _, seen, alone)) = with {
+                    if others {
+                        (*seen, *alone) = (true, None);
+                    } else if !connected || waiting {
+                        *alone = None;
+                    } else {
+                        let since = *alone.get_or_insert(time);
+                        let grace = if *seen { GONE } else { ALONE };
+                        hang_up |= time - since >= grace;
+                    }
                 }
             }
-            (_, with) => *with = None,
         }
         if hang_up {
             self.requests.with = None;
@@ -306,32 +350,142 @@ mod tests {
         }
     }
 
+    fn connected(harness: &mut Harness<'static, Option<Screen>>) {
+        if let Some(call) = &mut home(harness).voice.call {
+            call.state = CallState::Connected;
+        }
+    }
+
+    fn rings_ann(commands: &[Command]) -> bool {
+        commands.iter().any(|c| {
+            matches!(
+                c,
+                Command::Send(Draft {
+                    peer: Some(ANN),
+                    voice_request: Some(VoiceRequest::Ask(DM, _)),
+                    ..
+                })
+            )
+        })
+    }
+
     #[test]
     fn calling_waits_in_the_dm_room_and_rings_them() {
         let (mut harness, mut sent) = window(Vec2::new(900.0, 600.0), true);
         home(&mut harness).call(ANN, 0.0);
         harness.run_steps(2);
-        let commands = commands(&mut sent);
+        let joined = commands(&mut sent);
         // The voice channel is left for the DM's room.
-        assert!(commands.iter().any(|c| matches!(c, Command::LeaveVoice)));
-        assert!(commands.iter().any(|c| matches!(c, Command::JoinVoice(DM))));
-        assert!(commands.iter().any(|c| matches!(
-            c,
-            Command::Send(Draft {
-                peer: Some(ANN),
-                voice_request: Some(VoiceRequest::Ask(DM, _)),
-                ..
-            })
-        )));
+        assert!(joined.iter().any(|c| matches!(c, Command::LeaveVoice)));
+        assert!(joined.iter().any(|c| matches!(c, Command::JoinVoice(DM))));
+        // She rings only once this device is in the room.
+        assert!(!rings_ann(&joined));
         let shown = home(&mut harness);
         assert!(matches!(shown.view, View::Direct(Some(ANN))));
         assert_eq!(shown.voice.call.as_ref().map(|call| call.channel), Some(DM));
         // The voice channel stays the one open on the server.
         assert_ne!(shown.servers[0].open, Some(DM));
         assert!(harness.query_by_label_contains("Calling Ann").is_some());
+        connected(&mut harness);
+        harness.run_steps(2);
+        assert!(rings_ann(&commands(&mut sent)));
         // Once is enough until she answers.
         home(&mut harness).call(ANN, 0.0);
-        assert!(sent.try_recv().is_err());
+        harness.run_steps(2);
+        assert!(!rings_ann(&commands(&mut sent)));
+    }
+
+    #[test]
+    fn a_failed_join_never_rings_them() {
+        let (mut harness, mut sent) = window(Vec2::new(900.0, 600.0), true);
+        home(&mut harness).call(ANN, 0.0);
+        harness.run_steps(2);
+        // The connection failed before it was up.
+        home(&mut harness).voice.end_call();
+        harness.run_steps(2);
+        assert!(!rings_ann(&commands(&mut sent)));
+        assert!(home(&mut harness).requests.outgoing.is_empty());
+    }
+
+    #[test]
+    fn calling_each_other_at_once_answers_both() {
+        let (mut harness, mut sent) = window(Vec2::new(900.0, 600.0), true);
+        home(&mut harness).call(ANN, 0.0);
+        connected(&mut harness);
+        harness.run_steps(2);
+        assert!(rings_ann(&commands(&mut sent)));
+        // Her call to this device found it in the room and didn't ring; then she came in.
+        room(&mut harness, &[ME, ANN]);
+        harness.run_steps(2);
+        let shown = home(&mut harness);
+        assert_eq!(
+            shown.requests.outgoing[0].state,
+            State::Answered(VoiceAnswer::Joining)
+        );
+        assert!(!shown.requests.waiting(&ANN));
+        assert!(shown.voice.call.is_some());
+        // She was there before this device connected: no ring at all.
+        let (mut harness, mut sent) = window(Vec2::new(900.0, 600.0), true);
+        home(&mut harness).call(ANN, 0.0);
+        room(&mut harness, &[ME, ANN]);
+        connected(&mut harness);
+        harness.run_steps(2);
+        assert!(!rings_ann(&commands(&mut sent)));
+        assert!(!home(&mut harness).requests.waiting(&ANN));
+    }
+
+    #[test]
+    fn nobody_stays_alone_in_a_dm_room() {
+        // Accepted just as Ann hung up: she never shows.
+        let (mut harness, _) = window(Vec2::new(900.0, 600.0), true);
+        let shown = home(&mut harness);
+        if let Some(call) = &mut shown.voice.call {
+            (call.channel, call.state) = (DM, CallState::Connected);
+        }
+        room(&mut harness, &[ME]);
+        let shown = home(&mut harness);
+        shown.calls_frame(100.0);
+        shown.calls_frame(100.0 + ALONE - 0.5);
+        assert!(shown.voice.call.is_some());
+        shown.calls_frame(100.0 + ALONE);
+        assert!(shown.voice.call.is_none());
+
+        // Ann answered, but her join failed.
+        let (mut harness, _) = window(Vec2::new(900.0, 600.0), true);
+        home(&mut harness).call(ANN, 0.0);
+        connected(&mut harness);
+        room(&mut harness, &[ME]);
+        let shown = home(&mut harness);
+        shown.calls_frame(100.0);
+        // Ringing: it waits for her.
+        shown.calls_frame(100.0 + ALONE * 2.0);
+        assert!(shown.voice.call.is_some());
+        let id = shown.requests.outgoing[0].id;
+        let now = notify::unix_now();
+        shown
+            .requests
+            .answered(&ANN, &id, VoiceAnswer::Joining, now);
+        shown.calls_frame(200.0);
+        shown.calls_frame(200.0 + ALONE - 0.5);
+        assert!(shown.voice.call.is_some());
+        shown.calls_frame(200.0 + ALONE);
+        assert!(shown.voice.call.is_none());
+    }
+
+    #[test]
+    fn a_call_hangs_up_in_full_screen_too() {
+        let (mut harness, _) = window(Vec2::new(900.0, 600.0), true);
+        home(&mut harness).call(ANN, 0.0);
+        connected(&mut harness);
+        harness.run_steps(2);
+        let shown = home(&mut harness);
+        shown.voice.stage.whole = true;
+        let id = shown.requests.outgoing[0].id;
+        shown
+            .requests
+            .answered(&ANN, &id, VoiceAnswer::Declined, notify::unix_now());
+        harness.run_steps(2);
+        assert!(home(&mut harness).voice.call.is_none());
     }
 
     #[test]

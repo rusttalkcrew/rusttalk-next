@@ -56,6 +56,8 @@ pub struct Outgoing {
     until: i64,
     /// A call: the server and DM whose room this device waits in.
     pub call: Option<(Url, Id)>,
+    /// Whether the request went out. A call rings only once this device is in its room.
+    pub sent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,8 +77,9 @@ pub struct Requests {
     recent: HashMap<Id, VecDeque<i64>>,
     /// The request on top and since when, in the window's clock.
     top: Option<(Id, f64)>,
-    /// The DM call where the other person was seen, and since when they are gone from it.
-    pub with: Option<(Url, Id, Option<f64>)>,
+    /// The DM call this device is in, whether the other person was seen in it, and since
+    /// when this device is alone in it.
+    pub with: Option<(Url, Id, bool, Option<f64>)>,
     /// When a call last rang, in the window's clock: it rings again every few seconds.
     pub rang: f64,
 }
@@ -146,8 +149,17 @@ impl Requests {
             name,
             state: State::Waiting,
             until: now + SHOWN + GRACE,
+            sent: call.is_none(),
             call,
         });
+    }
+
+    /// The call `id` went out: it rings from now on.
+    pub fn dialed(&mut self, id: &Id, now: i64) {
+        if let Some(sent) = self.outgoing.iter_mut().find(|sent| sent.id == *id) {
+            sent.sent = true;
+            sent.until = now + SHOWN + GRACE;
+        }
     }
 
     /// An answer counts once, and only from the person who was asked.

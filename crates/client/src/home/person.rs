@@ -160,7 +160,7 @@ impl<'a> Person<'a> {
         }
         let perms = self.server.dir.perms;
         if let Some(channel) = voice_channel(self.server, &self.person)
-            && (perms.mute_members || perms.move_members)
+            && (perms.mute_members || (perms.move_members && self.server.is_voice(&channel)))
         {
             m.separator();
             pick = pick
@@ -667,6 +667,24 @@ mod tests {
         let mut ann = member(ANN, "Ann");
         ann.roles = case.ann_roles.iter().map(|id| id.to_string()).collect();
         server.dir.members = vec![member(ME, "Me"), ann].into();
+        server.dir.categories = vec![crate::server::Category {
+            id: None,
+            name: String::new(),
+            channels: vec![crate::server::Channel {
+                id: LOUNGE,
+                name: "Lounge".into(),
+                topic: String::new(),
+                voice: true,
+                page: false,
+                forum: false,
+                audio_kbps: 64,
+                member_limit: 0,
+                slow_mode_secs: 0,
+                nsfw: false,
+                focus_until: None,
+                flags: Vec::new(),
+            }],
+        }];
         if case.in_voice {
             let peer = Peer {
                 person: ANN,
@@ -1359,6 +1377,24 @@ mod tests {
         harness.get_by_label(t!("pokes.poke")).click();
         harness.run_steps(4);
         assert!(!any(&harness, t!("call.all_apps")));
+    }
+
+    #[test]
+    fn a_dm_call_offers_mute_only() {
+        let mut harness = menu(Case {
+            perms: moderator(),
+            person: ANN,
+            in_voice: true,
+            in_call: false,
+            ann_roles: &[],
+        });
+        // Ann is in a DM's call instead: there is no channel to take her out of.
+        let server = &mut harness.state_mut().as_mut().unwrap().servers[0];
+        let peers = server.voice.remove(&LOUNGE).unwrap();
+        server.voice.insert([9; 32], peers);
+        harness.run_steps(4);
+        assert!(shown(&harness, t!("call.mute_everyone")));
+        assert!(!shown(&harness, t!("call.remove_from_channel")));
     }
 
     /// Moderation shown against Ann with `roles`, by someone of `rank`.

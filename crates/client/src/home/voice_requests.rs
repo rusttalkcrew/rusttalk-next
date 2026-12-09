@@ -177,6 +177,7 @@ impl Home {
             self.notify.show_silent(ctx, &title, &body, target);
         }
         self.voice.audio.ring();
+        self.requests.rang = ctx.input(|input| input.time);
         ctx.request_repaint();
     }
 
@@ -294,8 +295,6 @@ impl Home {
 /// Returns whether it shows, as it takes the poke pop-up's place.
 pub fn popup(ctx: &egui::Context, home: &mut Home) -> bool {
     let (now, time) = (notify::unix_now(), ctx.input(|input| input.time));
-    home.requests.expire(now);
-    home.calls_frame(time);
     let request = home.requests.incoming.first().cloned();
     if let Some(request) = &request
         && let Some(index) = home.index(&request.server)
