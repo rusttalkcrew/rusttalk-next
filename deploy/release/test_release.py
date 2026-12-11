@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -47,6 +48,8 @@ class SignTests(unittest.TestCase):
                 release.sign(Path("unused"), dist, "1.2.3")
 
 
+# The helper only ships in Linux packages and uses GNU dd.
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux-only helper")
 class InstallUpdateTests(unittest.TestCase):
     """The root helper's refusals; installing needs root, see the Docker test in the PR."""
 
