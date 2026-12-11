@@ -515,8 +515,9 @@ fn classic_and_hybrid_envelopes_are_told_apart_by_length_and_version() {
     assert!(open(&classic).unwrap() == key);
     assert!(open(&hybrid).unwrap() == key);
 
-    // Any other version byte, or a hybrid cut to classic length, or a classic padded to
-    // hybrid length, is rejected before any signature check.
+    // At hybrid length, any other version byte is rejected before any signature check. A
+    // hybrid cut to classic length, or a classic padded to hybrid length, is read as the
+    // other format and fails that format's signature.
     for version in [0x00, 0x01, 0x03, 0xff] {
         let mut wrong = hybrid.clone();
         wrong[0] = version;
@@ -586,4 +587,84 @@ fn xwing_matches_the_known_answer_vector() {
     )
     .unwrap();
     assert_eq!(plaintext, hex("pt"));
+}
+
+#[test]
+fn a_classic_envelope_starting_with_0x02_is_still_classic() {
+    let (_, sender) = DeviceIdentity::create("Sender").unwrap();
+    let (_, recipient) = DeviceIdentity::create("Recipient").unwrap();
+    let key = random_key().unwrap();
+    let context = EnvelopeContext::new(
+        [3; 32],
+        Scope {
+            kind: Kind::Channel,
+            id: [4; 32],
+        },
+        1,
+        &key,
+    );
+    // The classic enc is random, so about one wrap in 256 starts with 0x02.
+    let classic = (0..4096)
+        .map(|_| context.wrap(&key, &recipient.certificate, &sender).unwrap())
+        .find(|bytes| bytes[0] == 0x02)
+        .unwrap();
+    assert_eq!(classic.len(), CLASSIC_ENVELOPE_LEN);
+    assert!(
+        context
+            .unwrap(&recipient, &sender.certificate, &classic)
+            .unwrap()
+            == key
+    );
+}
+
+#[test]
+fn hybrid_envelopes_need_a_positive_epoch() {
+    let (_, sender) = DeviceIdentity::create("Sender").unwrap();
+    let (_, recipient) = DeviceIdentity::create("Recipient").unwrap();
+    let key = random_key().unwrap();
+    let scope = Scope {
+        kind: Kind::Channel,
+        id: [4; 32],
+    };
+    let context = EnvelopeContext::new([3; 32], scope, 1, &key);
+    let bytes = context.wrap_hybrid(&key, &pq(&recipient), &sender).unwrap();
+    let device = recipient.certificate.signing_key().as_bytes();
+    for epoch in [0, -1, i64::MIN] {
+        let context = EnvelopeContext::new([3; 32], scope, epoch, &key);
+        assert!(matches!(
+            context.wrap_hybrid(&key, &pq(&recipient), &sender),
+            Err(KeyError::Encoding)
+        ));
+        // Signed for this epoch, it is still refused before the signature is checked.
+        let sealed = &bytes[..HYBRID_ENVELOPE_LEN - 64];
+        let resigned = signed(&sender, &context.hybrid_info(device), &context, sealed);
+        assert!(matches!(
+            context.verify(device, &sender.certificate, &resigned),
+            Err(KeyError::Encoding)
+        ));
+        assert!(matches!(
+            context.open(&recipient, &sender.certificate, &resigned),
+            Err(KeyError::Encoding)
+        ));
+    }
+}
+
+#[test]
+fn hybrid_envelopes_commit_to_their_exclusions() {
+    let key = random_key().unwrap();
+    let scope = Scope {
+        kind: Kind::Space,
+        id: [3; 32],
+    };
+    let plain = EnvelopeContext::new([1; 32], scope, 2, &key);
+    let bound = plain.excluding(&Excluded::from([exclusion_id(&[9; 32], &[4; 32])]));
+    let (words, sender) = DeviceIdentity::create("sender").unwrap();
+    let receiver = DeviceIdentity::add_device(&words, "receiver").unwrap();
+    let wrap = bound.wrap_hybrid(&key, &pq(&receiver), &sender).unwrap();
+    assert!(bound.open(&receiver, &sender.certificate, &wrap).unwrap() == key);
+    // Dropping the exclusion changes the signed commitment.
+    assert!(matches!(
+        plain.open(&receiver, &sender.certificate, &wrap),
+        Err(KeyError::Signature)
+    ));
 }

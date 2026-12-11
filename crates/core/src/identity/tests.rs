@@ -336,3 +336,28 @@ fn a_legacy_certificate_has_no_pq_certificate() {
         Err(IdentityError::LegacyCertificate)
     ));
 }
+
+#[test]
+fn a_v3_certificate_is_not_a_v2_certificate() {
+    let device = DeviceIdentity::add_device(&known_words(), "Device").unwrap();
+    let person = *device.certificate.person_id();
+    let bytes = device.pq_certificate().unwrap();
+    assert!(DeviceCertificate::verify(person, &bytes).is_err());
+    assert!(DeviceCertificate::verify_public(person, &bytes).is_err());
+}
+
+#[test]
+fn the_pq_certificate_does_not_depend_on_the_agreement_key() {
+    let device = DeviceIdentity::add_device(&known_words(), "Device").unwrap();
+    let other = DeviceIdentity::add_device(&other_words(), "Other").unwrap();
+    let swapped = DeviceIdentity {
+        signing_key: device.signing_key.clone(),
+        agreement_key: other.agreement_key.clone(),
+        sync_key: device.sync_key.clone(),
+        certificate: device.certificate.clone(),
+    };
+    assert_eq!(
+        swapped.pq_certificate().unwrap(),
+        device.pq_certificate().unwrap()
+    );
+}

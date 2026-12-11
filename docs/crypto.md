@@ -320,8 +320,10 @@ no longer current cannot restore that history.
 
 ### Hybrid envelopes and v3 device certificates (not used yet)
 
-Core can build and check these formats, but no app or server uses them yet
-(#797). Everything below is additive: classic 144-byte envelopes and v2
+Core can build, verify and open these formats (#797), but no app makes
+them yet. The API still accepts only 144-byte envelopes until it advertises
+`hybrid_wraps` (#801). Apps open a hybrid envelope if one ever arrives.
+Everything below is additive: classic 144-byte envelopes and v2
 certificates are unchanged.
 
 **X-Wing key.** Each device derives a 32-byte X-Wing seed from its Ed25519

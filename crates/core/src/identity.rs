@@ -51,7 +51,7 @@ pub enum IdentityError {
     InvalidEncoding,
     #[error("invalid device or root public key")]
     InvalidPublicKey,
-    #[error("invalid root signature")]
+    #[error("invalid signature")]
     InvalidSignature,
     #[error("device keys do not match the certificate")]
     KeyMismatch,

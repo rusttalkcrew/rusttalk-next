@@ -7,8 +7,8 @@ use rusttalk_core::{
     auth::{decode, decode_bytes, encode},
     identity::{DeviceCertificate, PersonId},
     keys::{
-        EnvelopeContext, Event, Excluded, KeyNeed, KeyState, Kind, MAX_INLINE_EVENT_BYTES,
-        MemberDevice, MemberProfile, Scope, ScopeState, WrappedKey,
+        CLASSIC_ENVELOPE_LEN, EnvelopeContext, Event, Excluded, KeyNeed, KeyState, Kind,
+        MAX_INLINE_EVENT_BYTES, MemberDevice, MemberProfile, Scope, ScopeState, WrappedKey,
     },
 };
 use serde::Deserialize;
@@ -382,6 +382,11 @@ async fn checked_envelope(
     let sender = DeviceCertificate::verify_public(actor.person, &stored)
         .map_err(|_| ApiError::internal("invalid_stored_certificate"))?;
     let bytes = decode_bytes(envelope)?;
+    // Core can verify hybrid envelopes too, but this server doesn't store them until it
+    // advertises `hybrid_wraps` (#801), so it keeps taking classic ones only.
+    if bytes.len() != CLASSIC_ENVELOPE_LEN {
+        return Err(ApiError::bad_request("invalid_envelope"));
+    }
     context
         .verify(device, &sender, &bytes)
         .map_err(|_| ApiError::bad_request("invalid_envelope"))?;
@@ -934,6 +939,56 @@ mod tests {
             .await
             .unwrap();
         assert!(register_device(&mut tx, &extra.certificate).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn only_classic_envelopes_are_accepted_until_hybrid_wraps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::open(dir.path()).await.unwrap();
+        let mut tx = crate::store::write(&db).await.unwrap();
+        let (_, sender) = DeviceIdentity::create("sender").unwrap();
+        let (_, recipient) = DeviceIdentity::create("recipient").unwrap();
+        query("INSERT INTO members (person_id, joined_at) VALUES (?, 0)")
+            .bind(sender.certificate.person_id().as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        register_device(&mut tx, &sender.certificate).await.unwrap();
+        let actor = Actor {
+            person: *sender.certificate.person_id(),
+            device: sender.certificate.signing_key().to_bytes().to_vec(),
+            ip: String::new(),
+            at: 0,
+            session_id: Vec::new(),
+            expires_at: 0,
+        };
+        let key = rusttalk_core::keys::random_key().unwrap();
+        let scope = Scope {
+            kind: Kind::Space,
+            id: [7; 32],
+        };
+        let context = EnvelopeContext::new([3; 32], scope, 1, &key);
+        let device = recipient.certificate.signing_key().as_bytes();
+        let classic = context.wrap(&key, &recipient.certificate, &sender).unwrap();
+        let pq = rusttalk_core::identity::PqCertificate::verify(
+            *recipient.certificate.person_id(),
+            &recipient.pq_certificate().unwrap(),
+        )
+        .unwrap();
+        let hybrid = context.wrap_hybrid(&key, &pq, &sender).unwrap();
+        assert!(context.verify(device, &sender.certificate, &hybrid).is_ok());
+        assert!(
+            checked_envelope(&mut tx, &actor, context, device, &encode(&classic))
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            checked_envelope(&mut tx, &actor, context, device, &encode(&hybrid))
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_envelope"
+        );
     }
 
     /// `GET /v1/keys` lists pending envelopes in the order the SQL `ORDER BY` used to give.
