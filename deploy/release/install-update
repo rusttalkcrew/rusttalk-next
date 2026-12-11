@@ -36,14 +36,21 @@ if [ -L "$file" ] || [ ! -f "$file" ]; then
 fi
 
 dir=$(mktemp -d /var/tmp/rusttalk-update.XXXXXXXX)
-trap 'rm -rf "$dir"' EXIT
+cleanup() { rm -rf "$dir"; }
+# dash runs an EXIT trap only on a normal exit, so signals clean up too.
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 copy=$dir/rusttalk$extension
 # At most 1 GiB, like the updater, so a swapped-in device file can't fill the disk.
-head -c 1073741824 <"$file" >"$copy"
+# nofollow: a symlink swapped in after the check fails; nonblock: a FIFO can't hang us.
+dd if="$file" of="$copy" bs=1M count=1024 iflag=nofollow,nonblock,fullblock status=none ||
+  refuse "cannot read the package"
 echo "$sha  $copy" | sha256sum -c --status - || refuse "the package changed after it was checked"
 
 case $format in
-  deb) apt-get install -y -- "$copy" || exit 1 ;;
+  deb) DEBIAN_FRONTEND=noninteractive apt-get install -y -- "$copy" || exit 1 ;;
   rpm)
     if [ -x /usr/bin/dnf ]; then
       # dnf 5 refuses "--"; $copy is our own absolute path, never an option.
