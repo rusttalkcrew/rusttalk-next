@@ -11,6 +11,8 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+## v0.16.0 - 2026-12-11
+
 - Linux has .deb, .rpm and Arch packages next to the AppImage, for x64 and ARM64. A package install updates itself through your package manager after asking for your password.
 - Call someone straight from your DM with them: the 📞 button in the DM, or Call in their menu. It rings with Accept and Decline, the call shows above the chat, and it ends when either of you hangs up. Settings → Privacy → "Allow calls from" picks who can ring you. Calls are end-to-end encrypted like voice channels; the server learns that you two called, not what was said.
 - On a new device, a server whose keys haven't arrived yet says "Waiting for keys" with a short hint, instead of showing "New server" and "channel" as if it were empty. Names show as soon as the keys arrive.
