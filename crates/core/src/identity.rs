@@ -3,6 +3,7 @@ use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 use bip39::{Language, Mnemonic};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
+use hpke::{Deserializable, Kem, Serializable, kem::XWing};
 use rand::{
     SeedableRng, TryRng,
     rngs::{StdRng, SysRng},
@@ -21,6 +22,16 @@ const LOCAL_CERT_DOMAIN: &[u8] = b"rusttalk-device-local-v2";
 /// The length of a public (v2) device certificate.
 pub const PUBLIC_CERT_LEN: usize = PUBLIC_CERT_DOMAIN.len() + 32 + 32 + 8 + 32 + 64;
 const REVOCATION_DOMAIN: &[u8] = b"rusttalk-device-revocation-v1";
+const PQ_DOMAIN: &[u8] = b"rusttalk-device-pq-v1";
+const XWING_SEED_INFO: &[u8] = b"rusttalk device xwing v1";
+/// An X-Wing public key: ML-KEM-768 (1,184 bytes) followed by X25519 (32 bytes).
+pub const XWING_PUBLIC_LEN: usize = 1184 + 32;
+/// The length of a v3 device certificate: the v2 certificate, then the PQ tail
+/// (domain, X-Wing public key, device signature). Not used yet (#797).
+pub const PQ_CERT_LEN: usize = PUBLIC_CERT_LEN + PQ_DOMAIN.len() + XWING_PUBLIC_LEN + 64;
+
+pub type XWingPublicKey = <XWing as Kem>::PublicKey;
+type XWingSecretKey = <XWing as Kem>::PrivateKey;
 
 pub type PersonId = [u8; 32];
 
@@ -61,6 +72,30 @@ impl DeviceIdentity {
             .expand(b"rusttalk local cache v1", key.as_mut())
             .expect("32-byte HKDF output");
         key
+    }
+
+    /// This device's X-Wing secret key. It is derived from the Ed25519 seed, so nothing new
+    /// is stored and older app versions still load the same keychain entry. Never derive it
+    /// from the X25519 secret: that public key is in the certificate, so a quantum attacker
+    /// could recover the secret. The Ed25519 public key only reveals a scalar made by
+    /// SHA-512 of the seed, which says nothing about the seed itself.
+    pub(crate) fn xwing_secret(&self) -> XWingSecretKey {
+        let mut seed = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(None, self.signing_key.as_bytes())
+            .expand(XWING_SEED_INFO, seed.as_mut())
+            .expect("32-byte HKDF output");
+        // An X-Wing secret key is its 32-byte seed; it wipes itself when dropped.
+        XWingSecretKey::from_bytes(seed.as_ref()).expect("any 32 bytes are an X-Wing seed")
+    }
+
+    /// This device's v3 certificate: the root-signed v2 certificate, the PQ domain and the
+    /// X-Wing public key, signed by the device key. The root never signs the X-Wing key: the
+    /// chain is root → device key → X-Wing key. Not used yet (#797).
+    pub fn pq_certificate(&self) -> Result<Vec<u8>, IdentityError> {
+        let xwing = XWing::sk_to_pk(&self.xwing_secret()).to_bytes();
+        let mut bytes = [self.certificate.public_bytes()?, PQ_DOMAIN, &xwing].concat();
+        bytes.extend_from_slice(&self.signing_key.sign(&bytes).to_bytes());
+        Ok(bytes)
     }
 
     pub fn create(name: &str) -> Result<(Zeroizing<String>, Self), IdentityError> {
@@ -294,6 +329,54 @@ impl DeviceCertificate {
         revocations.iter().any(|revocation| {
             revocation.person_id == self.person_id
                 && revocation.device_signing_key == self.device_signing_key.to_bytes()
+        })
+    }
+}
+
+/// A v3 device certificate: a v2 certificate and the X-Wing key its device signed.
+#[derive(Clone, Debug)]
+pub struct PqCertificate {
+    pub certificate: DeviceCertificate,
+    xwing: XWingPublicKey,
+}
+
+impl PqCertificate {
+    pub fn xwing_key(&self) -> &XWingPublicKey {
+        &self.xwing
+    }
+
+    /// Verify a v3 certificate (`PQ_CERT_LEN` bytes). The first `PUBLIC_CERT_LEN` bytes must
+    /// verify as the person's v2 certificate, and that certificate's device key must have
+    /// signed everything before its signature, so a tail can't move to another certificate.
+    pub fn verify(person_id: PersonId, bytes: &[u8]) -> Result<Self, IdentityError> {
+        if bytes.len() != PQ_CERT_LEN {
+            return Err(IdentityError::InvalidEncoding);
+        }
+        let (payload, signature) = bytes
+            .split_last_chunk()
+            .ok_or(IdentityError::InvalidEncoding)?;
+        let (public, tail) = payload
+            .split_first_chunk::<PUBLIC_CERT_LEN>()
+            .ok_or(IdentityError::InvalidEncoding)?;
+        let xwing = tail
+            .strip_prefix(PQ_DOMAIN)
+            .ok_or(IdentityError::InvalidEncoding)?;
+        let certificate = DeviceCertificate::verify_public(person_id, public)?;
+        certificate
+            .device_signing_key
+            .verify_strict(payload, &Signature::from_bytes(signature))
+            .map_err(|_| IdentityError::InvalidSignature)?;
+        // Parsing runs the FIPS 203 encapsulation key check (every coefficient below q).
+        let key = XWingPublicKey::from_bytes(xwing).map_err(|_| IdentityError::InvalidPublicKey)?;
+        // Like the v2 certificate's X25519 key, reject a low-order X25519 half, which would
+        // leave only ML-KEM protecting wraps to this device.
+        let x25519: [u8; 32] = xwing[1184..].try_into().expect("32-byte X25519 half");
+        if x25519_dalek::x25519([1; 32], x25519) == [0; 32] {
+            return Err(IdentityError::InvalidPublicKey);
+        }
+        Ok(Self {
+            certificate,
+            xwing: key,
         })
     }
 }

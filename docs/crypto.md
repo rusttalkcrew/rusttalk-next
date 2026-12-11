@@ -318,6 +318,50 @@ A historical key requires a remaining holder when a new envelope must
 be created. If all holders lose a key, an old envelope whose sender is
 no longer current cannot restore that history.
 
+### Hybrid envelopes and v3 device certificates (not used yet)
+
+Core can build and check these formats, but no app or server uses them yet
+(#797). Everything below is additive: classic 144-byte envelopes and v2
+certificates are unchanged.
+
+**X-Wing key.** Each device derives a 32-byte X-Wing seed from its Ed25519
+device seed with HKDF-SHA256 (no salt, info `"rusttalk device xwing v1"`).
+The seed is the X-Wing decapsulation key, so nothing new is stored. It is
+never derived from the X25519 secret, whose public key is in the
+certificate.
+
+**v3 device certificate (1,492 bytes).** The unchanged root-signed v2
+certificate followed by a tail that the device key signs:
+
+```text
+v2 certificate (191) || "rusttalk-device-pq-v1" (21) ||
+X-Wing public key (1,216 = ML-KEM-768 1,184 || X25519 32) ||
+device Ed25519 signature (64) over everything before it
+```
+
+Readers verify the first 191 bytes as a v2 certificate, then the device
+signature, then the X-Wing key: the ML-KEM half must pass the FIPS 203
+encapsulation key check and the X25519 half must not have low order.
+
+**Hybrid envelope (1,233 bytes).** RFC 9180 base mode with X-Wing
+(0x647a), HKDF-SHA256 (0x0001) and ChaCha20-Poly1305 (0x0003), empty AAD,
+to the recipient's verified v3 X-Wing key. HPKE info has the same fields
+as a classic envelope under a new domain:
+
+```text
+"rusttalk-envelope-v2" || server_id (32) || kind (1) || scope_id (32) ||
+epoch (8, big endian) || recipient_Ed25519 (32)
+```
+
+```text
+0x02 (1) || X-Wing enc (1,120) || HPKE ciphertext (32 + 16 tag) || Ed25519 sig (64)
+```
+
+The sender signs the HPKE info, the epoch commitment, then `0x02`, enc and
+ciphertext. The commitment check is the same as for classic envelopes.
+Readers tell the formats apart by length (144 or 1,233) and, for 1,233
+bytes, the leading `0x02`; anything else is rejected.
+
 ### Metadata
 
 Use XChaCha20-Poly1305 with the space epoch key and an independent
