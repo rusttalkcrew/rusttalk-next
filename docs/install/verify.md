@@ -11,12 +11,15 @@
 Get your file's checksum:
 
 - **Windows** (PowerShell): `Get-FileHash .\RustTalk-windows-x86_64.exe`
-- **Linux:** `sha256sum RustTalk-linux-x86_64.AppImage`
+- **Linux:** `sha256sum RustTalk-linux-x86_64.AppImage` (or the `.deb`,
+  `.rpm` or `.pkg.tar.zst` you downloaded)
 - **macOS:** `shasum -a 256 RustTalk-macos-universal.dmg`
 
 `latest.json` lists one checksum per platform: `windows-x86_64`,
 `windows-aarch64`, `linux-x86_64`, `linux-aarch64`, `macos-aarch64`,
-`macos-x86_64`, `android-arm64` and `ios-unsigned`. The two macOS entries are the same file.
+`macos-x86_64`, `android-arm64` and `ios-unsigned`, plus the Linux packages as
+`linux-x86_64-deb`, `linux-x86_64-rpm`, `linux-x86_64-arch` and the same for
+`linux-aarch64`. The two macOS entries are the same file.
 
 If the checksums differ, delete the file and download it again. Still
 different? [Open an issue](https://github.com/rusttalkcrew/rusttalk-next/issues).

@@ -531,7 +531,9 @@ make release
 It signs and pushes the tag `v<version>`. The
 [release workflow](../.github/workflows/release.yml) then:
 
-1. Builds the Linux AppImages and Windows installers (x86_64 and aarch64),
+1. Builds the Linux AppImages, .deb, .rpm and Arch packages (with a pinned
+   [nfpm](https://nfpm.goreleaser.com), `deploy/release/packages.sh`) and
+   Windows installers (x86_64 and aarch64),
    universal macOS DMG, ARM64 Android APK, unsigned iOS IPA and server images.
 2. Signs and verifies the APK, then assembles the amd64 and arm64 server
    images under their exact version tags.
@@ -598,6 +600,23 @@ was started from that file. Extracted AppImages and
 `--appimage-extract-and-run` cannot update themselves. The update replaces
 the AppImage atomically and RustTalk restarts from it by itself. Any failure
 shows a short error and the current version keeps running.
+
+A .deb, .rpm or Arch package install never writes over its own files. The
+packages put `rusttalk-client` in `/usr/bin` and name their format in
+`/usr/lib/rusttalk/package`; RustTalk running from `/usr/bin` with that file
+updates from the `linux-<arch>-deb`, `-rpm` or `-arch` entry in `latest.json`
+(`linux-<arch>` stays the AppImage, which older apps read). One window at a
+time downloads and verifies the package in `~/.cache/rusttalk` (mode 0700),
+then runs `pkexec /usr/lib/rusttalk/install-update <format> <file> <sha256>`
+and restarts. That packaged root helper (`deploy/release/install-update`)
+refuses anything but a regular file with the right extension, copies it to a
+fresh root-only folder, checks the signed SHA-256 there, and only then runs
+`apt-get install -y`, `dnf install -y`,
+`zypper --non-interactive --no-refresh install --allow-unsigned-rpm` or
+`pacman -U --noconfirm` on the copy. A file swapped while the password prompt
+is open is refused. Without pkexec, or when the person cancels the prompt,
+RustTalk says to install the new package with the package manager. The
+packages are not GPG-signed; the signed manifest is what vouches for them.
 
 On macOS one universal DMG serves both `macos-aarch64` and `macos-x86_64` in
 `latest.json`. The app is ad-hoc signed only (no Developer ID, not
