@@ -653,7 +653,8 @@ account. RustTalk does not receive those credentials or check for updates on pho
 Docker image pulls and Cargo dependency downloads happen during setup or build.
 WebRTC builds download the pinned LiveKit prebuilt archive from GitHub
 Releases. Linux release builds let appimagetool fetch the AppImage runtime
-from GitHub Releases when no local runtime is supplied.
+from GitHub Releases when no local runtime is supplied, and download the
+pinned nfpm packaging tool from GitHub Releases.
 
 ## LiveKit
 

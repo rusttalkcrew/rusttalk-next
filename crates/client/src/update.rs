@@ -237,7 +237,9 @@ fn update_client(local_http: bool) -> Result<reqwest::Client> {
 
 /// Looks for a newer release. `etag` is the ETag of the last manifest that held
 /// nothing newer: GitHub then answers 304 and the 15 minute checks cost almost nothing.
-async fn check(url: &str, etag: Option<&str>) -> Result<Found> {
+/// `platform` is the manifest key of the file this install updates from
+/// (`Target::platform`).
+async fn check(url: &str, etag: Option<&str>, platform: &str) -> Result<Found> {
     let key = release_key()?;
     let mut base = Url::parse(url.trim()).map_err(|_| anyhow!("enter a valid update URL"))?;
     let local_http = LOCAL_TEST && base.scheme() == "http" && base.host_str() == Some("127.0.0.1");
@@ -266,15 +268,23 @@ async fn check(url: &str, etag: Option<&str>) -> Result<Found> {
         .map(str::to_owned);
     let bytes = read_body(response, 16 * 1024).await?;
     let signature = read_small(&client, base.join("latest.json.sig")?, 64).await?;
-    let mut manifest = verify(&key, &bytes, &signature)?;
+    let manifest = verify(&key, &bytes, &signature)?;
     let version = Version::parse(&manifest.version)?;
     if !newer(&version, &Version::parse(env!("CARGO_PKG_VERSION"))?)? {
         return Ok(Found::Current(etag));
     }
-    let platform = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+    Ok(Found::Newer(Update {
+        base,
+        version,
+        artifact: artifact(manifest, platform)?,
+    }))
+}
+
+/// The file in `manifest` for `platform`, checked to be a plain name of sane size.
+fn artifact(mut manifest: Manifest, platform: &str) -> Result<Artifact> {
     let artifact = manifest
         .platforms
-        .remove(&platform)
+        .remove(platform)
         .context("no update for this platform")?;
     ensure!(
         !matches!(artifact.file.as_str(), "" | "." | "..")
@@ -288,11 +298,7 @@ async fn check(url: &str, etag: Option<&str>) -> Result<Found> {
         artifact.size > 0 && artifact.size <= 1024 * 1024 * 1024,
         "invalid update size"
     );
-    Ok(Found::Newer(Update {
-        base,
-        version,
-        artifact,
-    }))
+    Ok(artifact)
 }
 
 #[derive(Clone)]
@@ -301,6 +307,9 @@ struct Target {
     /// The installed file (Linux) or bundle folder (macOS) as RustTalk found it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     inode: (u64, u64),
+    /// The package manager that owns this install; `None` for the AppImage.
+    #[cfg(target_os = "linux")]
+    package: Option<Package>,
 }
 
 impl Target {
@@ -312,6 +321,13 @@ impl Target {
             if let Some(target) = running_appimage(&executable)? {
                 return Ok(target);
             }
+            if let Some(package) = Package::of(&executable, Path::new("/")) {
+                return Ok(Self {
+                    inode: file_id(&fs::metadata(&executable)?),
+                    path: executable,
+                    package: Some(package),
+                });
+            }
             // Test builds may replace a disposable copy of the plain executable.
             ensure!(
                 LOCAL_TEST,
@@ -320,6 +336,7 @@ impl Target {
             Ok(Self {
                 inode: file_id(&fs::metadata(&executable)?),
                 path: executable,
+                package: None,
             })
         }
         #[cfg(target_os = "windows")]
@@ -351,6 +368,15 @@ impl Target {
         }
     }
 
+    /// The manifest key of the file this install updates from.
+    fn platform(&self) -> String {
+        #[cfg(target_os = "linux")]
+        if let Some(package) = self.package {
+            return package.platform();
+        }
+        default_platform()
+    }
+
     async fn install(self, update: Update, done: Arc<AtomicU64>) -> Result<State> {
         // hdiutil reopens the image by path after it is verified, so it is kept in
         // this user's private cache, where no one else can swap it.
@@ -362,7 +388,23 @@ impl Target {
             .tempdir_in(&cache)?;
         #[cfg(target_os = "macos")]
         let mut file = NamedTempFile::new_in(download.path())?;
-        #[cfg(not(target_os = "macos"))]
+        // A package install's folder belongs to the package manager, so its update
+        // goes to a private folder of this user's.
+        #[cfg(target_os = "linux")]
+        let private = match self.package {
+            Some(_) => Some(
+                tempfile::Builder::new()
+                    .prefix("rusttalk-update")
+                    .tempdir()?,
+            ),
+            None => None,
+        };
+        #[cfg(target_os = "linux")]
+        let mut file = match &private {
+            Some(dir) => NamedTempFile::new_in(dir.path())?,
+            None => NamedTempFile::new_in(self.path.parent().context("locate update directory")?)?,
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let mut file =
             NamedTempFile::new_in(self.path.parent().context("locate update directory")?)?;
         // Always build a fresh routed HTTP client at install time so a route switch or
@@ -387,6 +429,25 @@ impl Target {
         }
         update.artifact.verify(size, &hasher.finalize())?;
         #[cfg(target_os = "linux")]
+        if let (Some(package), Some(dir)) = (self.package, &private) {
+            // Package managers go by the file's extension.
+            let path = dir.path().join(&update.artifact.file);
+            file.as_file().sync_all()?;
+            drop(file.persist(&path)?);
+            ensure!(
+                file_id(&fs::metadata(&self.path)?) == self.inode,
+                "RustTalk was updated in another window; restart it first"
+            );
+            package.install(&path)?;
+            return Ok(State::Installed(
+                update.version,
+                Self {
+                    inode: file_id(&fs::metadata(&self.path)?),
+                    ..self
+                },
+            ));
+        }
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::PermissionsExt;
             file.as_file()
@@ -408,6 +469,7 @@ impl Target {
                 Self {
                     inode: file_id(&installed.metadata()?),
                     path: self.path,
+                    package: None,
                 },
             ))
         }
@@ -455,6 +517,97 @@ impl Target {
             .spawn()
             .context("restart RustTalk")?;
         Ok(())
+    }
+}
+
+/// The manifest key of the AppImage, installer or disk image for this computer.
+fn default_platform() -> String {
+    format!("{}-{}", env::consts::OS, env::consts::ARCH)
+}
+
+/// How a distribution package of RustTalk was installed.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Package {
+    Deb,
+    Rpm,
+    Arch,
+}
+
+#[cfg(target_os = "linux")]
+impl Package {
+    /// The package that installed `executable`, looked up under `root` (`/` outside
+    /// tests). The packages put the app in /usr/bin and name their format in
+    /// /usr/lib/rusttalk/package (deploy/release/nfpm.yaml). The package manager
+    /// removes that file with the package, and a copy of the app elsewhere is not a
+    /// package install, so RustTalk never writes over files a package manager owns.
+    fn of(executable: &Path, root: &Path) -> Option<Self> {
+        if executable != root.join("usr/bin/rusttalk-client") {
+            return None;
+        }
+        match fs::read_to_string(root.join("usr/lib/rusttalk/package"))
+            .ok()?
+            .trim()
+        {
+            "deb" => Some(Self::Deb),
+            "rpm" => Some(Self::Rpm),
+            "arch" => Some(Self::Arch),
+            _ => None,
+        }
+    }
+
+    /// The manifest key of this package's file. The AppImage keeps `linux-<arch>`,
+    /// which older apps read.
+    fn platform(self) -> String {
+        let format = match self {
+            Self::Deb => "deb",
+            Self::Rpm => "rpm",
+            Self::Arch => "arch",
+        };
+        format!("{}-{format}", default_platform())
+    }
+
+    /// The package manager and its arguments, before the package file. `has` says
+    /// whether a program exists. rpm systems use dnf (Fedora) or zypper (openSUSE).
+    fn command(
+        self,
+        has: impl Fn(&str) -> bool,
+    ) -> Option<(&'static str, &'static [&'static str])> {
+        let (program, args): (&str, &[&str]) = match self {
+            Self::Deb => ("/usr/bin/apt-get", &["install", "-y"]),
+            Self::Rpm if has("/usr/bin/dnf") => ("/usr/bin/dnf", &["install", "-y"]),
+            // Our packages are checked by the signed manifest, not by a repository key.
+            Self::Rpm => (
+                "/usr/bin/zypper",
+                &["--non-interactive", "install", "--allow-unsigned-rpm"],
+            ),
+            Self::Arch => ("/usr/bin/pacman", &["-U", "--noconfirm"]),
+        };
+        has(program).then_some((program, args))
+    }
+
+    /// Installs the verified package `file` with the package manager, as root through
+    /// pkexec, which asks for the password. Without pkexec, or when the person
+    /// cancels, the error says to update with the package manager instead.
+    fn install(self, file: &Path) -> Result<()> {
+        let manual = || anyhow::Error::msg(t!("update.package_manual").to_owned());
+        const PKEXEC: &str = "/usr/bin/pkexec";
+        let has = |program: &str| Path::new(program).is_file();
+        let Some((program, args)) = self.command(has).filter(|_| has(PKEXEC)) else {
+            return Err(manual());
+        };
+        let status = Command::new(PKEXEC)
+            .arg(program)
+            .args(args)
+            .arg(file)
+            .status()
+            .context("start pkexec")?;
+        match status.code() {
+            Some(0) => Ok(()),
+            // 126: the person closed the password prompt; 127: not allowed or no prompt.
+            Some(126 | 127) => Err(manual()),
+            _ => Err(manual().context(format!("{program} failed: {status}"))),
+        }
     }
 }
 
@@ -743,7 +896,11 @@ fn running_appimage(executable: &Path) -> Result<Option<Target>> {
     prove_image(&image, &mount).context(refused)?;
     let inode = file_id(&fs::metadata(&image)?);
     ensure!(process_runs(inode), refused);
-    Ok(Some(Target { path: image, inode }))
+    Ok(Some(Target {
+        path: image,
+        inode,
+        package: None,
+    }))
 }
 
 #[cfg(target_os = "linux")]
@@ -902,7 +1059,7 @@ pub fn check_now(config: &Path) -> Result<()> {
         Settings::load(&config.join("updates.json"))?.url
     };
     runtime()?.block_on(async {
-        if let Found::Newer(update) = check(&url, None).await? {
+        if let Found::Newer(update) = check(&url, None, &target.platform()).await? {
             let version = update.version.clone();
             target.install(update, Arc::default()).await?;
             println!("Installed RustTalk {version}");
@@ -977,17 +1134,23 @@ impl Updater {
 
     fn start_check(&mut self, ctx: &egui::Context) {
         let url = self.settings.url.clone();
+        let platform = self
+            .target
+            .as_ref()
+            .map_or_else(|_| default_platform(), Target::platform);
         // Only "nothing new" is worth asking about again; any other state needs the full answer.
         let seen = match &self.state {
             State::Current(etag) => etag.clone(),
             _ => None,
         };
         self.state = background(ctx, None, move || {
-            Ok(match runtime()?.block_on(check(&url, seen.as_deref()))? {
-                Found::Unchanged => State::Current(seen),
-                Found::Current(etag) => State::Current(etag),
-                Found::Newer(update) => State::Available(update),
-            })
+            Ok(
+                match runtime()?.block_on(check(&url, seen.as_deref(), &platform))? {
+                    Found::Unchanged => State::Current(seen),
+                    Found::Current(etag) => State::Current(etag),
+                    Found::Newer(update) => State::Available(update),
+                },
+            )
         });
     }
 
@@ -1540,6 +1703,8 @@ mod tests {
             path: dir.path().join("app"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             inode: (0, 0),
+            #[cfg(target_os = "linux")]
+            package: None,
         });
         ready.settings.url = closed_port_url();
         ready.poll(&ctx);
@@ -1617,6 +1782,7 @@ mod tests {
         let target = Target {
             inode: file_id(&fs::metadata(&path).unwrap()),
             path,
+            package: None,
         };
         let mut updater = updater(State::Available(fake_update("https://example.com/")));
         updater.asking = true;
@@ -1985,6 +2151,88 @@ mod tests {
         // No process was started from the other AppImage, so it is not running either.
         assert!(!process_runs(file_id(&fs::metadata(&other).unwrap())));
         assert_eq!(fs::read(&other).unwrap(), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn package_install_is_found_by_its_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let exe = root.join("usr/bin/rusttalk-client");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"app").unwrap();
+        // No marker: a binary someone copied to /usr/bin is not a package install.
+        assert_eq!(Package::of(&exe, root), None);
+        let marker = root.join("usr/lib/rusttalk/package");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        for (text, package) in [
+            ("deb\n", Some(Package::Deb)),
+            ("rpm\n", Some(Package::Rpm)),
+            ("arch\n", Some(Package::Arch)),
+            ("snap\n", None),
+        ] {
+            fs::write(&marker, text).unwrap();
+            assert_eq!(Package::of(&exe, root), package, "{text}");
+        }
+        // A copy of the app anywhere else is not the packaged one.
+        fs::write(&marker, "deb").unwrap();
+        assert_eq!(Package::of(&root.join("opt/rusttalk-client"), root), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn package_installs_pick_their_own_file_and_the_appimage_keeps_its_own() {
+        let manifest = || -> Manifest {
+            serde_json::from_value(serde_json::json!({
+                "version": "0.2.0",
+                "platforms": {
+                    default_platform(): {"file": "rusttalk-0.2.0-linux.AppImage", "size": 1, "sha256": ""},
+                    Package::Deb.platform(): {"file": "rusttalk-0.2.0-linux.deb", "size": 1, "sha256": ""},
+                    Package::Rpm.platform(): {"file": "rusttalk-0.2.0-linux.rpm", "size": 1, "sha256": ""},
+                    Package::Arch.platform(): {"file": "rusttalk-0.2.0-linux.pkg.tar.zst", "size": 1, "sha256": ""},
+                }
+            }))
+            .unwrap()
+        };
+        let target = |package| Target {
+            path: PathBuf::from("/usr/bin/rusttalk-client"),
+            inode: (0, 0),
+            package,
+        };
+        let file = |package| {
+            artifact(manifest(), &target(package).platform())
+                .unwrap()
+                .file
+        };
+        assert_eq!(file(None), "rusttalk-0.2.0-linux.AppImage");
+        assert_eq!(file(Some(Package::Deb)), "rusttalk-0.2.0-linux.deb");
+        assert_eq!(file(Some(Package::Rpm)), "rusttalk-0.2.0-linux.rpm");
+        assert_eq!(
+            file(Some(Package::Arch)),
+            "rusttalk-0.2.0-linux.pkg.tar.zst"
+        );
+        assert_eq!(
+            Package::Deb.platform(),
+            format!("linux-{}-deb", env::consts::ARCH)
+        );
+        // A release without packages has no update for a package install.
+        let mut old = manifest();
+        old.platforms.retain(|key, _| *key == default_platform());
+        assert!(artifact(old, &Package::Deb.platform()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_package_installs_with_its_package_manager() {
+        let all = |_: &str| true;
+        assert_eq!(Package::Deb.command(all).unwrap().0, "/usr/bin/apt-get");
+        assert_eq!(Package::Rpm.command(all).unwrap().0, "/usr/bin/dnf");
+        assert_eq!(Package::Arch.command(all).unwrap().0, "/usr/bin/pacman");
+        // openSUSE has zypper instead of dnf.
+        let suse = |program: &str| program != "/usr/bin/dnf";
+        assert_eq!(Package::Rpm.command(suse).unwrap().0, "/usr/bin/zypper");
+        // No package manager: nothing to run, so the app says to update by hand.
+        assert!(Package::Deb.command(|_| false).is_none());
     }
 
     #[cfg(target_os = "linux")]
