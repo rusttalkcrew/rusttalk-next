@@ -1,0 +1,59 @@
+#!/bin/sh
+# Installs a RustTalk update package as root. The in-app updater runs it through
+# pkexec once it has verified the download against the signed latest.json
+# (crates/client/src/update.rs). The file it names belongs to the user, who
+# could swap it while the password prompt is open, so this copies it to a
+# private root folder and checks the signed SHA-256 again before installing.
+# Usage: install-update <deb|rpm|arch> <absolute package path> <sha256>
+set -eu
+umask 077
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+refuse() {
+  echo "install-update: $*" >&2
+  exit 2
+}
+
+[ "$#" -eq 3 ] || refuse "usage: install-update <deb|rpm|arch> <file> <sha256>"
+format=$1 file=$2 sha=$3
+case $format in
+  deb) extension=.deb ;;
+  rpm) extension=.rpm ;;
+  arch) extension=.pkg.tar.zst ;;
+  *) refuse "unknown package format" ;;
+esac
+case $file in
+  /*"$extension") ;;
+  *) refuse "expected an absolute path to a $extension file" ;;
+esac
+case $sha in
+  *[!0-9a-f]* | "") refuse "invalid SHA-256" ;;
+esac
+[ "${#sha}" -eq 64 ] || refuse "invalid SHA-256"
+if [ -L "$file" ] || [ ! -f "$file" ]; then
+  refuse "not a regular file"
+fi
+
+dir=$(mktemp -d /var/tmp/rusttalk-update.XXXXXXXX)
+trap 'rm -rf "$dir"' EXIT
+copy=$dir/rusttalk$extension
+# At most 1 GiB, like the updater, so a swapped-in device file can't fill the disk.
+head -c 1073741824 <"$file" >"$copy"
+echo "$sha  $copy" | sha256sum -c --status - || refuse "the package changed after it was checked"
+
+case $format in
+  deb) apt-get install -y -- "$copy" || exit 1 ;;
+  rpm)
+    if [ -x /usr/bin/dnf ]; then
+      # dnf 5 refuses "--"; $copy is our own absolute path, never an option.
+      dnf install -y "$copy" || exit 1
+    else
+      # Checked against the signed manifest, not a repository key. 106: an
+      # unrelated repository could not be refreshed, the install still ran.
+      zypper --non-interactive --no-refresh install --allow-unsigned-rpm -- "$copy" ||
+        [ "$?" -eq 106 ] || exit 1
+    fi
+    ;;
+  arch) pacman -U --noconfirm -- "$copy" || exit 1 ;;
+esac

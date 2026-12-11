@@ -26,24 +26,41 @@ contents:
     file_info: { mode: 0755 }
   - src: rusttalk.desktop
     dst: /usr/share/applications/rusttalk.desktop
+    file_info: { mode: 0644 }
   - src: rusttalk.svg
     dst: /usr/share/icons/hicolor/scalable/apps/rusttalk.svg
+    file_info: { mode: 0644 }
+  # Owned by the package, so removing it removes the folders too.
+  - dst: /usr/share/licenses/rusttalk
+    type: dir
+    file_info: { mode: 0755 }
+  - dst: /usr/lib/rusttalk
+    type: dir
+    file_info: { mode: 0755 }
   # Apache-2.0 requires the license and NOTICE in every copy.
   - src: LICENSE
     dst: /usr/share/licenses/rusttalk/LICENSE
+    file_info: { mode: 0644 }
   - src: NOTICE
     dst: /usr/share/licenses/rusttalk/NOTICE
-  # Tells the in-app updater which package manager owns this install
-  # (crates/client/src/update.rs).
+    file_info: { mode: 0644 }
+  # Installs a verified update as root, through pkexec (crates/client/src/update.rs).
+  - src: install-update
+    dst: /usr/lib/rusttalk/install-update
+    file_info: { mode: 0755 }
+  # Tells the in-app updater which package manager owns this install.
   - src: package-deb
     dst: /usr/lib/rusttalk/package
     packager: deb
+    file_info: { mode: 0644 }
   - src: package-rpm
     dst: /usr/lib/rusttalk/package
     packager: rpm
+    file_info: { mode: 0644 }
   - src: package-arch
     dst: /usr/lib/rusttalk/package
     packager: archlinux
+    file_info: { mode: 0644 }
 
 # What the binaries link or load at runtime (readelf -d, plus the libraries
 # winit, wgpu and LiveKit open with dlopen). rpm names sonames, so one package

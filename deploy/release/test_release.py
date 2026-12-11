@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,6 +45,41 @@ class SignTests(unittest.TestCase):
             with patch.dict(os.environ, {"RUSTTALK_RELEASE_PUBLIC_KEY": ""}), \
                     self.assertRaises(SystemExit):
                 release.sign(Path("unused"), dist, "1.2.3")
+
+
+class InstallUpdateTests(unittest.TestCase):
+    """The root helper's refusals; installing needs root, see the Docker test in the PR."""
+
+    HELPER = Path(__file__).with_name("install-update")
+
+    def run_helper(self, *args):
+        return subprocess.run(["sh", self.HELPER, *map(str, args)], capture_output=True)
+
+    def test_refuses_anything_but_the_checked_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "rusttalk.deb"
+            package.write_bytes(b"package")
+            good = hashlib.sha256(b"package").hexdigest()
+            link = Path(directory) / "link.deb"
+            link.symlink_to(package)
+            for args in (
+                ("deb", package),                       # missing hash
+                ("snap", package, good),                # unknown format
+                ("rpm", package, good),                 # extension does not match
+                ("deb", "rusttalk.deb", good),          # relative path
+                ("deb", "-rf.deb", good),               # looks like an option
+                ("deb", package, good.upper()),         # not lowercase hex
+                ("deb", package, good[:-1]),            # too short
+                ("deb", link, good),                    # symlink
+                ("deb", Path(directory) / "x.deb", good),  # missing
+                ("deb", package, "0" * 64),             # swapped file
+            ):
+                with self.subTest(args=args):
+                    result = self.run_helper(*args)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+            # The swapped file is refused after the private copy, which is removed.
+            self.assertIn(b"changed after it was checked",
+                          self.run_helper("deb", package, "0" * 64).stderr)
 
 
 if __name__ == "__main__":

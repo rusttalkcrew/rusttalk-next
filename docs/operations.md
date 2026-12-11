@@ -605,14 +605,18 @@ A .deb, .rpm or Arch package install never writes over its own files. The
 packages put `rusttalk-client` in `/usr/bin` and name their format in
 `/usr/lib/rusttalk/package`; RustTalk running from `/usr/bin` with that file
 updates from the `linux-<arch>-deb`, `-rpm` or `-arch` entry in `latest.json`
-(`linux-<arch>` stays the AppImage, which older apps read). It downloads and
-verifies the package in a private temporary folder, then runs
-`pkexec apt-get install -y`, `dnf install -y`,
-`zypper --non-interactive install --allow-unsigned-rpm` or
-`pacman -U --noconfirm` on it and restarts. Without pkexec, or when the
-person cancels the password prompt, it says to install the new package with
-the package manager. The packages are not GPG-signed; the signed manifest is
-what vouches for them.
+(`linux-<arch>` stays the AppImage, which older apps read). One window at a
+time downloads and verifies the package in `~/.cache/rusttalk` (mode 0700),
+then runs `pkexec /usr/lib/rusttalk/install-update <format> <file> <sha256>`
+and restarts. That packaged root helper (`deploy/release/install-update`)
+refuses anything but a regular file with the right extension, copies it to a
+fresh root-only folder, checks the signed SHA-256 there, and only then runs
+`apt-get install -y`, `dnf install -y`,
+`zypper --non-interactive --no-refresh install --allow-unsigned-rpm` or
+`pacman -U --noconfirm` on the copy. A file swapped while the password prompt
+is open is refused. Without pkexec, or when the person cancels the prompt,
+RustTalk says to install the new package with the package manager. The
+packages are not GPG-signed; the signed manifest is what vouches for them.
 
 On macOS one universal DMG serves both `macos-aarch64` and `macos-x86_64` in
 `latest.json`. The app is ad-hoc signed only (no Developer ID, not

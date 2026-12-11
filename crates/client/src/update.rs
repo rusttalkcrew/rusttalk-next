@@ -389,19 +389,30 @@ impl Target {
         #[cfg(target_os = "macos")]
         let mut file = NamedTempFile::new_in(download.path())?;
         // A package install's folder belongs to the package manager, so its update
-        // goes to a private folder of this user's.
+        // goes to this user's private cache, and one window at a time installs.
         #[cfg(target_os = "linux")]
         let private = match self.package {
-            Some(_) => Some(
-                tempfile::Builder::new()
-                    .prefix("rusttalk-update")
-                    .tempdir()?,
-            ),
+            Some(package) => {
+                ensure!(
+                    package.accepts(&update.artifact.file),
+                    "the update is not a {} package",
+                    package.format()
+                );
+                let cache = cache_dir()?;
+                let lock = fs::File::create(cache.join("install.lock"))?;
+                lock.try_lock()
+                    .context("another RustTalk window is installing an update")?;
+                clean_stale(&cache, "download");
+                let dir = tempfile::Builder::new()
+                    .prefix("download")
+                    .tempdir_in(&cache)?;
+                Some((lock, dir))
+            }
             None => None,
         };
         #[cfg(target_os = "linux")]
         let mut file = match &private {
-            Some(dir) => NamedTempFile::new_in(dir.path())?,
+            Some((_, dir)) => NamedTempFile::new_in(dir.path())?,
             None => NamedTempFile::new_in(self.path.parent().context("locate update directory")?)?,
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -427,9 +438,10 @@ impl Target {
             file.write_all(&chunk)?;
             done.store(size, Ordering::Relaxed);
         }
-        update.artifact.verify(size, &hasher.finalize())?;
+        let digest = hasher.finalize();
+        update.artifact.verify(size, &digest)?;
         #[cfg(target_os = "linux")]
-        if let (Some(package), Some(dir)) = (self.package, &private) {
+        if let (Some(package), Some((_lock, dir))) = (self.package, &private) {
             // Package managers go by the file's extension.
             let path = dir.path().join(&update.artifact.file);
             file.as_file().sync_all()?;
@@ -438,7 +450,7 @@ impl Target {
                 file_id(&fs::metadata(&self.path)?) == self.inode,
                 "RustTalk was updated in another window; restart it first"
             );
-            package.install(&path)?;
+            package.install(&path, &hex::encode(digest))?;
             return Ok(State::Installed(
                 update.version,
                 Self {
@@ -556,59 +568,101 @@ impl Package {
         }
     }
 
-    /// The manifest key of this package's file. The AppImage keeps `linux-<arch>`,
-    /// which older apps read.
-    fn platform(self) -> String {
-        let format = match self {
+    /// The format's name, as the manifest key and install-update take it.
+    fn format(self) -> &'static str {
+        match self {
             Self::Deb => "deb",
             Self::Rpm => "rpm",
             Self::Arch => "arch",
-        };
-        format!("{}-{format}", default_platform())
+        }
     }
 
-    /// The package manager and its arguments, before the package file. `has` says
-    /// whether a program exists. rpm systems use dnf (Fedora) or zypper (openSUSE).
-    fn command(
-        self,
-        has: impl Fn(&str) -> bool,
-    ) -> Option<(&'static str, &'static [&'static str])> {
-        let (program, args): (&str, &[&str]) = match self {
-            Self::Deb => ("/usr/bin/apt-get", &["install", "-y"]),
-            Self::Rpm if has("/usr/bin/dnf") => ("/usr/bin/dnf", &["install", "-y"]),
-            // Our packages are checked by the signed manifest, not by a repository key.
-            Self::Rpm => (
-                "/usr/bin/zypper",
-                &["--non-interactive", "install", "--allow-unsigned-rpm"],
-            ),
-            Self::Arch => ("/usr/bin/pacman", &["-U", "--noconfirm"]),
-        };
-        has(program).then_some((program, args))
+    /// The manifest key of this package's file. The AppImage keeps `linux-<arch>`,
+    /// which older apps read.
+    fn platform(self) -> String {
+        format!("{}-{}", default_platform(), self.format())
     }
 
-    /// Installs the verified package `file` with the package manager, as root through
-    /// pkexec, which asks for the password. Without pkexec, or when the person
-    /// cancels, the error says to update with the package manager instead.
-    fn install(self, file: &Path) -> Result<()> {
-        let manual = || anyhow::Error::msg(t!("update.package_manual").to_owned());
+    /// Whether `file` is named as a package of this format.
+    fn accepts(self, file: &str) -> bool {
+        let extension = match self {
+            Self::Deb => ".deb",
+            Self::Rpm => ".rpm",
+            Self::Arch => ".pkg.tar.zst",
+        };
+        file.len() > extension.len() && file.ends_with(extension)
+    }
+
+    /// Installs the verified package `file` as root through pkexec, which asks for
+    /// the password. The packaged helper (deploy/release/install-update) copies the
+    /// file somewhere only root can write and checks `sha256` again, so a file
+    /// swapped while the prompt is open is refused. Without pkexec, or when the
+    /// person cancels, the error says to update with the package manager instead.
+    fn install(self, file: &Path, sha256: &str) -> Result<()> {
         const PKEXEC: &str = "/usr/bin/pkexec";
-        let has = |program: &str| Path::new(program).is_file();
-        let Some((program, args)) = self.command(has).filter(|_| has(PKEXEC)) else {
+        const HELPER: &str = "/usr/lib/rusttalk/install-update";
+        let manual = || anyhow::Error::msg(t!("update.package_manual").to_owned());
+        ensure!(
+            file.is_absolute(),
+            "the update download folder must be absolute"
+        );
+        if !Path::new(PKEXEC).is_file() || !Path::new(HELPER).is_file() {
             return Err(manual());
-        };
+        }
         let status = Command::new(PKEXEC)
-            .arg(program)
-            .args(args)
+            .arg(HELPER)
+            .arg(self.format())
             .arg(file)
+            .arg(sha256)
             .status()
             .context("start pkexec")?;
         match status.code() {
             Some(0) => Ok(()),
             // 126: the person closed the password prompt; 127: not allowed or no prompt.
             Some(126 | 127) => Err(manual()),
-            _ => Err(manual().context(format!("{program} failed: {status}"))),
+            _ => Err(manual().context(format!("install-update failed: {status}"))),
         }
     }
+}
+
+/// `$XDG_CACHE_HOME/rusttalk`, or `~/.cache/rusttalk`. A relative value is never
+/// used, so the path handed to the root helper is always absolute.
+#[cfg(target_os = "linux")]
+fn cache_path(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    let base = match xdg.map(PathBuf::from).filter(|dir| dir.is_absolute()) {
+        Some(dir) => dir,
+        None => home
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .context("locate the home folder")?
+            .join(".cache"),
+    };
+    Ok(base.join("rusttalk"))
+}
+
+/// The update cache, a folder of this user's that only they can open.
+#[cfg(target_os = "linux")]
+fn cache_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let dir = cache_path(env::var_os("XDG_CACHE_HOME"), env::var_os("HOME"))?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let metadata = fs::symlink_metadata(&dir)?;
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    ensure!(
+        metadata.is_dir() && metadata.uid() == uid,
+        "the update cache is not your own folder"
+    );
+    if metadata.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
 }
 
 pub fn restart_if_requested() -> Result<()> {
@@ -710,7 +764,7 @@ fn install_dmg(dmg: &Path, target: &Target, version: &Version, cache: &Path) -> 
 /// Removes what an install that was cut short (a crash, a forced quit) left in
 /// `dir`: entries named `prefix*` older than an hour, so a running download or
 /// install is never touched. A disk image still mounted in one is closed first.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn clean_stale(dir: &Path, prefix: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -722,7 +776,9 @@ fn clean_stale(dir: &Path, prefix: &str) {
                 .and_then(|metadata| metadata.modified())
                 .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > STALE));
         if stale {
+            #[cfg(target_os = "macos")]
             let mount = entry.path().join("mount");
+            #[cfg(target_os = "macos")]
             if mount.is_dir() {
                 let _ = run(Command::new("/usr/bin/hdiutil")
                     .args(["detach", "-force", "-quiet"])
@@ -734,7 +790,7 @@ fn clean_stale(dir: &Path, prefix: &str) {
 }
 
 /// Longer than any download or install takes (the HTTP timeout is five minutes).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const STALE: Duration = Duration::from_secs(60 * 60);
 
 /// Takes the install lock for `bundle`, so two windows can't install into it at
@@ -2223,16 +2279,33 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn each_package_installs_with_its_package_manager() {
-        let all = |_: &str| true;
-        assert_eq!(Package::Deb.command(all).unwrap().0, "/usr/bin/apt-get");
-        assert_eq!(Package::Rpm.command(all).unwrap().0, "/usr/bin/dnf");
-        assert_eq!(Package::Arch.command(all).unwrap().0, "/usr/bin/pacman");
-        // openSUSE has zypper instead of dnf.
-        let suse = |program: &str| program != "/usr/bin/dnf";
-        assert_eq!(Package::Rpm.command(suse).unwrap().0, "/usr/bin/zypper");
-        // No package manager: nothing to run, so the app says to update by hand.
-        assert!(Package::Deb.command(|_| false).is_none());
+    fn a_package_install_only_takes_its_own_format() {
+        assert!(Package::Deb.accepts("rusttalk-0.2.0-linux-x86_64.deb"));
+        assert!(Package::Rpm.accepts("rusttalk-0.2.0-linux-x86_64.rpm"));
+        assert!(Package::Arch.accepts("rusttalk-0.2.0-linux-x86_64.pkg.tar.zst"));
+        assert!(!Package::Deb.accepts("rusttalk-0.2.0-linux-x86_64.rpm"));
+        assert!(!Package::Rpm.accepts("rusttalk-0.2.0-linux-x86_64.AppImage"));
+        assert!(!Package::Arch.accepts("rusttalk-0.2.0-linux-x86_64.zst"));
+        assert!(!Package::Deb.accepts(".deb"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_update_cache_is_always_absolute() {
+        let path = |xdg: Option<&str>, home: Option<&str>| {
+            cache_path(xdg.map(Into::into), home.map(Into::into))
+        };
+        assert_eq!(
+            path(Some("/x/cache"), Some("/home/a")).unwrap(),
+            Path::new("/x/cache/rusttalk")
+        );
+        // A relative XDG_CACHE_HOME (one could even start with "-") is ignored.
+        assert_eq!(
+            path(Some("-rf"), Some("/home/a")).unwrap(),
+            Path::new("/home/a/.cache/rusttalk")
+        );
+        assert!(path(None, Some("home")).is_err());
+        assert!(path(None, None).is_err());
     }
 
     #[cfg(target_os = "linux")]

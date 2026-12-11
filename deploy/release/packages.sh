@@ -4,6 +4,8 @@
 # Usage: packages.sh <version> <arch: x86_64|aarch64> <nfpm> <out-dir>
 # Run after `cargo build --release --locked -p rusttalk-client -p rusttalk-pipewire`.
 set -euo pipefail
+# Files the packages install must be readable by everyone.
+umask 022
 version=$1 arch=$2 nfpm=$(realpath "$3") out=$4
 case $arch in
   x86_64) export NFPM_ARCH=amd64 ;;
@@ -18,7 +20,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 target=${CARGO_TARGET_DIR:-target}/release
 cp "$target/rusttalk-client" "$target/rusttalk-pipewire" deploy/release/rusttalk.desktop \
-  deploy/release/rusttalk.svg LICENSE NOTICE "$stage/"
+  deploy/release/rusttalk.svg deploy/release/install-update LICENSE NOTICE "$stage/"
 for format in deb rpm arch; do echo "$format" > "$stage/package-$format"; done
 cd "$stage"
 # The file names match release.py's ARTIFACT pattern, which the updater reads.
