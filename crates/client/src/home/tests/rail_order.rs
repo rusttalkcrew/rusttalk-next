@@ -251,3 +251,104 @@ fn a_server_let_go_over_the_chat_stays_put() {
     assert_eq!(shown(&h, &names), names);
     assert!(h.state().voice.audio.snapshot().server_order.is_empty());
 }
+
+/// "Servers along the top" (#851): the bar instead of the rail.
+fn bar(home: Home, dark: bool, size: Vec2) -> Harness<'static, Home> {
+    let mut settings = home.voice.audio.settings();
+    settings.servers_on_top = true;
+    home.voice.audio.set_settings(settings);
+    let mut h = Harness::builder()
+        .with_size(size)
+        .with_context_setup(ui::install)
+        .with_theme(if dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        })
+        .build_ui_state(
+            |ui, home| {
+                let colors = ui::colors(ui);
+                Panel::top("server bar")
+                    .resizable(false)
+                    .frame(server_bar_frame(colors.rail))
+                    .show(ui, |ui| server_bar(ui, home));
+                CentralPanel::default()
+                    .frame(panel_frame(colors.main))
+                    .show(ui, |_| {});
+                dialogs(ui.ctx(), home);
+            },
+            home,
+        );
+    h.run_steps(3);
+    h
+}
+
+/// The bar's buttons with these names from left to right.
+fn across(h: &Harness<'_, Home>, names: &[&str]) -> Vec<String> {
+    let mut found: Vec<(f32, String)> = (names.iter())
+        .filter_map(|name| {
+            let node = h.query_by_role_and_label(Role::Button, name)?;
+            Some((node.rect().left(), name.to_string()))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().map(|(_, name)| name).collect()
+}
+
+#[test]
+fn the_bar_drags_servers_sideways_and_opens_folders_beside_them() {
+    for dark in [true, false] {
+        let home = servers(&[("Camp", 4), ("Lake", 5), ("Moor", 6)]);
+        let first = home.servers[0].name().to_owned();
+        let mut h = bar(home, dark, Vec2::new(1100., 700.));
+        let dms = t!("home.direct_messages");
+        let add = t!("home.add_server");
+        let names = [dms, first.as_str(), "Camp", "Lake", "Moor", add];
+        assert_eq!(across(&h, &names), names);
+        let row = button(&h, "Camp").center().y;
+        assert!((button(&h, "Moor").center().y - row).abs() < 1.0);
+
+        // Lake goes before the first server.
+        let from = button(&h, "Lake").center();
+        let to = egui::pos2(button(&h, &first).left() + 4.0, from.y);
+        drag(&mut h, from, to, |h| save(h, "bar-dragging", dark));
+        let names = ["Lake", first.as_str(), "Camp", "Moor"];
+        assert_eq!(across(&h, &names), names);
+
+        // Moor onto Camp: a folder, which opens with its servers to its right.
+        let from = button(&h, "Moor").center();
+        let to = button(&h, "Camp").center();
+        drag(&mut h, from, to, |_| {});
+        let folder = "Camp, Moor";
+        h.get_by_role_and_label(Role::Button, folder).click();
+        h.run_steps(3);
+        let names = ["Lake", first.as_str(), folder, "Camp", "Moor"];
+        assert_eq!(across(&h, &names), names);
+        assert!((button(&h, "Moor").center().y - row).abs() < 1.0);
+        save(&mut h, "bar-folder-open", dark);
+    }
+}
+
+#[test]
+fn a_full_bar_scrolls_and_keeps_add_a_server_in_sight() {
+    let names: Vec<(String, u8)> = (0..40).map(|i| (format!("Srv{i}"), 10 + i)).collect();
+    let named: Vec<(&str, u8)> = names.iter().map(|(n, i)| (n.as_str(), *i)).collect();
+    let width = 700.0;
+    let mut h = bar(servers(&named), true, Vec2::new(width, 400.));
+    let add = button(&h, t!("home.add_server"));
+    assert!(add.right() <= width, "{add:?}");
+    let before = button(&h, "Srv0").left();
+    // The mouse wheel scrolls it sideways.
+    h.event(egui::Event::PointerMoved(button(&h, "Srv3").center()));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0.0, -200.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(10);
+    assert!(button(&h, "Srv0").left() < before - 50.0);
+    assert_eq!(button(&h, t!("home.add_server")), add);
+    save(&mut h, "bar-scrolled", true);
+}

@@ -2649,8 +2649,14 @@ pub fn show(
     let focused = ui.input(|input| input.viewport().focused).unwrap_or(true);
     // Window size first: whether a message is being read depends on it.
     home.layout.phone = ui::is_phone(ui.ctx());
+    let rail = RailAt::new(home);
+    let rail_width = if rail == RailAt::Side {
+        RAIL_WIDTH
+    } else {
+        0.0
+    };
     home.layout
-        .set_window_width(ui.available_width() - RAIL_WIDTH);
+        .set_window_width(ui.available_width() - rail_width);
     if home.focused && !focused {
         // Stepping away: read marks reach the other devices and the disk.
         home.publish_settings();
@@ -2856,6 +2862,13 @@ pub fn show(
         }
         return None;
     }
+    if rail == RailAt::Away {
+        Panel::top("server bar")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(server_bar_frame(colors.rail))
+            .show(ui, |ui| server_bar(ui, home));
+    }
     // Not in unit tests: route tests change the process-wide route state in parallel, and
     // the banner would shift the layout other tests have already measured.
     if !cfg!(test) && crate::route::status_banner(ui) {
@@ -2881,7 +2894,7 @@ pub fn show(
     let covered = phone && drawer.progress >= 1.0;
     let channels = (!phone).then(|| {
         let width = home.layout.channels;
-        sidebar_column(ui, home, updates, width)
+        sidebar_column(ui, home, updates, width, rail)
     });
     let member_server = home.member_server().filter(|_| !list);
     // On phones the member list covers the column, and Back closes it first.
@@ -2978,10 +2991,10 @@ pub fn show(
                 }
             });
     }
-    let width = ui::drawer::width(area) - RAIL_WIDTH;
+    let width = ui::drawer::width(area) - rail_width;
     if phone
         && drawer.show(ui.ctx(), |ui| {
-            sidebar_column(ui, home, updates, width);
+            sidebar_column(ui, home, updates, width, rail);
         })
     {
         home.layout.list = false;
@@ -3050,6 +3063,39 @@ pub fn show(
     action
 }
 
+/// Where the servers show (#851).
+#[derive(Clone, Copy, PartialEq)]
+enum RailAt {
+    /// The rail left of the channel list.
+    Side,
+    /// A bar along the top of the channel list: "Servers along the top" on a phone,
+    /// where the list is a drawer.
+    Top,
+    /// A bar along the top of the window, outside the sidebar.
+    Away,
+}
+
+impl RailAt {
+    fn new(home: &Home) -> Self {
+        match (
+            home.voice.audio.snapshot().servers_on_top,
+            home.layout.phone,
+        ) {
+            (false, _) => Self::Side,
+            (true, true) => Self::Top,
+            (true, false) => Self::Away,
+        }
+    }
+}
+
+/// The server bar's frame: room at the sides, none above and below, where the strip
+/// keeps its own for folder bands and unread marks.
+fn server_bar_frame(fill: Color32) -> Frame {
+    Frame::new()
+        .fill(fill)
+        .inner_margin(Margin::symmetric(ui::SPACE_S as i8, 0))
+}
+
 /// One column for rail and channel list, so the bottom panel spans both like
 /// Discord. Returns where the channel list went.
 fn sidebar_column(
@@ -3057,13 +3103,19 @@ fn sidebar_column(
     home: &mut Home,
     updates: &mut crate::update::Updater,
     channels_width: f32,
+    rail: RailAt,
 ) -> Rect {
     let colors = ui::colors(ui);
     // A phone held sideways: the voice panel would leave the channel list a sliver.
     let short = ui.available_height() < SHORT_SIDEBAR;
+    let rail_width = if rail == RailAt::Side {
+        RAIL_WIDTH
+    } else {
+        0.0
+    };
     Panel::left("sidebar")
         .resizable(false)
-        .exact_size(RAIL_WIDTH + channels_width)
+        .exact_size(rail_width + channels_width)
         .frame(Frame::new())
         .show(ui, |ui| {
             let you = Panel::bottom("you")
@@ -3073,13 +3125,25 @@ fn sidebar_column(
                 .rect;
             // The phone self view keeps clear of the voice panel and the user bar.
             call::keep_clear(ui.ctx(), you);
-            Panel::left("servers")
-                .resizable(false)
-                // The rail's own colour sets it apart from the channels.
-                .show_separator_line(false)
-                .exact_size(RAIL_WIDTH)
-                .frame(panel_frame(colors.rail))
-                .show(ui, |ui| server_rail(ui, home));
+            match rail {
+                RailAt::Side => {
+                    Panel::left("servers")
+                        .resizable(false)
+                        // The rail's own colour sets it apart from the channels.
+                        .show_separator_line(false)
+                        .exact_size(RAIL_WIDTH)
+                        .frame(panel_frame(colors.rail))
+                        .show(ui, |ui| server_rail(ui, home));
+                }
+                RailAt::Top => {
+                    Panel::top("servers")
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .frame(server_bar_frame(colors.rail))
+                        .show(ui, |ui| server_bar(ui, home));
+                }
+                RailAt::Away => {}
+            }
             Panel::left("channels")
                 .resizable(false)
                 .exact_size(channels_width)
@@ -3308,50 +3372,95 @@ fn server_rail(ui: &mut Ui, home: &mut Home) {
 fn server_rail_buttons(ui: &mut Ui, home: &mut Home) {
     ui.vertical_centered(|ui| {
         ui.add_space(4.0);
-        let dms = matches!(home.view, View::Direct(_));
-        let button = rail_label(
-            rail_button(ui, "💬", dms),
-            t!("home.direct_messages"),
-            false,
-        );
-        rail_marks(ui, &button, dms, home.dm_marks());
-        if button.clicked() {
-            home.view = View::Direct(None);
-        }
-        // Phones have no Ctrl+K: the quick switcher opens from here.
-        if home.layout.phone || ui::TOUCH {
-            let search = rail_label(rail_button(ui, "🔍", false), t!("switcher.title"), false);
-            if search.clicked() {
-                home.switcher.open();
-            }
-        }
+        rail_start(ui, home);
         ui.separator();
-        let mut rows = Vec::with_capacity(home.servers.len());
-        for entry in home.rail() {
-            match entry {
-                crate::rail::Entry::Server(index) => {
-                    let button = server_button(ui, home, index);
-                    rows.push((crate::rail::Row::Top(index), button));
-                }
-                crate::rail::Entry::Folder(folder, members) => {
-                    rail_order::folder(ui, home, &folder, &members, &mut rows);
-                }
+        rail_servers(ui, home);
+        add_server_button(ui, home);
+    });
+}
+
+/// The rail as a bar (#851): Direct messages first and Add a server last, always in
+/// sight; the servers between scroll sideways, also with the mouse wheel, when they
+/// don't fit.
+fn server_bar(ui: &mut Ui, home: &mut Home) {
+    // Room above and below the buttons for folder bands and unread marks.
+    let height = RAIL_BUTTON + 2.0 * ui::SPACE_S;
+    let layout = Layout::left_to_right(Align::Center);
+    let size = Vec2::new(ui.available_width(), height);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_height(height);
+        rail_start(ui, home);
+        ui.separator();
+        let after = RAIL_BUTTON + 2.0 * ui.spacing().item_spacing.x;
+        // A plain mouse wheel scrolls it too, not only Shift+wheel.
+        ui.style_mut().always_scroll_the_only_direction = true;
+        ScrollArea::horizontal()
+            .id_salt("server bar")
+            .max_width((ui.available_width() - after).max(0.0))
+            .show(ui, |ui| {
+                ui.with_layout(layout, |ui| {
+                    ui.set_min_height(height);
+                    // Room at the ends for a folder's band.
+                    ui.add_space(4.0);
+                    rail_servers(ui, home);
+                    ui.add_space(4.0);
+                });
+            });
+        add_server_button(ui, home);
+    });
+}
+
+/// Direct messages and, on touch screens, the quick switcher.
+fn rail_start(ui: &mut Ui, home: &mut Home) {
+    let dms = matches!(home.view, View::Direct(_));
+    let button = rail_label(
+        rail_button(ui, "💬", dms),
+        t!("home.direct_messages"),
+        false,
+    );
+    rail_marks(ui, &button, dms, home.dm_marks());
+    if button.clicked() {
+        home.view = View::Direct(None);
+    }
+    // Phones have no Ctrl+K: the quick switcher opens from here.
+    if home.layout.phone || ui::TOUCH {
+        let search = rail_label(rail_button(ui, "🔍", false), t!("switcher.title"), false);
+        if search.clicked() {
+            home.switcher.open();
+        }
+    }
+}
+
+/// The servers and folders, in their order, dragged to move.
+fn rail_servers(ui: &mut Ui, home: &mut Home) {
+    let mut rows = Vec::with_capacity(home.servers.len());
+    for entry in home.rail() {
+        match entry {
+            crate::rail::Entry::Server(index) => {
+                let button = server_button(ui, home, index);
+                rows.push((crate::rail::Row::Top(index), button));
+            }
+            crate::rail::Entry::Folder(folder, members) => {
+                rail_order::folder(ui, home, &folder, &members, &mut rows);
             }
         }
-        rail_order::drag(ui, home, &rows);
-        let adding = matches!(home.view, View::Join | View::Find);
-        let plus = rail_label(rail_button(ui, "+", adding), t!("home.add_server"), false);
-        ui::menu(&plus, |m| {
-            if m.item("🔗", t!("home.join_with_invite")).clicked() {
-                home.view = View::Join;
-                home.layout.list = false;
-            }
-            if m.item("🔍", t!("home.find_servers")).clicked() {
-                home.view = View::Find;
-                home.layout.list = false;
-                home.find.open();
-            }
-        });
+    }
+    rail_order::drag(ui, home, &rows);
+}
+
+fn add_server_button(ui: &mut Ui, home: &mut Home) {
+    let adding = matches!(home.view, View::Join | View::Find);
+    let plus = rail_label(rail_button(ui, "+", adding), t!("home.add_server"), false);
+    ui::menu(&plus, |m| {
+        if m.item("🔗", t!("home.join_with_invite")).clicked() {
+            home.view = View::Join;
+            home.layout.list = false;
+        }
+        if m.item("🔍", t!("home.find_servers")).clicked() {
+            home.view = View::Find;
+            home.layout.list = false;
+            home.find.open();
+        }
     });
 }
 
@@ -3384,7 +3493,10 @@ fn server_button(ui: &mut Ui, home: &mut Home, index: usize) -> Response {
 
 /// The unread pill beside a rail button (unless it is open) and its mention count.
 fn rail_marks(ui: &Ui, button: &Response, selected: bool, (unread, mentions): (bool, u32)) {
-    if unread && !selected {
+    if unread && !selected && ui.layout().is_horizontal() {
+        // In the bar, under the button.
+        ui::unread_pill_under(ui, button.rect, 4.0);
+    } else if unread && !selected {
         ui::unread_pill(
             ui,
             button.rect,
@@ -9628,6 +9740,7 @@ mod tests {
     mod reply_jump;
     mod reports;
     mod sensitive;
+    mod server_bar;
     mod server_emoji;
     mod server_stats;
     mod settings_close;

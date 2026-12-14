@@ -1611,6 +1611,15 @@ pub fn unread_pill(ui: &Ui, row: Rect, gap: f32) {
         .rect_filled(pill, 2.0, colors(ui).strong);
 }
 
+/// `unread_pill` lying under a button in a bar instead of beside it.
+pub fn unread_pill_under(ui: &Ui, button: Rect, gap: f32) {
+    let pill = Rect::from_center_size(
+        egui::pos2(button.center().x, button.bottom() + gap),
+        Vec2::new(8.0, 4.0),
+    );
+    ui.painter().rect_filled(pill, 2.0, colors(ui).strong);
+}
+
 /// A red count of mentions centred on `at`, ringed in `ring`, the surface it sits on.
 pub fn mention_badge(ui: &Ui, at: Pos2, count: u32, ring: Color32) {
     let text = if count > 99 {

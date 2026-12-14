@@ -1354,6 +1354,14 @@ fn appearance_page(ui: &mut Ui, home: &mut Home) {
             }
         }
     });
+    ui::page_section(ui, t!("settings.layout"));
+    let servers_on_top = settings.servers_on_top;
+    ui::toggle_row(
+        ui,
+        &mut settings.servers_on_top,
+        t!("settings.servers_on_top"),
+        t!("settings.servers_on_top_help"),
+    );
     ui::page_section(ui, t!("settings.motion"));
     ui::setting_row(
         ui,
@@ -1389,6 +1397,7 @@ fn appearance_page(ui: &mut Ui, home: &mut Home) {
         || settings.clock != clock
         || settings.emoji_on_hover != emoji_on_hover
         || settings.show_you != show_you
+        || settings.servers_on_top != servers_on_top
     {
         crate::i18n::set(&settings.language);
         crate::i18n::set_clock(&settings.clock);

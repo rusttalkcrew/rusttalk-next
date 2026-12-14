@@ -156,19 +156,18 @@ pub(super) fn folder(
         home.toggle_folder(&folder.id);
     }
     ui::context_menu(&header, |m| folder_menu(m, home, folder, members));
-    let mut bottom = header.rect.bottom();
-    let top = header.rect.top();
-    let x = header.rect.x_range();
+    // Under the header and its servers, in a column or in a row.
+    let mut band_rect = header.rect;
     rows.push((Row::Header(folder.id.clone()), header));
     if !open {
         return;
     }
     for &index in members {
         let button = super::server_button(ui, home, index);
-        bottom = button.rect.bottom();
+        band_rect = band_rect.union(button.rect);
         rows.push((Row::Member(folder.id.clone(), index), button));
     }
-    let rect = Rect::from_x_y_ranges(x, top..=bottom).expand(4.0);
+    let rect = band_rect.expand(4.0);
     let fill = color.gamma_multiply(0.22);
     ui.painter()
         .set(band, Shape::rect_filled(rect, RAIL_BUTTON / 3.0, fill));
@@ -381,8 +380,18 @@ pub(super) fn drag(ui: &Ui, home: &mut Home, rows: &[(Row, Response)]) {
         .filter(|(other, _)| !matches!((other, &item), (Row::Member(f, _), Item::Folder(id)) if f == id))
         .map(|(other, button)| (other.clone(), button.rect))
         .collect();
+    // The rail runs down, the bar (#851) across.
+    let across = ui.layout().is_horizontal();
+    let along = move |at: egui::Pos2| if across { at.x } else { at.y };
     let spans: Vec<(Row, f32, f32)> = (others.iter())
-        .map(|(row, rect)| (row.clone(), rect.top(), rect.bottom()))
+        .map(|(row, rect)| {
+            let (start, end) = if across {
+                (rect.left(), rect.right())
+            } else {
+                (rect.top(), rect.bottom())
+            };
+            (row.clone(), start, end)
+        })
         .collect();
     // A merge makes a folder; its real ID is picked on release.
     let new_id = home.folder_room(&home.rail()).then_some("");
@@ -394,7 +403,7 @@ pub(super) fn drag(ui: &Ui, home: &mut Home, rows: &[(Row, Response)]) {
         let Some(at) = inside else {
             return;
         };
-        let (place, _) = rail::place_at(&spans, &item, at.y, new_id);
+        let (place, _) = rail::place_at(&spans, &item, along(at), new_id);
         let place = match place {
             Place::Merge(target, _) => Place::Merge(target, new_folder_id()),
             place => place,
@@ -405,11 +414,14 @@ pub(super) fn drag(ui: &Ui, home: &mut Home, rows: &[(Row, Response)]) {
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     let accent = ui::accent(ui).base;
     let stroke = Stroke::new(3.0, accent);
-    let mark = inside.map(|at| rail::place_at(&spans, &item, at.y, new_id).1);
+    let mark = inside.map(|at| rail::place_at(&spans, &item, along(at), new_id).1);
     match mark {
         None => {}
-        Some(Mark::Line(y)) => {
-            ui.painter().hline(button.rect.x_range(), y, stroke);
+        Some(Mark::Line(at)) if across => {
+            ui.painter().vline(at, button.rect.y_range(), stroke);
+        }
+        Some(Mark::Line(at)) => {
+            ui.painter().hline(button.rect.x_range(), at, stroke);
         }
         Some(Mark::Onto(at)) => {
             if let Some((_, rect)) = others.get(at) {

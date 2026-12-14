@@ -11,6 +11,8 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Settings → Appearance → "Servers along the top" moves your servers from the left side to a bar across the top of the window. Folders, unread marks and dragging work the same, and the bar scrolls sideways when your servers don't fit.
+
 ## v0.16.0 - 2026-12-11
 
 - Linux has .deb, .rpm and Arch packages next to the AppImage, for x64 and ARM64. A package install updates itself through your package manager after asking for your password.
