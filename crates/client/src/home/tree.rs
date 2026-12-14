@@ -89,7 +89,7 @@ pub(super) fn show(ui: &mut Ui, home: &mut Home) {
         rail_order::drag(ui, home, &rows);
         let adding = matches!(home.view, View::Join | View::Find);
         let label = t!("home.add_server");
-        let add = node(ui, label, None, adding, |ui| {
+        let add = node(ui, label, None, (adding, false), |ui| {
             glyph(ui, "+", ui::colors(ui).text)
         });
         super::add_server_menu(&add, home);
@@ -98,9 +98,9 @@ pub(super) fn show(ui: &mut Ui, home: &mut Home) {
 
 fn direct_messages(ui: &mut Ui, home: &mut Home) {
     let open = home.tree_open(DMS);
-    let selected = !open && matches!(home.view, View::Direct(_));
+    let here = matches!(home.view, View::Direct(_));
     let label = t!("home.direct_messages");
-    let row = node(ui, label, Some(open), selected, |ui| {
+    let row = node(ui, label, Some(open), (here && !open, here), |ui| {
         glyph(ui, "💬", ui::colors(ui).text)
     });
     if !open {
@@ -110,7 +110,7 @@ fn direct_messages(ui: &mut Ui, home: &mut Home) {
         home.toggle_tree(DMS);
     }
     if open {
-        children(ui, |ui| dm_rows(ui, home, true));
+        children(ui, |ui| ui::dense(ui, |ui| dm_rows(ui, home, true)));
     }
 }
 
@@ -120,11 +120,11 @@ fn server(ui: &mut Ui, home: &mut Home, index: usize, viewport: Rect) -> (Respon
     let server = &home.servers[index];
     let key = server.address.to_string();
     let open = home.tree_open(&key);
-    let selected = !open && home.view == View::Server(index);
+    let here = home.view == View::Server(index);
     let name = server.name().to_owned();
     // Keyed by the server, not the slot, so a menu or drag stays with it.
     let row = ui.push_id(server.known.server_id, |ui| {
-        node(ui, &name, Some(open), selected, |ui| {
+        node(ui, &name, Some(open), (here && !open, here), |ui| {
             server_icon(ui, home, index)
         })
     });
@@ -146,7 +146,7 @@ fn server(ui: &mut Ui, home: &mut Home, index: usize, viewport: Rect) -> (Respon
         children(ui, |ui| {
             gone = !server_status(ui, home, index);
             if !gone {
-                channel_rows(ui, home, index, Some(viewport));
+                ui::dense(ui, |ui| channel_rows(ui, home, index, Some(viewport)));
             }
         });
     }
@@ -163,11 +163,18 @@ fn folder_rows(
     rows: &mut Vec<(Row, Response)>,
 ) -> bool {
     let open = home.folder_open(&folder.id);
-    let selected = !open && members.iter().any(|i| home.view == View::Server(*i));
+    let here = members.iter().any(|i| home.view == View::Server(*i));
     let name = home.folder_name(folder, members);
     let color = rail_order::folder_color(ui, folder);
+    // Open, the server inside it says where you are.
     let row = ui.push_id(&folder.id, |ui| {
-        node(ui, &name, Some(open), selected, |ui| glyph(ui, "🗀", color))
+        node(
+            ui,
+            &name,
+            Some(open),
+            (here && !open, here && !open),
+            |ui| glyph(ui, "🗀", color),
+        )
     });
     let row = rail_order::draggable(row.inner);
     if !open {
@@ -201,18 +208,28 @@ fn folder_rows(
 
 /// A row that opens and closes (`open`), or a plain one (`None`): a picture, the name
 /// and a chevron that points down while open.
+///
+/// `here` marks the server (or folder, or Direct messages) holding the open chat with an
+/// accent bar and a stronger name, also while it is open.
 fn node(
     ui: &mut Ui,
     label: &str,
     open: Option<bool>,
-    selected: bool,
+    (selected, here): (bool, bool),
     icon: impl FnOnce(&mut Ui),
 ) -> Response {
     let c = ui::colors(ui);
+    let size = Vec2::new(ui.available_width(), ui::ROW_HEIGHT);
+    let rect = Rect::from_min_size(ui.cursor().min, size);
     if selected {
-        let size = Vec2::new(ui.available_width(), ui::ROW_HEIGHT);
-        let rect = Rect::from_min_size(ui.cursor().min, size);
         ui.painter().rect_filled(rect, ui::RADIUS_ROW, c.selected);
+    }
+    if here {
+        let bar = Rect::from_center_size(
+            egui::pos2(rect.left() + 1.5, rect.center().y),
+            Vec2::new(3.0, 16.0),
+        );
+        ui.painter().rect_filled(bar, 1.5, ui::accent(ui).base);
     }
     let chevron = if open.is_some() { 18.0 } else { 0.0 };
     let row = ui::row_button(ui, ui::ROW_HEIGHT, label, |ui| {
@@ -221,8 +238,8 @@ fn node(
         ui.add_space(ui::SPACE_XS);
         ui.scope(|ui| {
             ui.set_max_width((ui.available_width() - chevron).max(0.0));
-            let color = if selected { c.strong } else { c.text };
-            let text = RichText::new(label).color(color);
+            let color = if selected || here { c.strong } else { c.text };
+            let text = RichText::new(label).color(color).family(ui::bold_family());
             ui.add(Label::new(text).truncate().selectable(false));
         });
     });

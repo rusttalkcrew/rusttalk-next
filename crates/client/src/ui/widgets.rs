@@ -593,6 +593,30 @@ pub fn section(ui: &mut Ui, text: &str) -> Response {
 }
 
 /// Upper-case caption text, for group headers.
+/// A heading over a group of list rows, like a channel category: smaller and quieter
+/// than `caption_label`, so the rows under it lead.
+pub fn group_label(ui: &mut Ui, text: &str) -> Response {
+    let text = RichText::new(text.to_uppercase())
+        .size(TEXT_CAPTION - 1.0)
+        .family(bold_family())
+        .color(colors(ui).muted.gamma_multiply(0.75));
+    ui.add(egui::Label::new(text).selectable(false))
+}
+
+fn dense_id() -> egui::Id {
+    egui::Id::unique("dense rows")
+}
+
+/// Lay out `add` with shorter `nav_row`s (`DENSE_ROW`), as in a tree where several
+/// lists share the space.
+pub fn dense<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let before = ui.data(|data| data.get_temp::<bool>(dense_id()));
+    ui.data_mut(|data| data.insert_temp(dense_id(), true));
+    let inner = add(ui);
+    ui.data_mut(|data| data.insert_temp(dense_id(), before.unwrap_or(false)));
+    inner
+}
+
 pub fn caption_label(ui: &mut Ui, text: &str) -> Response {
     let text = RichText::new(text.to_uppercase())
         .size(TEXT_CAPTION)
@@ -1054,8 +1078,14 @@ pub fn nav_row_locked(
     trailing: f32,
     locked: bool,
 ) -> Response {
+    let dense = ui.data(|data| data.get_temp::<bool>(dense_id())) == Some(true);
+    let height = if dense {
+        super::DENSE_ROW
+    } else {
+        super::ROW_HEIGHT
+    };
     let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(0.0), super::ROW_HEIGHT),
+        Vec2::new(ui.available_width().max(0.0), height),
         Sense::click(),
     );
     let c = colors(ui);

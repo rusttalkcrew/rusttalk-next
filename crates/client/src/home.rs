@@ -4112,10 +4112,19 @@ fn channel_rows(ui: &mut Ui, home: &mut Home, index: usize, nested: Option<Rect>
                 let header = list.row(ui, item, block, |ui| {
                     ui.add_space(ui::SPACE_S);
                     ui.horizontal(|ui| {
+                        let row = ui.max_rect();
                         ui.add_space(ui::SPACE_XS);
-                        let label = ui::caption_label(ui, &category.name);
+                        let label = ui::group_label(ui, &category.name);
                         if perms.manage_channels && !perms.preview {
+                            // Only under the pointer, so the list stays calm; always on
+                            // touch screens, and while focused from the keyboard.
+                            let focus_key = UiId::unique(("add channel focused", id));
+                            let focused = ui.data(|d| d.get_temp(focus_key)) == Some(true);
+                            let shown = ui::TOUCH || focused || ui.rect_contains_pointer(row);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !shown {
+                                    ui.multiply_opacity(0.0);
+                                }
                                 let plus = ui::icon_button(
                                     ui,
                                     "+",
@@ -4123,6 +4132,10 @@ fn channel_rows(ui: &mut Ui, home: &mut Home, index: usize, nested: Option<Rect>
                                     Look::Ghost,
                                     Vec2::splat(22.0),
                                 );
+                                if plus.has_focus() != focused {
+                                    ui.data_mut(|d| d.insert_temp(focus_key, plus.has_focus()));
+                                    ui.ctx().request_repaint();
+                                }
                                 if plus.clicked() {
                                     add = Some(category.id);
                                 }
@@ -5684,7 +5697,11 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
         .chat_title(&channel)
         .map(|(name, _)| name)
         .unwrap_or_default();
-    let title = format!("🔊 {title}");
+    let title = if rail_look(ui).tree {
+        format!("{} / 🔊 {title}", server.name())
+    } else {
+        format!("🔊 {title}")
+    };
     let mut join = false;
     let mut split = home.layout.call_split();
     // A header too narrow for all eight buttons keeps the call's own in one menu,
@@ -6531,10 +6548,13 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
     };
     let name = title.clone();
     // A voice channel's chat sits under its call, which already shows the title.
-    let title = if dm {
-        format!("@ {title}")
-    } else {
-        format!("{icon} {title}")
+    let title = match at {
+        _ if dm => format!("@ {title}"),
+        // The tree shows no server name on top, so the title says where this is.
+        At::Channel(index, _) if rail_look(ui).tree => {
+            format!("{} / {icon} {title}", home.servers[index].name())
+        }
+        _ => format!("{icon} {title}"),
     };
     // The server for names and pictures, the servers a message goes to, and the
     // channel for live files.
