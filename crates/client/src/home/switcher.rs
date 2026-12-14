@@ -177,6 +177,8 @@ struct Entry {
     detail: String,
     /// The glyph before a channel's name, or a Settings page's icon.
     icon: &'static str,
+    /// What a setting's help line says, found by too but counted less.
+    help: &'static str,
 }
 
 /// A titled group of results.
@@ -202,6 +204,7 @@ fn people(home: &Home, limit: Option<usize>, recent: &VecDeque<Target>) -> Vec<E
         detail: home.shared_names(&person),
         target: Target::Person(person),
         icon: "",
+        help: "",
     };
     let mut entries = Vec::new();
     if limit.is_some() {
@@ -243,13 +246,15 @@ fn channels(home: &Home, only: Option<Only>) -> Vec<Entry> {
                 label: channel.name.clone(),
                 detail: server.name().to_owned(),
                 icon: channel_icon(channel),
+                help: "",
             });
         }
     }
     entries
 }
 
-/// The pages of Settings, then their main options; each opens its page.
+/// The pages of Settings, then every option on them; each opens its page, and an
+/// option is scrolled to and lit up there (#856).
 fn settings() -> Vec<Entry> {
     let groups = crate::settings::groups(false);
     let pages: Vec<_> = groups.iter().flat_map(|group| &group.pages).collect();
@@ -259,51 +264,239 @@ fn settings() -> Vec<Entry> {
             label: page.label.to_owned(),
             detail: t!("settings.title").to_owned(),
             icon: page.icon,
+            help: "",
         })
         .collect();
-    for (tab, label) in options(crate::settings::PHONE) {
+    for (tab, label, help) in options(crate::settings::PHONE) {
         if let Some(page) = pages.iter().find(|page| page.id == tab) {
             entries.push(Entry {
                 target: Target::Setting(tab, label),
                 label: label.to_owned(),
                 detail: page.label.to_owned(),
                 icon: page.icon,
+                help,
             });
         }
     }
     entries
 }
 
-/// The main options of each Settings page, by their section titles. Phones have
-/// no desktop notification switches.
-fn options(phone: bool) -> Vec<(Tab, &'static str)> {
+/// Every option of each Settings page, by the title its row or section shows, with its
+/// help line to be found by too. Phones have no desktop notification switches.
+/// `every_setting_can_be_found` fails when a page draws one that isn't here.
+pub(super) fn options(phone: bool) -> Vec<(Tab, &'static str, &'static str)> {
     let mut options = vec![
-        (Tab::Profile, t!("settings.profile")),
-        (Tab::Profile, t!("settings.your_id")),
-        (Tab::Privacy, t!("keys.section")),
-        (Tab::Privacy, t!("home.direct_messages")),
-        (Tab::Privacy, t!("friends.blocked_section")),
-        (Tab::Privacy, t!("home.member_lists")),
-        (Tab::Privacy, t!("previews.section")),
-        (Tab::Privacy, t!("home.server_directory")),
-        (Tab::Devices, t!("settings.this_device")),
-        (Tab::Devices, t!("settings.other_devices")),
-        (Tab::Appearance, t!("settings.language")),
-        (Tab::Appearance, t!("settings.clock")),
-        (Tab::Appearance, t!("settings.mode")),
-        (Tab::Appearance, t!("settings.accent")),
-        (Tab::Appearance, t!("settings.motion")),
-        (Tab::Voice, t!("call.devices")),
-        (Tab::Voice, t!("call.input_mode")),
-        (Tab::Voice, t!("call.push_to_talk")),
-        (Tab::Voice, t!("call.voice_processing")),
-        (Tab::Video, t!("camera.camera")),
-        (Tab::Shortcuts, t!("hotkeys.section")),
-        (Tab::Network, t!("route.connection_section")),
-        (Tab::Notifications, t!("settings.desktop_notifications")),
-        (Tab::Notifications, t!("sounds.section")),
+        (Tab::Profile, t!("settings.profile"), ""),
+        (
+            Tab::Profile,
+            t!("settings.picture"),
+            t!("settings.picture_help"),
+        ),
+        (Tab::Profile, t!("settings.name"), t!("settings.name_help")),
+        (Tab::Profile, t!("settings.bio"), t!("settings.bio_help")),
+        (Tab::Profile, t!("settings.banner"), ""),
+        (
+            Tab::Profile,
+            t!("settings.guestbook"),
+            t!("settings.guestbook_help"),
+        ),
+        (
+            Tab::Profile,
+            t!("settings.local_time"),
+            t!("settings.local_time_help"),
+        ),
+        (Tab::Profile, t!("settings.your_id"), ""),
+        (Tab::Privacy, t!("home.direct_messages"), ""),
+        (Tab::Privacy, t!("friends.blocked_section"), ""),
+        (Tab::Privacy, t!("home.member_lists"), ""),
+        (
+            Tab::Privacy,
+            t!("home.hide_offline"),
+            t!("home.hide_offline_help"),
+        ),
+        (Tab::Privacy, t!("sensitive.section"), ""),
+        (
+            Tab::Privacy,
+            t!("sensitive.blur_marked"),
+            t!("sensitive.blur_marked_help"),
+        ),
+        (
+            Tab::Privacy,
+            t!("sensitive.detect"),
+            t!("sensitive.detect_help"),
+        ),
+        (
+            Tab::Privacy,
+            t!("sensitive.nsfw"),
+            t!("sensitive.nsfw_help"),
+        ),
+        (
+            Tab::Privacy,
+            t!("sensitive.show_all"),
+            t!("sensitive.show_all_help"),
+        ),
+        (Tab::Privacy, t!("home.photo_details"), ""),
+        (Tab::Privacy, t!("previews.section"), ""),
+        (
+            Tab::Privacy,
+            t!("previews.create"),
+            t!("previews.create_help"),
+        ),
+        (Tab::Privacy, t!("phone.privacy_section"), ""),
+        (
+            Tab::Privacy,
+            t!("phone.always_share"),
+            t!("phone.always_share_help"),
+        ),
+        (Tab::Privacy, t!("home.server_directory"), ""),
+        (
+            Tab::Privacy,
+            t!("home.directory_address"),
+            t!("home.directory_address_help"),
+        ),
+        (
+            Tab::Privacy,
+            t!("home.certificate_fingerprint"),
+            t!("home.certificate_fingerprint_help"),
+        ),
+        (Tab::Privacy, t!("keys.section"), ""),
+        (Tab::Devices, t!("settings.this_device"), ""),
+        (Tab::Devices, t!("settings.other_devices"), ""),
+        (Tab::Devices, t!("page.danger_zone"), ""),
+        (
+            Tab::Devices,
+            t!("settings.sign_out_device"),
+            t!("settings.sign_out_device_help"),
+        ),
+        (Tab::Appearance, t!("settings.language"), ""),
+        (
+            Tab::Appearance,
+            t!("settings.app_language"),
+            t!("settings.language_help"),
+        ),
+        (
+            Tab::Appearance,
+            t!("settings.clock"),
+            t!("settings.clock_help"),
+        ),
+        (Tab::Appearance, t!("settings.mode"), ""),
+        (Tab::Appearance, t!("settings.dark_theme"), ""),
+        (Tab::Appearance, t!("settings.light_theme"), ""),
+        (
+            Tab::Appearance,
+            t!("settings.accent"),
+            t!("settings.accent_help"),
+        ),
+        (Tab::Appearance, t!("settings.layout"), ""),
+        (
+            Tab::Appearance,
+            t!("settings.compact_messages"),
+            t!("settings.compact_messages_help"),
+        ),
+        (Tab::Appearance, t!("settings.motion"), ""),
+        (
+            Tab::Appearance,
+            t!("settings.animated_emoji"),
+            t!("settings.animated_emoji_help"),
+        ),
+        (
+            Tab::Appearance,
+            t!("settings.show_you"),
+            t!("settings.show_you_help"),
+        ),
+        (Tab::Voice, t!("call.devices"), ""),
+        (Tab::Voice, t!("call.microphone"), ""),
+        (Tab::Voice, t!("call.speakers"), ""),
+        (Tab::Voice, t!("call.volume"), ""),
+        (Tab::Voice, t!("call.voices"), ""),
+        (Tab::Voice, t!("call.shared_audio"), ""),
+        (Tab::Voice, t!("call.app_sounds"), ""),
+        (Tab::Voice, t!("call.input_mode"), ""),
+        (Tab::Voice, t!("call.push_to_talk"), ""),
+        (
+            Tab::Voice,
+            t!("call.auto_threshold"),
+            t!("call.auto_threshold_help"),
+        ),
+        (Tab::Voice, t!("call.voice_processing"), ""),
+        (Tab::Voice, t!("call.echo"), t!("call.echo_help")),
+        (Tab::Voice, t!("call.noise"), t!("call.noise_help")),
+        (Tab::Voice, t!("call.ai_noise"), ""),
+        (Tab::Voice, t!("call.gain"), t!("call.gain_help")),
+        (Tab::Voice, t!("call.mic_hint"), t!("call.mic_hint_help")),
+        (Tab::Video, t!("camera.camera"), ""),
+        (Tab::Video, t!("call.quality"), t!("camera.quality_help")),
+        (
+            Tab::Video,
+            t!("call.frame_rate"),
+            t!("camera.frame_rate_help"),
+        ),
+        (Tab::Video, t!("camera.preview"), ""),
+        (Tab::Shortcuts, t!("hotkeys.section"), ""),
+        (Tab::Network, t!("route.status_section"), ""),
+        (Tab::Network, t!("route.connection_section"), ""),
+        (Tab::Network, t!("route.privacy_section"), ""),
+        (Tab::Notifications, t!("settings.desktop_notifications"), ""),
+        (
+            Tab::Notifications,
+            t!("settings.sound"),
+            t!("settings.sound_help"),
+        ),
+        (
+            Tab::Notifications,
+            t!("settings.unfocused_only"),
+            t!("settings.unfocused_only_help"),
+        ),
+        (Tab::Notifications, t!("sounds.section"), ""),
+        (Tab::Notifications, t!("sounds.enabled"), ""),
+        (Tab::Notifications, t!("sounds.volume"), ""),
+        (
+            Tab::Notifications,
+            t!("sounds.voice"),
+            t!("sounds.voice_help"),
+        ),
+        (Tab::Notifications, t!("settings.servers_and_channels"), ""),
+        (
+            Tab::Updates,
+            t!("update.automatic"),
+            t!("update.automatic_help"),
+        ),
+        (
+            Tab::Updates,
+            t!("update.interval"),
+            t!("update.interval_help"),
+        ),
+        (
+            Tab::Updates,
+            t!("update.address"),
+            t!("update.address_help"),
+        ),
     ];
-    options.retain(|(_, label)| !(phone && *label == t!("settings.desktop_notifications")));
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    options.extend([
+        (Tab::Phone, t!("phone.account"), ""),
+        (Tab::Phone, t!("phone.server"), t!("phone.server_help")),
+        (Tab::Phone, t!("phone.user"), ""),
+        (Tab::Phone, t!("phone.password"), ""),
+        (
+            Tab::Phone,
+            t!("phone.caller_name"),
+            t!("phone.caller_name_help"),
+        ),
+    ]);
+    // Rows the pages draw from a list, found from that list.
+    let sites = crate::previews::PROVIDERS
+        .iter()
+        .map(|site| (Tab::Privacy, site.name(), ""));
+    let shortcuts = (crate::hotkeys::Action::ALL.iter())
+        .map(|action| (Tab::Shortcuts, action.label(), action.help()));
+    let sounds = (crate::sounds::Cue::ALL.iter()).map(|cue| (Tab::Notifications, cue.label(), ""));
+    options.extend(sites.chain(shortcuts).chain(sounds));
+    let desktop_only = [
+        t!("settings.desktop_notifications"),
+        t!("settings.unfocused_only"),
+    ];
+    options.retain(|(_, label, _)| !(phone && desktop_only.contains(label)));
     options
 }
 
@@ -315,6 +508,7 @@ fn servers(home: &Home) -> Vec<Entry> {
             label: server.name().to_owned(),
             detail: String::new(),
             icon: "",
+            help: "",
         })
         .collect()
 }
@@ -420,8 +614,11 @@ fn rank(kinds: Vec<(Kind, Vec<Entry>)>, query: &str, recent: &VecDeque<Target>) 
                 // The label counts most; a match that needs the detail (the server,
                 // the page) counts half.
                 let both = format!("{} {}", entry.label, entry.detail);
-                let score =
-                    score(query, &entry.label).max(score(query, &both).map(|score| score / 2))?;
+                // A setting's help line counts a third: "smaller" finds the slim list.
+                let help = score(query, entry.help).map(|score| score / 3);
+                let score = (score(query, &entry.label))
+                    .max(score(query, &both).map(|score| score / 2))
+                    .max(help)?;
                 Some((score, entry))
             })
             .collect();
@@ -642,6 +839,10 @@ pub(super) fn show(ctx: &egui::Context, home: &mut Home) {
         recent.push_front(target.clone());
         recent.truncate(RECENT);
         go(home, &target, now);
+        // An option, not a page: its row scrolls into view and lights up.
+        if let Target::Setting(_, label) = target {
+            ui::show_setting(ctx, label);
+        }
     }
 }
 
@@ -721,7 +922,7 @@ mod tests {
     #[test]
     fn phones_offer_no_desktop_notification_switches() {
         let desktop = t!("settings.desktop_notifications");
-        let has = |phone| options(phone).iter().any(|(_, label)| *label == desktop);
+        let has = |phone| options(phone).iter().any(|(_, label, _)| *label == desktop);
         assert!(has(false));
         assert!(!has(true));
     }
@@ -741,6 +942,7 @@ mod tests {
             label: label.into(),
             detail: detail.into(),
             icon: "",
+            help: "",
         }
     }
 

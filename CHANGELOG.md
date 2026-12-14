@@ -11,6 +11,8 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Ctrl+K finds every setting by its name or what it does (try "compact" or "smaller"). Pick one and Settings opens at that option, lit up for a moment.
+
 - Settings → Appearance → "Compact messages" puts the time, a small avatar and the name on one line with each message, so more of the chat fits on the screen.
 
 ## v0.16.0 - 2026-12-11

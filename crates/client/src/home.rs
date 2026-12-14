@@ -9698,6 +9698,7 @@ mod tests {
     mod server_emoji;
     mod server_stats;
     mod settings_close;
+    mod settings_search;
     mod slow_mode;
     mod sticker_picker;
     mod streams;
