@@ -694,11 +694,13 @@ mod tests {
             .bind(person(1))
             .execute(&app.db)
             .await?;
-        query("INSERT INTO member_devices VALUES (?, ?, X'00')")
-            .bind(device.as_slice())
-            .bind(person(1))
-            .execute(&app.db)
-            .await?;
+        query(
+            "INSERT INTO member_devices (device_id, person_id, certificate) VALUES (?, ?, X'00')",
+        )
+        .bind(device.as_slice())
+        .bind(person(1))
+        .execute(&app.db)
+        .await?;
         query("INSERT INTO channels (id, kind, position, dm_first, dm_second) VALUES (?, 'dm', 0, ?, ?)")
             .bind(&dm).bind(person(1)).bind(person(2)).execute(&app.db).await?;
         query("INSERT INTO key_scopes (id, kind, channel_id) VALUES (?, 'channel', ?)")

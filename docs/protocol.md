@@ -1,7 +1,7 @@
 # Protocol
 
 The API runs over HTTPS. Requests with JSON bodies use `Content-Type: application/json`.
-The default request body limit is 4096 bytes. Binary fields use canonical unpadded
+The default request body limit is 4096 bytes; routes that carry a key envelope allow 8,192. Binary fields use canonical unpadded
 base64url. Times are Unix seconds. Auth and membership responses carry
 `Cache-Control: no-store`.
 
@@ -34,10 +34,10 @@ tries to connect. Above it the app directs people to Settings → Updates.
 | Method and path | Request | Success |
 | --- | --- | --- |
 | GET `/v1/health` | Empty | 200, `ok` |
-| GET `/v1/server-info` | Empty | 200, `{open_joining, version, protocol, dm_backfill, max_files}` |
+| GET `/v1/server-info` | Empty | 200, `{open_joining, version, protocol, dm_backfill, max_files, hybrid_wraps}` |
 | GET `/v1/auth/challenge` | Empty | 200, `{challenge, server_id, signature}` |
-| POST `/v1/auth/sign-in` | `{protocol, person_id, certificate, challenge, signature, invite?}` | 200, `{token, expires_at}` |
-| POST `/v1/auth/join` | `{protocol, person_id, certificate, challenge, signature}` | 200, `{token, expires_at}` |
+| POST `/v1/auth/sign-in` | `{protocol, person_id, certificate, challenge, signature, invite?, pq?}` | 200, `{token, expires_at}` |
+| POST `/v1/auth/join` | `{protocol, person_id, certificate, challenge, signature, pq?}` | 200, `{token, expires_at}` |
 | POST `/v1/auth/refresh` | Bearer token, empty body | 200, `{token, expires_at}` |
 
 The server signs the 32 raw bytes of the challenge followed by the ASCII
@@ -64,6 +64,15 @@ its event sockets. A refresh rotates the bearer token and extends expiry to
 12 hours from the refresh while preserving the session's open event sockets.
 A person may register up to ten devices. At the cap, sign-in from a new
 device returns `409 device_limit`. Revoking a device frees a slot.
+
+On servers with `hybrid_wraps`, sign-in and join take an optional `pq`: the
+device's 1,301-byte PQ tail, the part of its v3 certificate after the 191-byte
+`certificate` (see [Crypto](crypto.md)). The server checks that `certificate || pq`
+verifies as a v3 certificate: the device key signed it and its X-Wing key passes
+the encapsulation key check. Otherwise it returns `400 invalid_pq`. A device's
+tail is set once: the same bytes again, or leaving `pq` out, change nothing, and
+different bytes return `409 device_pq_changed`. Storing a new tail sends
+`member_changed` for the device. Older servers ignore the field.
 
 ### Open joining
 
@@ -311,12 +320,12 @@ errors may have an empty body. The API logs a request ID, status and reason.
 
 | Status | Codes |
 | --- | --- |
-| 400 | `invalid_json`, `invalid_body`, `invalid_encoding`, `invalid_query`, `invalid_forwarded_ip`, `invalid_revocation`, `invalid_invite_limits`, `invalid_role_rank`, `invalid_role_count`, `role_id_required`, `already_owner`, `unexpected_invite`, `invite_name_required`, `invalid_member_cap`, `invalid_certificate`, `invalid_metadata`, `invalid_envelope`, `invalid_channel_flags`, `invalid_audio_kbps`, `invalid_timeout`, `invalid_member_limit`, `invalid_slow_mode`, `invalid_focus_time`, `invalid_order`, `invalid_dm_peer`, `not_a_voice_channel`, `not_a_text_channel`, `invalid_message`, `invalid_keep`, `invalid_new_member_rules`, `invalid_file_body`, `invalid_file_acceptance`, `invalid_event_query`, `invalid_sync_blob`, `invalid_event`, `invalid_answer`, `invalid_event_time`, `invalid_listing`, `invalid_listing_settings`, `invalid_index_url`, `invalid_index_tls_fingerprint`, `invalid_remove_window`, `invalid_lockdown_message`, `invalid_auto_lockdown`, `invalid_takedown`, `invalid_takedown_reason`, `invalid_takedown_notice`, `invalid_report`, `cannot_report_own` |
+| 400 | `invalid_json`, `invalid_body`, `invalid_encoding`, `invalid_query`, `invalid_forwarded_ip`, `invalid_revocation`, `invalid_invite_limits`, `invalid_role_rank`, `invalid_role_count`, `role_id_required`, `already_owner`, `unexpected_invite`, `invite_name_required`, `invalid_member_cap`, `invalid_certificate`, `invalid_metadata`, `invalid_envelope`, `invalid_channel_flags`, `invalid_audio_kbps`, `invalid_timeout`, `invalid_member_limit`, `invalid_slow_mode`, `invalid_focus_time`, `invalid_order`, `invalid_dm_peer`, `not_a_voice_channel`, `not_a_text_channel`, `invalid_message`, `invalid_keep`, `invalid_new_member_rules`, `invalid_file_body`, `invalid_file_acceptance`, `invalid_event_query`, `invalid_sync_blob`, `invalid_event`, `invalid_answer`, `invalid_event_time`, `invalid_listing`, `invalid_listing_settings`, `invalid_index_url`, `invalid_index_tls_fingerprint`, `invalid_remove_window`, `invalid_lockdown_message`, `invalid_auto_lockdown`, `invalid_takedown`, `invalid_takedown_reason`, `invalid_takedown_notice`, `invalid_report`, `cannot_report_own`, `invalid_pq`, `too_many_devices` |
 | 401 | `invalid_challenge`, `invalid_certificate`, `invalid_device_signature`, `invalid_session`, `token_expired`, `invalid_livekit_webhook` |
 | 403 | `invite_required`, `invalid_invite`, `person_banned`, `ip_banned`, `device_revoked`, `device_certificate_required`, `permission_denied`, `role_hierarchy`, `cannot_grant_permission`, `built_in_role`, `owner_required`, `open_joining_disabled`, `server_locked`, `scope_read_denied`, `recipient_read_denied`, `channel_read_denied`, `channel_write_denied`, `live_file_peer_not_in_room`, `voice_channel_full`, `timed_out`, `new_member_rules` |
 | 404 | `invite_not_found`, `member_not_found`, `ban_not_found`, `timeout_not_found`, `role_not_found`, `category_not_found`, `channel_not_found`, `message_not_found`, `message_device_not_found`, `file_not_found`, `avatar_not_found`, `banner_picture_not_found`, `icon_not_found`, `emoji_not_found`, `pack_not_found`, `event_not_found`, `takedown_not_found`, `report_not_found` |
 | 408 | `file_upload_timeout`, `body_timeout` (a change body must arrive within 30 s; file uploads have their own limits) |
-| 409 | `owner_cannot_leave`, `already_banned`, `no_active_ip`, `role_exists`, `role_in_use`, `role_limit`, `member_cap_reached`, `device_limit`, `device_certificate_changed`, `revocation_limit`, `epoch_changed`, `space_key_unavailable`, `metadata_epoch_changed`, `category_exists`, `category_in_use`, `channel_exists`, `order_changed`, `message_exists`, `file_exists`, `file_shared`, `shared_limit`, `emoji_exists`, `emoji_limit`, `sticker_limit`, `pack_exists`, `pack_limit`, `last_pack`, `events_disabled`, `event_exists`, `event_approved`, `event_ended`, `event_limit`, `suggestion_limit`, `remind_too_soon`, `takedown_several_authors`, `reviewers_changed`, `already_reported`, `report_exists`, `report_resolved`, `action_not_taken`, `too_many_reviewers`, `too_many_reports`, `report_queue_full`, `nonce_reused` |
+| 409 | `owner_cannot_leave`, `already_banned`, `no_active_ip`, `role_exists`, `role_in_use`, `role_limit`, `member_cap_reached`, `device_limit`, `device_certificate_changed`, `device_pq_changed`, `revocation_limit`, `epoch_changed`, `space_key_unavailable`, `metadata_epoch_changed`, `category_exists`, `category_in_use`, `channel_exists`, `order_changed`, `message_exists`, `file_exists`, `file_shared`, `shared_limit`, `emoji_exists`, `emoji_limit`, `sticker_limit`, `pack_exists`, `pack_limit`, `last_pack`, `events_disabled`, `event_exists`, `event_approved`, `event_ended`, `event_limit`, `suggestion_limit`, `remind_too_soon`, `takedown_several_authors`, `reviewers_changed`, `already_reported`, `report_exists`, `report_resolved`, `action_not_taken`, `too_many_reviewers`, `too_many_reports`, `report_queue_full`, `nonce_reused` |
 | 413 | `body_too_large` when generated after reading the body, `file_too_large`, `file_member_quota`, `file_server_quota`, `emoji_too_large` |
 | 415 | `expected_json` |
 | 429 | `challenge_limit`, `invite_preview_limit`, `open_join_limit`, `new_dm_limit`, `slow_mode`, `rate_limited` (all with a `Retry-After` header and `retry_after`, both in seconds) |
@@ -333,7 +342,8 @@ in a state response indicating that the first epoch is still pending.
 
 | Method and path | Body | Permission and success |
 | --- | --- | --- |
-| GET `/v1/member-devices` | Empty | Any member. 200, `[{person, certificate}]` of current devices |
+| GET `/v1/member-devices` | Empty | Any member. 200, `[{person, certificate, pq_id?}]` of current devices. `pq_id` is the first 16 bytes of SHA-256 over the device's PQ tail, present once it has one |
+| POST `/v1/member-devices/pq` | `{devices}` | Any member. 200, `[{device, pq}]`: the PQ tails of up to 64 device signing keys. Devices without a tail, or not current here, are left out. More than 64 returns `400 too_many_devices` |
 | GET `/v1/keys` | Empty | Any member. 200, `{scopes, envelopes, pending, revocations?, supports_exclusions?}`. Each revocation is `[person_id, signed_record]`, both base64url. At most 4,096: the caller's own first, then devices the server registered or saw send |
 | POST `/v1/keys` | `{scope, epoch, device, envelope}` | A reader of the scope. 204. The recipient must also be a current device of a reader |
 | POST `/v1/keys/reject` | `{scope, epoch, sender, envelope}` | A reader of the scope. 204. Deletes a matching envelope addressed to the caller's device |
@@ -388,6 +398,17 @@ Rejecting a matching envelope reopens its slot and prevents the sender's
 person from uploading to that slot while they remain a member. A stale
 rejection leaves the current envelope in place.
 See [Crypto](crypto.md) for the binary envelope and metadata formats.
+
+### Hybrid key envelopes
+
+A server that advertises `hybrid_wraps: true` in server-info accepts 1,233-byte
+hybrid (X-Wing) envelopes wherever it accepts the classic 144-byte ones:
+`POST /v1/keys`, `/v1/keys/epochs`, `/v1/channels` and `/v1/dms`. It checks the
+sender's signature on both kinds, and takes a hybrid one only for a recipient
+device that has a stored PQ tail; otherwise `400 invalid_envelope`. Those four
+routes allow bodies up to 8,192 bytes. The protocol number is unchanged: older
+apps keep sending classic envelopes, and apps send hybrid ones only to servers
+that advertise `hybrid_wraps`.
 
 Space and profile PUTs update the supplied fields. Omitted fields keep their
 values and explicit null clears a field. Metadata writes require the current

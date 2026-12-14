@@ -11,6 +11,8 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Servers can now store each device's post-quantum key and accept post-quantum key wraps, ready for apps that use them. Nothing changes for current apps.
+
 ## v0.16.0 - 2026-12-11
 
 - Linux has .deb, .rpm and Arch packages next to the AppImage, for x64 and ARM64. A package install updates itself through your package manager after asking for your password.
