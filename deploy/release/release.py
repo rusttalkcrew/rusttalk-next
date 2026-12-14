@@ -17,9 +17,12 @@ KEY = Path(".dev/release-key.pem")
 PUBLIC = Path(".dev/release-public.pem")
 ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
 # rusttalk-<version>-<os>-<arch>.<ext>; the updater looks up "<os>-<arch>".
-ARTIFACT = re.compile(r"rusttalk-(?P<version>[0-9.]+)-(?P<platform>(linux|windows)-(x86_64|aarch64)|macos-universal|android-arm64|ios-unsigned)\.(AppImage|exe|dmg|apk|ipa)")
+ARTIFACT = re.compile(r"rusttalk-(?P<version>[0-9.]+)-(?P<platform>(linux|windows)-(x86_64|aarch64)|macos-universal|android-arm64|ios-unsigned)\.(?P<ext>AppImage|exe|dmg|apk|ipa|deb|rpm|pkg\.tar\.zst)")
 # One universal macOS app serves both architectures.
 PLATFORMS = {"macos-universal": ("macos-aarch64", "macos-x86_64")}
+# Linux packages get their own key, "linux-<arch>-<format>": "linux-<arch>" stays
+# the AppImage, which older apps read.
+PACKAGES = {"deb": "deb", "rpm": "rpm", "pkg.tar.zst": "arch"}
 
 
 def run(*args, **kwargs):
@@ -79,6 +82,11 @@ def sign(key, directory, ver):
             if match["version"] != ver:
                 raise SystemExit(f"{path.name} is not version {ver}.")
             artifact = digest(path)
+            if match["ext"] in PACKAGES:
+                if not match["platform"].startswith("linux-"):
+                    raise SystemExit(f"{path.name} is not a Linux package name.")
+                platforms[f"{match['platform']}-{PACKAGES[match['ext']]}"] = artifact
+                continue
             for platform in PLATFORMS.get(match["platform"], (match["platform"],)):
                 platforms[platform] = artifact
     if not platforms:

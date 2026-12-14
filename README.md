@@ -184,6 +184,8 @@ RustTalk moves fast, so this list is a snapshot. The live plan is in
 [![Linux ARM64](https://img.shields.io/badge/Linux-ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/rusttalkcrew/rusttalk-next/releases/latest/download/RustTalk-linux-aarch64.AppImage)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/rusttalkcrew/rusttalk-next/releases/latest/download/RustTalk-macos-universal.dmg)
 
+Linux packages: [.deb](https://github.com/rusttalkcrew/rusttalk-next/releases/latest/download/RustTalk-linux-x86_64.deb) (Debian, Ubuntu) · [.rpm](https://github.com/rusttalkcrew/rusttalk-next/releases/latest/download/RustTalk-linux-x86_64.rpm) (Fedora, openSUSE) · [Arch](https://github.com/rusttalkcrew/rusttalk-next/releases/latest/download/RustTalk-linux-x86_64.pkg.tar.zst) for x64; the [releases page](https://github.com/rusttalkcrew/rusttalk-next/releases/latest) has ARM64. See [the Linux guide](docs/install/linux.md).
+
 **Experimental phone downloads:** [Android ARM64 APK](https://github.com/rusttalkcrew/rusttalk-next/releases/latest/download/RustTalk-android-arm64.apk) · [Unsigned iOS IPA](https://github.com/rusttalkcrew/rusttalk-next/releases/latest/download/RustTalk-ios-unsigned.ipa). See [phone installation and updates](docs/mobile.md#install-and-update).
 
 Step-by-step guides: [Windows](docs/install/windows.md),

@@ -1139,6 +1139,7 @@ update.check_now = Check now
 update.up_to_date = RustTalk is up to date.
 update.installed = RustTalk {version} installed. Restarting.
 update.installer = Starting RustTalk {version} installer.
+update.package_manual = Couldn't install the update here. Download the new package from the release page and install it with your package manager.
 
 # crates/client/src/app.rs
 app.words_mismatch = Those words don't match your list. Check them and try again.

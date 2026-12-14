@@ -102,6 +102,7 @@ test: ## Run unit and integration tests
 	@printf '\033[1;34m==> tests\033[0m\n'
 	cargo test $(CARGO_SCOPE) --locked
 	PATH="$(OPENSSL_PATH)$$PATH" python3 -m unittest discover -s deploy/updater
+	PATH="$(OPENSSL_PATH)$$PATH" python3 -m unittest discover -s deploy/release
 
 .PHONY: sensitive-check
 sensitive-check: ## Print the sensitive picture check's scores for DIR=<folder>; local only, uploads nothing

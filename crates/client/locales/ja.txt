@@ -1126,6 +1126,7 @@ update.check_now = 今すぐ確認
 update.up_to_date = RustTalk は最新です。
 update.installed = RustTalk {version} をインストールしました。再起動します。
 update.installer = RustTalk {version} のインストーラーを起動しています。
+update.package_manual = ここではアップデートをインストールできませんでした。リリースページから新しいパッケージをダウンロードし、パッケージマネージャーでインストールしてください。
 
 # crates/client/src/app.rs
 app.words_mismatch = リストの単語と一致しません。確認して、もう一度お試しください。
