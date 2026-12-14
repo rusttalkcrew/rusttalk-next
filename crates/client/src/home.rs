@@ -136,6 +136,7 @@ pub(crate) mod report;
 pub(crate) mod rows;
 pub(crate) mod slow_mode;
 mod switcher;
+mod tree;
 pub(crate) mod user_bar;
 pub(crate) mod view_as;
 pub mod voice_requests;
@@ -2864,7 +2865,7 @@ pub fn show(
     }
     // On a phone the servers stay in the drawer, with the channel list.
     match rail.at {
-        _ if home.layout.phone => {}
+        _ if home.layout.phone || rail.tree => {}
         RailAt::Top => {
             Panel::top("server bar")
                 .resizable(false)
@@ -3095,6 +3096,8 @@ struct RailLook {
     /// "Slim server list": smaller buttons.
     slim: bool,
     phone: bool,
+    /// "Server tree" (#855): no rail; the servers are in the sidebar's tree.
+    tree: bool,
 }
 
 impl RailLook {
@@ -3109,6 +3112,7 @@ impl RailLook {
             at,
             slim: settings.slim_servers,
             phone: home.layout.phone,
+            tree: settings.server_tree,
         }
     }
 
@@ -3124,6 +3128,7 @@ impl RailLook {
     /// How much of the window's width the rail takes beside the channels and chat.
     fn beside(self) -> f32 {
         match self.at {
+            _ if self.tree => 0.0,
             RailAt::Top => 0.0,
             RailAt::Left | RailAt::Right => self.width(),
         }
@@ -3163,7 +3168,7 @@ fn sidebar_column(
     let short = ui.available_height() < SHORT_SIDEBAR;
     // On a desktop only the left rail is in this column; the others are at the
     // window's edges (`show`).
-    let here = rail.phone || rail.at == RailAt::Left;
+    let here = !rail.tree && (rail.phone || rail.at == RailAt::Left);
     let rail_width = if here { rail.beside() } else { 0.0 };
     Panel::left("sidebar")
         .resizable(false)
@@ -3514,7 +3519,12 @@ fn rail_servers(ui: &mut Ui, home: &mut Home) {
 fn add_server_button(ui: &mut Ui, home: &mut Home) {
     let adding = matches!(home.view, View::Join | View::Find);
     let plus = rail_label(rail_button(ui, "+", adding), t!("home.add_server"), false);
-    ui::menu(&plus, |m| {
+    add_server_menu(&plus, home);
+}
+
+/// Join with an invite or find a server, from the rail's "+" or the tree's row.
+fn add_server_menu(anchor: &Response, home: &mut Home) {
+    ui::menu(anchor, |m| {
         if m.item("🔗", t!("home.join_with_invite")).clicked() {
             home.view = View::Join;
             home.layout.list = false;
@@ -3619,6 +3629,10 @@ fn bottom_panel(ui: &mut Ui, home: &mut Home, updates: &mut crate::update::Updat
 }
 
 fn sidebar(ui: &mut Ui, home: &mut Home) {
+    if rail_look(ui).tree {
+        tree::show(ui, home);
+        return;
+    }
     match home.view {
         View::Server(index) => channel_list(ui, home, index),
         _ => dm_list(ui, home),
@@ -3812,6 +3826,12 @@ fn dm_list(ui: &mut Ui, home: &mut Home) {
         home.switcher.open();
     }
     ui.separator();
+    dm_rows(ui, home, false);
+}
+
+/// Friends, pokes and the DMs. `nested` in a tree (#855): inside its scroll area, under
+/// a "Direct messages" row of its own.
+fn dm_rows(ui: &mut Ui, home: &mut Home, nested: bool) {
     let waiting = (home.friends.contacts())
         .filter(|(_, contact)| contact.relation == Relation::Incoming)
         .count();
@@ -3827,16 +3847,18 @@ fn dm_list(ui: &mut Ui, home: &mut Home) {
         home.layout.list = false;
     }
     pokes::nav_row(ui, home);
-    ui.add_space(ui::SPACE_S);
-    ui.horizontal(|ui| {
+    if !nested {
         ui.add_space(ui::SPACE_S);
-        ui::caption_label(ui, t!("home.direct_messages"));
-    });
-    ui.add_space(ui::SPACE_XS);
+        ui.horizontal(|ui| {
+            ui.add_space(ui::SPACE_S);
+            ui::caption_label(ui, t!("home.direct_messages"));
+        });
+        ui.add_space(ui::SPACE_XS);
+    }
     let (mut shown, mut requests) = home.dm_split();
     hold_order(ui, "dm-order", &mut shown);
     hold_order(ui, "dm-request-order", &mut requests);
-    ScrollArea::vertical().show(ui, |ui| {
+    let mut rows = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         // Keyed by the person: a row that goes away mid-click doesn't hand the click on.
         for peer in &shown {
@@ -3852,7 +3874,12 @@ fn dm_list(ui: &mut Ui, home: &mut Home) {
                     }
                 });
         }
-    });
+    };
+    if nested {
+        rows(ui);
+    } else {
+        ScrollArea::vertical().show(ui, rows);
+    }
     if shown.is_empty() && requests.is_empty() {
         ui.weak(t!("home.no_chats"));
     }
@@ -3986,13 +4013,22 @@ fn server_header(ui: &mut Ui, name: &str) -> Response {
 }
 
 fn channel_list(ui: &mut Ui, home: &mut Home, index: usize) {
+    let header = server_header(ui, home.servers[index].name());
+    ui::menu_below(&header, |m| server_menu(m, home, index));
+    ui.add_space(2.0);
+    if !server_status(ui, home, index) {
+        return;
+    }
+    ui.separator();
+    channel_rows(ui, home, index, None);
+}
+
+/// How the server is doing, under its name: connecting, offline, waiting for keys,
+/// still to be named. `false` when it was just removed.
+fn server_status(ui: &mut Ui, home: &mut Home, index: usize) -> bool {
     let server = &home.servers[index];
     let perms = server.dir.perms;
     let online = server.status == Status::Online;
-    let header = server_header(ui, server.name());
-    ui::menu_below(&header, |m| server_menu(m, home, index));
-    ui.add_space(2.0);
-    let server = &home.servers[index];
     match &server.status {
         Status::Connecting => {
             ui.horizontal(|ui| {
@@ -4015,7 +4051,7 @@ fn channel_list(ui: &mut Ui, home: &mut Home, index: usize) {
             }
             if ui::secondary(ui, t!("home.remove_server")).clicked() {
                 home.leave_server(index);
-                return;
+                return false;
             }
         }
         Status::Online => {}
@@ -4029,7 +4065,16 @@ fn channel_list(ui: &mut Ui, home: &mut Home, index: usize) {
             home.dialog = Some(Dialog::ServerName(index, String::new()));
         }
     }
-    ui.separator();
+    true
+}
+
+/// The server's events and channels. `nested` in a tree (#855): inside its scroll area,
+/// whose viewport this is, and only the open server's channel is picked out.
+fn channel_rows(ui: &mut Ui, home: &mut Home, index: usize, nested: Option<Rect>) {
+    let server = &home.servers[index];
+    let perms = server.dir.perms;
+    let online = server.status == Status::Online;
+    let viewing = home.view == View::Server(index);
     let mut pick = None;
     let mut add = None;
     let mut talk = None;
@@ -4049,13 +4094,12 @@ fn channel_list(ui: &mut Ui, home: &mut Home, index: usize) {
     let can_move = can_manage && !server.order_unavailable && reorder::order(all).is_some();
     let mut show_events = false;
     if events::enabled(server) {
-        let selected = server.open.is_none() && server.events_open;
+        let selected = viewing && server.open.is_none() && server.events_open;
         show_events = events::nav_row(ui, server, selected);
     }
     // On phones, drag scrolls the list; the hold menu still offers every move.
     let can_drag = can_move && !ui::TOUCH;
-    let area = ScrollArea::vertical().animated(false);
-    area.show_viewport(ui, |ui, viewport| {
+    let mut rows = |ui: &mut Ui, viewport: Rect| {
         ui.spacing_mut().item_spacing.y = 2.0;
         let list_id = UiId::unique(("channel order", &server.address));
         let mut list = reorder::List::begin(ui, list_id, categories, can_drag);
@@ -4110,7 +4154,7 @@ fn channel_list(ui: &mut Ui, home: &mut Home, index: usize) {
             }
             for channel in &category.channels {
                 let item = reorder::Item::Channel(channel.id);
-                let selected = server.open == Some(channel.id);
+                let selected = viewing && server.open == Some(channel.id);
                 let button = list.row(ui, item, block, |ui| {
                     let icon = channel_icon(channel);
                     let locked = limited(server, channel);
@@ -4203,7 +4247,14 @@ fn channel_list(ui: &mut Ui, home: &mut Home, index: usize) {
             }
         }
         moved = moved.or(list.end(ui, categories, viewport));
-    });
+    };
+    match nested {
+        Some(viewport) => rows(ui, viewport),
+        None => {
+            let area = ScrollArea::vertical().animated(false);
+            area.show_viewport(ui, rows);
+        }
+    }
     let moved = moved.map(|(item, slot)| (item, reorder::widen(categories, all, item, slot)));
     if let Some((item, slot)) = moved {
         let server = &mut home.servers[index];
@@ -4226,6 +4277,10 @@ fn channel_list(ui: &mut Ui, home: &mut Home, index: usize) {
     }
     if category_dialog.is_some() {
         home.dialog = category_dialog;
+    }
+    // In a tree the server may not be the open one yet.
+    if show_events || pick.is_some() {
+        home.view = View::Server(index);
     }
     if show_events {
         let server = &mut home.servers[index];

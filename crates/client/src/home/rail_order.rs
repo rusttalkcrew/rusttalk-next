@@ -68,11 +68,11 @@ impl Home {
         (can(true), can(false))
     }
 
-    fn folder_open(&self, id: &str) -> bool {
+    pub(super) fn folder_open(&self, id: &str) -> bool {
         (self.voice.audio.snapshot().open_folders.iter()).any(|open| open == id)
     }
 
-    fn toggle_folder(&mut self, id: &str) {
+    pub(super) fn toggle_folder(&mut self, id: &str) {
         let mut settings = self.voice.audio.settings();
         let open = &mut settings.open_folders;
         if open.iter().any(|open| open == id) {
@@ -98,7 +98,7 @@ impl Home {
     }
 
     /// What the folder is called: its name, else its servers'.
-    fn folder_name(&self, folder: &Folder, members: &[usize]) -> String {
+    pub(super) fn folder_name(&self, folder: &Folder, members: &[usize]) -> String {
         if !folder.name.trim().is_empty() {
             return folder.name.chars().take(rail::MAX_NAME).collect();
         }
@@ -118,7 +118,7 @@ fn new_folder_id() -> String {
     format!("{nanos:x}-{:x}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-fn folder_color(ui: &Ui, folder: &Folder) -> Color32 {
+pub(super) fn folder_color(ui: &Ui, folder: &Folder) -> Color32 {
     (ui::ACCENTS.iter())
         .find(|accent| accent.id == folder.color)
         .map_or(ui::accent(ui).base, |accent| accent.base)
@@ -235,7 +235,7 @@ fn folder_button(
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn folder_menu(m: &mut ui::Menu, home: &mut Home, folder: &Folder, members: &[usize]) {
+pub(super) fn folder_menu(m: &mut ui::Menu, home: &mut Home, folder: &Folder, members: &[usize]) {
     if m.item("⚙", t!("rail.folder_settings")).clicked() {
         let name = folder.name.chars().take(rail::MAX_NAME).collect();
         home.dialog = Some(super::Dialog::Folder(

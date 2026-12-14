@@ -22,6 +22,23 @@ fn window(
     let mut settings = home.voice.audio.settings();
     settings.server_list = place.into();
     settings.slim_servers = slim;
+    settings.server_tree = place == "tree";
+    if place == "tree" {
+        // A second server, and it and Direct messages open beside the first.
+        let known = KnownServer {
+            address: "https://camp.example.org/".parse().unwrap(),
+            server_id: [4; 32],
+            tls_fingerprint: None,
+        };
+        let mut camp = new_server(known, "Camp", home.servers[0].commands.clone());
+        camp.dir = home.servers[0].dir.clone();
+        camp.dir.name = Some("Camp".into());
+        home.servers.push(camp);
+        settings.tree_open = (home.servers.iter())
+            .map(|server| server.address.to_string())
+            .chain(["dm".to_owned()])
+            .collect();
+    }
     settings.set_appearance(ui::Appearance {
         mode: if dark {
             ui::Mode::Dark
@@ -113,6 +130,65 @@ fn the_server_list_goes_where_it_is_set() {
                         .unwrap();
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn the_server_tree_opens_servers_side_by_side_and_jumps_to_any_channel() {
+    let data = tempfile::tempdir().unwrap();
+    for dark in [true, false] {
+        for size in [Vec2::new(1100., 700.), Vec2::new(390., 844.)] {
+            let mut h = window(dark, size, data.path(), "tree", false);
+            // No rail: Direct messages is a row in the tree, not a rail button.
+            let dms = h.get_by_role_and_label(Role::Button, t!("home.direct_messages"));
+            assert!(dms.rect().width() > 100.0, "{:?}", dms.rect());
+            // Its Friends row right under it (the fixture's server is called Friends too).
+            let below = dms.rect().bottom();
+            let friends = (h.query_all_by_label(t!("friends.title")))
+                .any(|node| (node.rect().top() - below).abs() < 12.0);
+            assert!(friends, "no Friends row under Direct messages");
+            // Both servers open, each with its channel under it.
+            let camp = h.get_by_role_and_label(Role::Button, "Camp").rect();
+            let channels: Vec<Rect> = (h.query_all_by_label_contains("projects"))
+                .map(|node| node.rect())
+                .filter(|rect| rect.left() < size.x / 2.0)
+                .collect();
+            assert_eq!(channels.len(), 2, "{channels:?}");
+            assert!(channels.iter().any(|rect| rect.top() > camp.bottom()));
+            assert!(
+                channels
+                    .iter()
+                    .all(|rect| rect.left() > dms.rect().left() + 8.0)
+            );
+            if let Some(dir) = std::env::var_os("RUSTTALK_SERVER_BAR_SCREENSHOTS") {
+                let theme = if dark { "dark" } else { "light" };
+                let name = format!("server-tree-{}x{}-{theme}.png", size.x, size.y);
+                h.render()
+                    .unwrap()
+                    .save(PathBuf::from(dir).join(name))
+                    .unwrap();
+            }
+            // A channel of the other server opens it straight away.
+            let under_camp = channels
+                .iter()
+                .find(|rect| rect.top() > camp.bottom())
+                .unwrap();
+            let at = under_camp.center();
+            h.event(egui::Event::PointerMoved(at));
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+                h.run_steps(1);
+            }
+            h.run_steps(4);
+            let home = &h.state().as_ref().unwrap().0;
+            assert!(home.view == View::Server(1));
+            assert_eq!(home.servers[1].open, Some(PROJECTS));
         }
     }
 }

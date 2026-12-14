@@ -1356,37 +1356,47 @@ fn appearance_page(ui: &mut Ui, home: &mut Home) {
     });
     ui::page_section(ui, t!("settings.layout"));
     let (server_list, slim_servers) = (settings.server_list.clone(), settings.slim_servers);
-    ui::setting_row(
-        ui,
-        t!("settings.server_list"),
-        t!("settings.server_list_help"),
-        |ui| {
-            let places = [
-                ("left", t!("settings.server_list_left")),
-                ("top", t!("settings.server_list_top")),
-                ("right", t!("settings.server_list_right")),
-            ];
-            let current = (places.iter())
-                .find(|(id, _)| *id == settings.server_list)
-                .map_or(places[0].1, |(_, label)| label);
-            let combo = ComboBox::from_id_salt("server-list")
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    for (id, label) in places {
-                        ui.selectable_value(&mut settings.server_list, id.into(), label);
-                    }
-                });
-            combo.response.widget_info(|| {
-                egui::WidgetInfo::labeled(Role::ComboBox, true, t!("settings.server_list"))
-            });
-        },
-    );
+    let server_tree = settings.server_tree;
     ui::toggle_row(
         ui,
-        &mut settings.slim_servers,
-        t!("settings.slim_servers"),
-        t!("settings.slim_servers_help"),
+        &mut settings.server_tree,
+        t!("settings.server_tree"),
+        t!("settings.server_tree_help"),
     );
+    // The tree takes the server list's place; its own settings wait.
+    ui.add_enabled_ui(!settings.server_tree, |ui| {
+        ui::setting_row(
+            ui,
+            t!("settings.server_list"),
+            t!("settings.server_list_help"),
+            |ui| {
+                let places = [
+                    ("left", t!("settings.server_list_left")),
+                    ("top", t!("settings.server_list_top")),
+                    ("right", t!("settings.server_list_right")),
+                ];
+                let current = (places.iter())
+                    .find(|(id, _)| *id == settings.server_list)
+                    .map_or(places[0].1, |(_, label)| label);
+                let combo = ComboBox::from_id_salt("server-list")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in places {
+                            ui.selectable_value(&mut settings.server_list, id.into(), label);
+                        }
+                    });
+                combo.response.widget_info(|| {
+                    egui::WidgetInfo::labeled(Role::ComboBox, true, t!("settings.server_list"))
+                });
+            },
+        );
+        ui::toggle_row(
+            ui,
+            &mut settings.slim_servers,
+            t!("settings.slim_servers"),
+            t!("settings.slim_servers_help"),
+        );
+    });
     ui::page_section(ui, t!("settings.motion"));
     ui::setting_row(
         ui,
@@ -1424,6 +1434,7 @@ fn appearance_page(ui: &mut Ui, home: &mut Home) {
         || settings.show_you != show_you
         || settings.server_list != server_list
         || settings.slim_servers != slim_servers
+        || settings.server_tree != server_tree
     {
         crate::i18n::set(&settings.language);
         crate::i18n::set_clock(&settings.clock);

@@ -12,6 +12,7 @@ Unreleased under the new version and date.
 ## Unreleased
 
 - Settings → Appearance → "Server list" puts your servers on the left, in a bar along the top or on the right edge of the window, and "Slim server list" makes their icons smaller. Folders, unread marks and dragging work everywhere, and the top bar scrolls sideways when your servers don't fit.
+- Settings → Appearance → "Server tree" shows your servers and their channels in one list that opens like folders, instead of icons beside the channel list. Open as many servers as you like and jump to any channel in one click.
 
 ## v0.16.0 - 2026-12-11
 
