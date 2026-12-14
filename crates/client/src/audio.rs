@@ -168,6 +168,12 @@ pub struct Settings {
     pub server_list: String,
     /// Smaller server buttons. This device only, never synced.
     pub slim_servers: bool,
+    /// Servers and their channels in one tree instead of rail and channel list
+    /// (#855). This device only, never synced.
+    pub server_tree: bool,
+    /// The tree's open rows: server addresses, and "dm" for Direct messages. This
+    /// device only.
+    pub tree_open: Vec<String>,
     /// Compact chat: time, avatar and name share a line with the message. This
     /// device only, never synced: what fits depends on the screen.
     pub compact_messages: bool,
@@ -297,6 +303,8 @@ impl Default for Settings {
             emoji_on_hover: false,
             server_list: "left".into(),
             slim_servers: false,
+            server_tree: false,
+            tree_open: Vec::new(),
             compact_messages: false,
             link_previews: Default::default(),
             create_link_previews: None,
