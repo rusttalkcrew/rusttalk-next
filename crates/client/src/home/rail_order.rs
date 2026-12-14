@@ -16,7 +16,7 @@ use eframe::egui::{
 };
 use url::Url;
 
-use super::{Home, RAIL_BUTTON, View};
+use super::{Home, View};
 use crate::{
     rail::{self, Entry, Folder, Item, Mark, Place, Row},
     ui,
@@ -169,8 +169,10 @@ pub(super) fn folder(
     }
     let rect = band_rect.expand(4.0);
     let fill = color.gamma_multiply(0.22);
-    ui.painter()
-        .set(band, Shape::rect_filled(rect, RAIL_BUTTON / 3.0, fill));
+    ui.painter().set(
+        band,
+        Shape::rect_filled(rect, rect.width().min(rect.height()) / 3.0, fill),
+    );
 }
 
 /// Open: a folder in the folder's colour. Closed: up to four of its servers, small.
@@ -182,7 +184,8 @@ fn folder_button(
     selected: bool,
     color: Color32,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(RAIL_BUTTON), Sense::click());
+    let size = super::rail_look(ui).button();
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let c = ui::colors(ui);
     let ctx = ui.ctx();
     let hover = ctx.animate_bool_with_time(
@@ -192,28 +195,30 @@ fn folder_button(
     );
     let selected_t =
         ctx.animate_bool_with_time(response.id.with("selected"), selected, ui::STATE_SECONDS);
-    let radius = super::rail_radius(hover.max(selected_t));
+    let radius = super::rail_radius(size, hover.max(selected_t));
     let painter = ui.painter();
     if open {
         painter.rect_filled(rect, radius, c.main.lerp_to_gamma(color, 0.16 * hover));
-        let font = FontId::proportional(24.0);
+        let font = FontId::proportional(size / 2.0);
         painter.text(rect.center(), Align2::CENTER_CENTER, "🗀", font, color);
     } else {
         let fill = color.gamma_multiply(0.35 + 0.15 * hover);
         painter.rect_filled(rect, radius, fill);
-        let inner = rect.shrink(7.0);
-        let gap = 4.0;
+        // A slim button's tiles are smaller, like the button.
+        let scale = size / super::RAIL_BUTTON;
+        let inner = rect.shrink(7.0 * scale);
+        let gap = 4.0 * scale;
         let tile = (inner.width() - gap) / 2.0;
         for (at, index) in members.iter().take(4).enumerate() {
             let offset = vec2((at % 2) as f32, (at / 2) as f32) * (tile + gap);
             let tile_rect = Rect::from_min_size(inner.min + offset, Vec2::splat(tile));
             let server = &home.servers[*index];
             match &server.dir.icon {
-                Some(icon) => super::paint_hovered(ui, tile_rect, icon, 5.0),
+                Some(icon) => super::paint_hovered(ui, tile_rect, icon, tile / 3.0),
                 None => {
-                    painter.rect_filled(tile_rect, 5.0, c.main);
+                    painter.rect_filled(tile_rect, tile / 3.0, c.main);
                     let first: String = super::initials(server.name()).chars().take(1).collect();
-                    let font = FontId::proportional(10.0);
+                    let font = FontId::proportional((tile * 0.65).max(6.0));
                     painter.text(
                         tile_rect.center(),
                         Align2::CENTER_CENTER,
@@ -426,7 +431,7 @@ pub(super) fn drag(ui: &Ui, home: &mut Home, rows: &[(Row, Response)]) {
         Some(Mark::Onto(at)) => {
             if let Some((_, rect)) = others.get(at) {
                 let rect = rect.expand(2.0);
-                let radius = RAIL_BUTTON / 3.0;
+                let radius = rect.height() / 3.0;
                 ui.painter()
                     .rect_stroke(rect, radius, stroke, StrokeKind::Outside);
             }

@@ -255,7 +255,7 @@ fn a_server_let_go_over_the_chat_stays_put() {
 /// "Servers along the top" (#851): the bar instead of the rail.
 fn bar(home: Home, dark: bool, size: Vec2) -> Harness<'static, Home> {
     let mut settings = home.voice.audio.settings();
-    settings.servers_on_top = true;
+    settings.server_list = "top".into();
     home.voice.audio.set_settings(settings);
     let mut h = Harness::builder()
         .with_size(size)

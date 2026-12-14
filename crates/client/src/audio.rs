@@ -163,9 +163,11 @@ pub struct Settings {
     /// Server emoji and stickers in chat play only under the pointer, not all the time.
     /// This device only, never synced.
     pub emoji_on_hover: bool,
-    /// Servers in a bar along the top instead of the rail on the left. This device
-    /// only, never synced: what fits depends on the screen.
-    pub servers_on_top: bool,
+    /// Where the server list is: "left", "top" or "right" (see `home::RailAt`).
+    /// This device only, never synced: what fits depends on the screen.
+    pub server_list: String,
+    /// Smaller server buttons. This device only, never synced.
+    pub slim_servers: bool,
     /// Link previews by site (see `previews`): missing until the person answers the
     /// first card's question. This device only, never synced.
     pub link_previews: std::collections::BTreeMap<String, bool>,
@@ -290,7 +292,8 @@ impl Default for Settings {
             screen_cursor: true,
             hide_offline: Default::default(),
             emoji_on_hover: false,
-            servers_on_top: false,
+            server_list: "left".into(),
+            slim_servers: false,
             link_previews: Default::default(),
             create_link_previews: None,
             keep_photo_details: false,
