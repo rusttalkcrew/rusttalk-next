@@ -87,6 +87,9 @@ const fn target(desktop: f32) -> f32 {
     }
 }
 
+/// A list row inside `dense`, like the channels in the server tree.
+pub const DENSE_ROW: f32 = target(26.0);
+
 /// Keep `ui` at most `width` wide, never wider than it already is.
 pub fn max_width(ui: &mut Ui, width: f32) {
     ui.set_max_width(width.min(ui.available_width()));
