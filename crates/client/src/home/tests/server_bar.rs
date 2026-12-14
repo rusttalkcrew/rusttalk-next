@@ -189,6 +189,14 @@ fn the_server_tree_opens_servers_side_by_side_and_jumps_to_any_channel() {
             let home = &h.state().as_ref().unwrap().0;
             assert!(home.view == View::Server(1));
             assert_eq!(home.servers[1].open, Some(PROJECTS));
+            // The header says which server; the start of the chat names the channel alone.
+            assert!(h.query_by_label_contains("Camp / # projects").is_some());
+            let home = &mut h.state_mut().as_mut().unwrap().0;
+            let chat = home.servers[1].chats.entry(PROJECTS).or_default();
+            (chat.at_start, chat.loading) = (true, false);
+            h.run_steps(3);
+            let start = t!("home.chat_start", channel = "# projects");
+            assert!(h.query_by_label(&start).is_some(), "no {start:?}");
         }
     }
 }
