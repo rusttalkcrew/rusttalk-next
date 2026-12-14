@@ -317,8 +317,8 @@ fn avatar_radius_scales_consistently_as_rounded_square() {
     }
     assert_eq!(ui::avatar_radius(0.0), 0.0);
     assert_eq!(ui::avatar_radius(-10.0), 0.0);
-    assert!(rail_radius(1.0) < rail_radius(0.0));
-    assert!(rail_radius(1.0) >= 8.0);
+    assert!(rail_radius(RAIL_BUTTON, 1.0) < rail_radius(RAIL_BUTTON, 0.0));
+    assert!(rail_radius(RAIL_BUTTON, 1.0) >= 8.0);
 }
 
 #[test]

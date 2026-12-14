@@ -1611,6 +1611,19 @@ pub fn unread_pill(ui: &Ui, row: Rect, gap: f32) {
         .rect_filled(pill, 2.0, colors(ui).strong);
 }
 
+/// `unread_pill` on the right of the row, for a rail at the window's right edge.
+pub fn unread_pill_after(ui: &Ui, row: Rect, gap: f32) {
+    let pill = Rect::from_center_size(
+        egui::pos2(row.right() + gap, row.center().y),
+        Vec2::new(4.0, 8.0),
+    );
+    let mut clip = ui.clip_rect();
+    clip.max.x = clip.max.x.max(pill.right());
+    ui.painter()
+        .with_clip_rect(clip)
+        .rect_filled(pill, 2.0, colors(ui).strong);
+}
+
 /// `unread_pill` lying under a button in a bar instead of beside it.
 pub fn unread_pill_under(ui: &Ui, button: Rect, gap: f32) {
     let pill = Rect::from_center_size(

@@ -11,7 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
-- Settings → Appearance → "Servers along the top" moves your servers from the left side to a bar across the top of the window. Folders, unread marks and dragging work the same, and the bar scrolls sideways when your servers don't fit.
+- Settings → Appearance → "Server list" puts your servers on the left, in a bar along the top or on the right edge of the window, and "Slim server list" makes their icons smaller. Folders, unread marks and dragging work everywhere, and the top bar scrolls sideways when your servers don't fit.
 - Settings → Appearance → "Compact messages" puts the time, a small avatar and the name on one line with each message, so more of the chat fits on the screen.
 
 ## v0.16.0 - 2026-12-11

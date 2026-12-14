@@ -81,6 +81,9 @@ const RAIL_WIDTH: f32 = 72.0;
 /// Below this height the sidebar's voice panel keeps to one row of buttons.
 const SHORT_SIDEBAR: f32 = 480.0;
 const RAIL_BUTTON: f32 = 48.0;
+/// The rail's width and its buttons with "Slim server list" on (#851).
+const SLIM_WIDTH: f32 = 52.0;
+const SLIM_BUTTON: f32 = 32.0;
 const SERVER_HEADER: f32 = 44.0;
 const MESSAGE_AVATAR: f32 = 38.0;
 /// The replied-to person's picture on a reply line.
@@ -2651,14 +2654,11 @@ pub fn show(
     let focused = ui.input(|input| input.viewport().focused).unwrap_or(true);
     // Window size first: whether a message is being read depends on it.
     home.layout.phone = ui::is_phone(ui.ctx());
-    let rail = RailAt::new(home);
-    let rail_width = if rail == RailAt::Side {
-        RAIL_WIDTH
-    } else {
-        0.0
-    };
+    let rail = RailLook::new(home);
+    // Every rail and bar button below draws at this look.
+    ui.data_mut(|data| data.insert_temp(rail_look_id(), rail));
     home.layout
-        .set_window_width(ui.available_width() - rail_width);
+        .set_window_width(ui.available_width() - rail.beside());
     if home.focused && !focused {
         // Stepping away: read marks reach the other devices and the disk.
         home.publish_settings();
@@ -2864,12 +2864,25 @@ pub fn show(
         }
         return None;
     }
-    if rail == RailAt::Away {
-        Panel::top("server bar")
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(server_bar_frame(colors.rail))
-            .show(ui, |ui| server_bar(ui, home));
+    // On a phone the servers stay in the drawer, with the channel list.
+    match rail.at {
+        _ if home.layout.phone => {}
+        RailAt::Top => {
+            Panel::top("server bar")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(server_bar_frame(colors.rail))
+                .show(ui, |ui| server_bar(ui, home));
+        }
+        RailAt::Right => {
+            Panel::right("server rail")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_size(rail.width())
+                .frame(panel_frame(colors.rail))
+                .show(ui, |ui| server_rail(ui, home));
+        }
+        RailAt::Left => {}
     }
     // Not in unit tests: route tests change the process-wide route state in parallel, and
     // the banner would shift the layout other tests have already measured.
@@ -2993,7 +3006,7 @@ pub fn show(
                 }
             });
     }
-    let width = ui::drawer::width(area) - rail_width;
+    let width = ui::drawer::width(area) - rail.beside();
     if phone
         && drawer.show(ui.ctx(), |ui| {
             sidebar_column(ui, home, updates, width, rail);
@@ -3065,29 +3078,69 @@ pub fn show(
     action
 }
 
-/// Where the servers show (#851).
-#[derive(Clone, Copy, PartialEq)]
+/// Where the servers show (#851): Settings → Appearance → Server list.
+#[derive(Clone, Copy, Default, PartialEq)]
 enum RailAt {
-    /// The rail left of the channel list.
-    Side,
-    /// A bar along the top of the channel list: "Servers along the top" on a phone,
-    /// where the list is a drawer.
+    /// A rail left of the channel list.
+    #[default]
+    Left,
+    /// A bar along the top of the window; on a phone, of the channel list.
     Top,
-    /// A bar along the top of the window, outside the sidebar.
-    Away,
+    /// A rail at the window's right edge; on a phone, right of the channel list.
+    Right,
 }
 
-impl RailAt {
+/// The server list's place and size, for this frame.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct RailLook {
+    at: RailAt,
+    /// "Slim server list": smaller buttons.
+    slim: bool,
+    phone: bool,
+}
+
+impl RailLook {
     fn new(home: &Home) -> Self {
-        match (
-            home.voice.audio.snapshot().servers_on_top,
-            home.layout.phone,
-        ) {
-            (false, _) => Self::Side,
-            (true, true) => Self::Top,
-            (true, false) => Self::Away,
+        let settings = home.voice.audio.snapshot();
+        let at = match settings.server_list.as_str() {
+            "top" => RailAt::Top,
+            "right" => RailAt::Right,
+            _ => RailAt::Left,
+        };
+        Self {
+            at,
+            slim: settings.slim_servers,
+            phone: home.layout.phone,
         }
     }
+
+    fn button(self) -> f32 {
+        if self.slim { SLIM_BUTTON } else { RAIL_BUTTON }
+    }
+
+    /// A rail's width, or a bar's height.
+    fn width(self) -> f32 {
+        if self.slim { SLIM_WIDTH } else { RAIL_WIDTH }
+    }
+
+    /// How much of the window's width the rail takes beside the channels and chat.
+    fn beside(self) -> f32 {
+        match self.at {
+            RailAt::Top => 0.0,
+            RailAt::Left | RailAt::Right => self.width(),
+        }
+    }
+}
+
+fn rail_look_id() -> UiId {
+    UiId::unique("rail look")
+}
+
+/// The look `show` set for this frame; the default rail where it wasn't, as in tests
+/// that draw the rail alone.
+fn rail_look(ui: &Ui) -> RailLook {
+    ui.data(|data| data.get_temp(rail_look_id()))
+        .unwrap_or_default()
 }
 
 /// The server bar's frame: room at the sides, none above and below, where the strip
@@ -3105,16 +3158,15 @@ fn sidebar_column(
     home: &mut Home,
     updates: &mut crate::update::Updater,
     channels_width: f32,
-    rail: RailAt,
+    rail: RailLook,
 ) -> Rect {
     let colors = ui::colors(ui);
     // A phone held sideways: the voice panel would leave the channel list a sliver.
     let short = ui.available_height() < SHORT_SIDEBAR;
-    let rail_width = if rail == RailAt::Side {
-        RAIL_WIDTH
-    } else {
-        0.0
-    };
+    // On a desktop only the left rail is in this column; the others are at the
+    // window's edges (`show`).
+    let here = rail.phone || rail.at == RailAt::Left;
+    let rail_width = if here { rail.beside() } else { 0.0 };
     Panel::left("sidebar")
         .resizable(false)
         .exact_size(rail_width + channels_width)
@@ -3127,16 +3179,8 @@ fn sidebar_column(
                 .rect;
             // The phone self view keeps clear of the voice panel and the user bar.
             call::keep_clear(ui.ctx(), you);
-            match rail {
-                RailAt::Side => {
-                    Panel::left("servers")
-                        .resizable(false)
-                        // The rail's own colour sets it apart from the channels.
-                        .show_separator_line(false)
-                        .exact_size(RAIL_WIDTH)
-                        .frame(panel_frame(colors.rail))
-                        .show(ui, |ui| server_rail(ui, home));
-                }
+            match rail.at {
+                _ if !here => {}
                 RailAt::Top => {
                     Panel::top("servers")
                         .resizable(false)
@@ -3144,7 +3188,23 @@ fn sidebar_column(
                         .frame(server_bar_frame(colors.rail))
                         .show(ui, |ui| server_bar(ui, home));
                 }
-                RailAt::Away => {}
+                // The rail's own colour sets it apart from the channels.
+                RailAt::Left => {
+                    Panel::left("servers")
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .exact_size(rail.width())
+                        .frame(panel_frame(colors.rail))
+                        .show(ui, |ui| server_rail(ui, home));
+                }
+                RailAt::Right => {
+                    Panel::right("servers")
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .exact_size(rail.width())
+                        .frame(panel_frame(colors.rail))
+                        .show(ui, |ui| server_rail(ui, home));
+                }
             }
             Panel::left("channels")
                 .resizable(false)
@@ -3237,8 +3297,8 @@ fn empty(ui: &mut Ui, title: &str, hint: &str) {
 
 /// Corner radius of a sidebar rail avatar: rounded square at rest, subtly
 /// tightened on hover or selection while keeping the same hit target.
-fn rail_radius(active: f32) -> f32 {
-    ui::avatar_radius(RAIL_BUTTON) - active * 2.0
+fn rail_radius(size: f32, active: f32) -> f32 {
+    ui::avatar_radius(size) - active * 2.0
 }
 
 /// Subtle outer border on a hovered or selected rail icon, without shifting layout.
@@ -3280,7 +3340,8 @@ fn paint_rail_outline(
 
 /// A rounded-square rail button (server initials, DMs or "+") with subtle hover and selection states.
 fn rail_button(ui: &mut Ui, text: &str, selected: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(RAIL_BUTTON), Sense::click());
+    let size = rail_look(ui).button();
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let c = ui::colors(ui);
     let accent = ui::accent(ui);
     let hover = ui.ctx().animate_bool_with_time(
@@ -3291,7 +3352,7 @@ fn rail_button(ui: &mut Ui, text: &str, selected: bool) -> Response {
     let selected_t =
         ui.ctx()
             .animate_bool_with_time(response.id.with("selected"), selected, ui::STATE_SECONDS);
-    let radius = rail_radius(hover.max(selected_t));
+    let radius = rail_radius(size, hover.max(selected_t));
     let idle = c.main.lerp_to_gamma(accent.base, 0.16 * hover);
     let picked = accent.base.lerp_to_gamma(ui::ON_FILL, 0.10 * hover);
     let fill = idle.lerp_to_gamma(picked, selected_t);
@@ -3305,7 +3366,7 @@ fn rail_button(ui: &mut Ui, text: &str, selected: bool) -> Response {
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::new(17.0, ui::bold_family()),
+        FontId::new((size * 0.35).max(13.0), ui::bold_family()),
         glyph,
     );
     ui::focus_ring(ui, &response, radius as u8);
@@ -3342,7 +3403,8 @@ fn rail_label(button: Response, name: &str, unavailable: bool) -> Response {
 
 /// A rounded-square server picture in the sidebar rail, with subtle hover and selection feedback.
 fn rail_icon(ui: &mut Ui, icon: &Picture, selected: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(RAIL_BUTTON), Sense::click());
+    let size = rail_look(ui).button();
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let c = ui::colors(ui);
     let hover = ui.ctx().animate_bool_with_time(
         response.id.with("hover"),
@@ -3352,7 +3414,7 @@ fn rail_icon(ui: &mut Ui, icon: &Picture, selected: bool) -> Response {
     let selected_t =
         ui.ctx()
             .animate_bool_with_time(response.id.with("selected"), selected, ui::STATE_SECONDS);
-    let radius = rail_radius(hover.max(selected_t));
+    let radius = rail_radius(size, hover.max(selected_t));
     paint_hovered(ui, rect, icon, radius);
     if hover > 0.0 {
         ui.painter()
@@ -3386,14 +3448,15 @@ fn server_rail_buttons(ui: &mut Ui, home: &mut Home) {
 /// don't fit.
 fn server_bar(ui: &mut Ui, home: &mut Home) {
     // Room above and below the buttons for folder bands and unread marks.
-    let height = RAIL_BUTTON + 2.0 * ui::SPACE_S;
+    let button = rail_look(ui).button();
+    let height = button + 2.0 * ui::SPACE_S;
     let layout = Layout::left_to_right(Align::Center);
     let size = Vec2::new(ui.available_width(), height);
     ui.allocate_ui_with_layout(size, layout, |ui| {
         ui.set_min_height(height);
         rail_start(ui, home);
         ui.separator();
-        let after = RAIL_BUTTON + 2.0 * ui.spacing().item_spacing.x;
+        let after = button + 2.0 * ui.spacing().item_spacing.x;
         // A plain mouse wheel scrolls it too, not only Shift+wheel.
         ui.style_mut().always_scroll_the_only_direction = true;
         ScrollArea::horizontal()
@@ -3498,6 +3561,13 @@ fn rail_marks(ui: &Ui, button: &Response, selected: bool, (unread, mentions): (b
     if unread && !selected && ui.layout().is_horizontal() {
         // In the bar, under the button.
         ui::unread_pill_under(ui, button.rect, 4.0);
+    } else if unread && !selected && rail_look(ui).at == RailAt::Right {
+        // At the window's edge, mirrored.
+        ui::unread_pill_after(
+            ui,
+            button.rect,
+            ui.max_rect().right() - button.rect.right() + 6.0,
+        );
     } else if unread && !selected {
         ui::unread_pill(
             ui,

@@ -1355,12 +1355,37 @@ fn appearance_page(ui: &mut Ui, home: &mut Home) {
         }
     });
     ui::page_section(ui, t!("settings.layout"));
-    let servers_on_top = settings.servers_on_top;
+    let (server_list, slim_servers) = (settings.server_list.clone(), settings.slim_servers);
+    ui::setting_row(
+        ui,
+        t!("settings.server_list"),
+        t!("settings.server_list_help"),
+        |ui| {
+            let places = [
+                ("left", t!("settings.server_list_left")),
+                ("top", t!("settings.server_list_top")),
+                ("right", t!("settings.server_list_right")),
+            ];
+            let current = (places.iter())
+                .find(|(id, _)| *id == settings.server_list)
+                .map_or(places[0].1, |(_, label)| label);
+            let combo = ComboBox::from_id_salt("server-list")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (id, label) in places {
+                        ui.selectable_value(&mut settings.server_list, id.into(), label);
+                    }
+                });
+            combo.response.widget_info(|| {
+                egui::WidgetInfo::labeled(Role::ComboBox, true, t!("settings.server_list"))
+            });
+        },
+    );
     ui::toggle_row(
         ui,
-        &mut settings.servers_on_top,
-        t!("settings.servers_on_top"),
-        t!("settings.servers_on_top_help"),
+        &mut settings.slim_servers,
+        t!("settings.slim_servers"),
+        t!("settings.slim_servers_help"),
     );
     let compact_messages = settings.compact_messages;
     ui::toggle_row(
@@ -1404,7 +1429,8 @@ fn appearance_page(ui: &mut Ui, home: &mut Home) {
         || settings.clock != clock
         || settings.emoji_on_hover != emoji_on_hover
         || settings.show_you != show_you
-        || settings.servers_on_top != servers_on_top
+        || settings.server_list != server_list
+        || settings.slim_servers != slim_servers
         || settings.compact_messages != compact_messages
     {
         crate::i18n::set(&settings.language);
