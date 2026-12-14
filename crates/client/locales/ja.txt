@@ -1401,6 +1401,10 @@ settings.title = 設定
 # crates/client/src/home/layout.rs
 layout.hide_members = メンバー一覧を隠す
 layout.show_members = メンバー一覧を表示
+layout.view = 表示
+layout.tab_chat = チャット
+layout.tab_page = ページ
+layout.tab_posts = 投稿
 layout.chat_below = チャットを通話の下に
 layout.chat_beside = チャットを通話の横に
 layout.show_chat = チャットを表示

@@ -1415,6 +1415,10 @@ settings.title = Settings
 # crates/client/src/home/layout.rs
 layout.hide_members = Hide members
 layout.show_members = Show members
+layout.view = View
+layout.tab_chat = Chat
+layout.tab_page = Page
+layout.tab_posts = Posts
 layout.chat_below = Chat below call
 layout.chat_beside = Chat beside call
 layout.show_chat = Show chat

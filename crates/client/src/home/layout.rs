@@ -294,40 +294,6 @@ pub fn chat_button(ui: &mut Ui, split: &mut Split, size: Vec2) -> Response {
     button
 }
 
-/// The voice channel header buttons: chat below or beside the call, hide the call.
-/// Hiding one always shows the other; the chat's own button is on the call.
-pub fn split_buttons(ui: &mut Ui, split: &mut Split) {
-    let (glyph, tip) = if split.side_by_side {
-        ("⬍", t!("layout.chat_below"))
-    } else {
-        ("⬌", t!("layout.chat_beside"))
-    };
-    let both = !split.chat_hidden && !split.stage_hidden;
-    if ui
-        .add_enabled_ui(both, |ui| {
-            ui::icon_button(ui, glyph, tip, Look::Ghost, SPLIT_BUTTON)
-        })
-        .inner
-        .clicked()
-    {
-        split.side_by_side ^= true;
-    }
-    let tip = if split.stage_hidden {
-        t!("layout.show_call")
-    } else {
-        t!("layout.hide_call")
-    };
-    let look = if split.stage_hidden {
-        Look::Ghost
-    } else {
-        Look::Plain
-    };
-    if ui::icon_button(ui, "📺", tip, look, SPLIT_BUTTON).clicked() {
-        split.stage_hidden ^= true;
-        split.chat_hidden = false;
-    }
-}
-
 /// The handle between call and chat in `area`. Double-click resets the split;
 /// returns whether it is being dragged.
 pub fn split_divider(ui: &Ui, divider: Rect, area: Rect, split: &mut Split) -> bool {

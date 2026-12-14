@@ -430,9 +430,32 @@ pub fn pill_tabs<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, choices: &[(T,
 /// Text tabs with the open one underlined in the accent, over a line across the width.
 /// Returns whether the open tab changed.
 pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, choices: &[(T, &str)]) -> bool {
+    let (changed, row) = tab_row(ui, value, choices);
+    let y = row.bottom();
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        y,
+        Stroke::new(1.0, colors(ui).border),
+    );
+    ui.add_space(SPACE_M);
+    changed
+}
+
+/// `tabs` without the line under it, for a title row. Returns whether the open tab
+/// changed and the row's rect.
+pub fn tab_row<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    value: &mut T,
+    choices: &[(T, &str)],
+) -> (bool, Rect) {
     let mut changed = false;
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = SPACE_L;
+        // Read the same way in a right-to-left title row.
+        let mut choices: Vec<_> = choices.iter().collect();
+        if ui.layout().prefer_right_to_left() {
+            choices.reverse();
+        }
         for (choice, label) in choices {
             let on = *value == *choice;
             let c = colors(ui);
@@ -475,14 +498,7 @@ pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, choices: &[(T, &str
             response.on_hover_cursor(CursorIcon::PointingHand);
         }
     });
-    let y = row.response.rect.bottom();
-    ui.painter().hline(
-        ui.max_rect().x_range(),
-        y,
-        Stroke::new(1.0, colors(ui).border),
-    );
-    ui.add_space(SPACE_M);
-    changed
+    (changed, row.response.rect)
 }
 
 /// The height `unsaved_bar` takes, to leave room for it under a page.

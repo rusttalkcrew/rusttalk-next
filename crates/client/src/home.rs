@@ -5642,22 +5642,21 @@ fn time(at: i64) -> String {
 
 /// How tall a voice channel's header is where it floats over the call.
 const FLOATING_HEADER: f32 = 44.0;
-/// The narrowest call the header floats over: its eight buttons take about 240
-/// points, and the channel's name needs some room too.
+/// The narrowest call the header floats over, with room for its buttons and the
+/// channel's name.
 const FLOATING_MIN_WIDTH: f32 = 360.0;
-/// The narrowest header that fits all eight buttons (with spacing, about 300
-/// points) beside a short name.
-const NARROW_HEADER: f32 = 320.0;
+/// The narrowest title row that fits the Chat, Files and Gallery tabs beside a name;
+/// narrower ones keep the two small buttons.
+const TABS_MIN_WIDTH: f32 = 420.0;
 
 /// A voice channel's header floating over its call, `fade` faded: a dark band along
-/// the call's top with the name, the files buttons and `controls`.
+/// the call's top with the name and `controls`.
 fn floating_header(
     ui: &mut Ui,
     home: &mut Home,
     call: Rect,
     fade: f32,
     title: &str,
-    channel: Id,
     controls: impl FnOnce(&mut Ui, &mut Home) -> bool,
 ) {
     let band = Rect::from_min_size(call.min, Vec2::new(call.width(), FLOATING_HEADER));
@@ -5676,8 +5675,6 @@ fn floating_header(
     let mut header = ui.new_child(builder.max_rect(inner).layout(layout));
     header.multiply_opacity(fade);
     controls(&mut header, home);
-    files_button(&mut header, channel);
-    gallery::button(&mut header, channel);
     header.with_layout(Layout::left_to_right(Align::Center), |ui| {
         ui.add(Label::new(ui::title(title)).truncate());
     });
@@ -5704,32 +5701,23 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
     };
     let mut join = false;
     let mut split = home.layout.call_split();
-    // A header too narrow for all eight buttons keeps the call's own in one menu,
-    // so none is cut off.
-    let narrow_header = ui.available_width() < NARROW_HEADER;
     // The header's buttons, right to left. True when Join voice was clicked.
     let controls = |ui: &mut Ui, home: &mut Home, split: &mut layout::Split| {
-        layout::members_button(ui, &mut home.layout);
-        ui.add_space(ui::SPACE_S);
+        // With the chat shown, the members button sits at the end of its tabs.
+        if occupied && split.chat_hidden {
+            layout::members_button(ui, &mut home.layout);
+            ui.add_space(ui::SPACE_S);
+        }
         if occupied {
-            layout::split_buttons(ui, split);
-            // The call's own buttons, here so the call gets its room.
-            if !split.stage_hidden {
-                ui.add_space(ui::SPACE_S);
-                let stage = &mut home.voice.stage;
-                let tools = if narrow_header {
-                    call::stage_tools_menu
-                } else {
-                    call::stage_tools
-                };
-                tools(
-                    ui,
-                    stage,
-                    &mut split.video_only,
-                    joined,
-                    layout::SPLIT_BUTTON,
-                );
+            let stage = &mut home.voice.stage;
+            if joined && !split.stage_hidden {
+                let tip = t!("call.full_screen");
+                let size = layout::SPLIT_BUTTON;
+                if ui::icon_button(ui, "⛶", tip, ui::Look::Ghost, size).clicked() {
+                    stage.whole = true;
+                }
             }
+            call::view_menu(ui, stage, split, joined);
             false
         } else {
             let online = home.servers[index].status == Status::Online;
@@ -5747,7 +5735,7 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
         .map_or(0.0, |call| call.width());
     let floating = occupied && !split.stage_hidden && !touch && call_width >= FLOATING_MIN_WIDTH;
     if !floating {
-        pane_title_with(ui, "room-title", &title, Some(channel), |ui| {
+        pane_title_with(ui, "room-title", &title, None, |ui| {
             join = controls(ui, home, &mut split);
         });
     }
@@ -5792,6 +5780,17 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
     }
     let mut members_dragging = false;
     if let Some(mut rect) = chat {
+        // Over the chat and the member list beside it, so Members is at the far right.
+        let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), ui::CONTROL_HEIGHT));
+        let builder = UiBuilder::new().scope_id(egui::Id::unique("call chat tabs"));
+        let mut bar_ui = ui.new_child(builder.max_rect(bar));
+        bar_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            layout::members_button(ui, &mut home.layout);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                channel_tabs(ui, channel);
+            });
+        });
+        rect.min.y = bar.bottom() + ui::SPACE_S;
         // The member list under the call, beside the chat (`members_under_call`).
         let list = (home.members_under_call() && home.layout.members_shown()).then(|| {
             let width = home.layout.members.min(rect.width() * 0.4);
@@ -5852,7 +5851,7 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
         };
         let mut split = home.layout.call_split();
         if floating {
-            floating_header(ui, home, rect, fade, &title, channel, |ui, home| {
+            floating_header(ui, home, rect, fade, &title, |ui, home| {
                 controls(ui, home, &mut split)
             });
         }
@@ -6034,6 +6033,14 @@ fn chat_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) {
         chat.loading = true;
     }
     let kind = home.servers[index].channel(&channel).map(ChannelKind::of);
+    // What the first tab is called in this channel's title.
+    let first = match kind {
+        Some(ChannelKind::Page) => t!("layout.tab_page"),
+        Some(ChannelKind::Forum) => t!("layout.tab_posts"),
+        _ => t!("layout.tab_chat"),
+    };
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(first_tab_id(channel), first));
     // Only while this channel draws; DMs and other screens never count as one.
     home.files.sensitive.nsfw_here = crate::sensitive::agreed_nsfw(home, index, &channel);
     if files_shown(ui.ctx(), channel) {
@@ -6067,6 +6074,42 @@ fn files_id(channel: Id) -> UiId {
 /// Whether a channel shows its shared files instead of its chat or page.
 fn files_shown(ctx: &egui::Context, channel: Id) -> bool {
     ctx.data(|d| d.get_temp(files_id(channel))).unwrap_or(false)
+}
+
+fn first_tab_id(channel: Id) -> UiId {
+    UiId::unique(("first-tab", channel))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PaneTab {
+    Chat,
+    Files,
+    Gallery,
+}
+
+/// The tabs that switch a channel between its chat, shared files and gallery.
+fn channel_tabs(ui: &mut Ui, channel: Id) {
+    let mut tab = if files_shown(ui.ctx(), channel) {
+        PaneTab::Files
+    } else if gallery::shown(ui.ctx(), channel) {
+        PaneTab::Gallery
+    } else {
+        PaneTab::Chat
+    };
+    let first = ui
+        .ctx()
+        .data(|d| d.get_temp::<&'static str>(first_tab_id(channel)))
+        .unwrap_or_else(|| t!("layout.tab_chat"));
+    let choices = [
+        (PaneTab::Chat, first),
+        (PaneTab::Files, t!("files.shared_title")),
+        (PaneTab::Gallery, t!("gallery.title")),
+    ];
+    if ui::tab_row(ui, &mut tab, &choices).0 {
+        gallery::set_shown(ui.ctx(), channel, tab == PaneTab::Gallery);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(files_id(channel), tab == PaneTab::Files));
+    }
 }
 
 /// Switch a channel between its chat (or page) and its shared files.
@@ -7447,10 +7490,17 @@ fn pane_title_with(
                 header_back(ui);
                 // Buttons first, so a long name is cut short instead of pushing them off.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let wide = ui.available_width() >= TABS_MIN_WIDTH;
                     controls(ui);
                     if let Some(channel) = files {
-                        files_button(ui, channel);
-                        gallery::button(ui, channel);
+                        if wide {
+                            ui.add_space(ui::SPACE_S);
+                            channel_tabs(ui, channel);
+                            ui.add_space(ui::SPACE_S);
+                        } else {
+                            files_button(ui, channel);
+                            gallery::button(ui, channel);
+                        }
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(Label::new(ui::title(title)).truncate());

@@ -1137,8 +1137,8 @@ fn a_short_call_over_the_chat_keeps_its_tiles() {
 }
 
 /// With the chat beside a narrow call and the member list open, the header is
-/// too narrow for all eight buttons: the call's own go in one menu, and every
-/// button stays inside the pane.
+/// narrow: the View menu, full screen, the tabs and Members all stay
+/// inside the pane.
 #[test]
 fn a_narrow_header_keeps_every_button_inside() {
     let data = tempfile::tempdir().unwrap();
@@ -1160,11 +1160,11 @@ fn a_narrow_header_keeps_every_button_inside() {
     let right = size.x - layout.members;
     for label in [
         t!("layout.hide_members"),
-        t!("layout.chat_below"),
-        t!("layout.hide_call"),
-        t!("call.more"),
-        t!("files.shared_show"),
-        t!("gallery.show"),
+        &format!("{} ⏷", t!("layout.view")),
+        t!("call.full_screen"),
+        t!("layout.tab_chat"),
+        t!("files.shared_title"),
+        t!("gallery.title"),
     ] {
         // The header's own: the voice panel has a More button too.
         let button = (h.query_all_by_label(label).map(|node| node.rect()))
@@ -1176,10 +1176,10 @@ fn a_narrow_header_keeps_every_button_inside() {
         );
     }
     capture(&mut h, size, true, "narrow-header");
-    (h.query_all_by_label(t!("call.more")))
-        .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
-        .unwrap()
-        .click();
+    h.get_by_label(&format!("{} ⏷", t!("layout.view"))).click();
+    h.run_steps(3);
+    h.get_by_label(t!("call.presentation_mode"));
+    h.key_press(egui::Key::Escape);
     h.run_steps(3);
     h.get_by_label(t!("call.full_screen")).click();
     h.run_steps(3);

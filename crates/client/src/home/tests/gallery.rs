@@ -154,7 +154,11 @@ impl Fixture {
     }
 
     fn open_gallery(&mut self) {
-        self.h.get_by_label(t!("gallery.show")).click();
+        // A tab in a wide title row, the small button in a narrow one or a DM.
+        match self.h.query_by_label(t!("gallery.title")) {
+            Some(tab) => tab.click(),
+            None => self.h.get_by_label(t!("gallery.show")).click(),
+        }
         self.h.run_steps(3);
     }
 
@@ -208,7 +212,7 @@ fn tile_labels(h: &egui_kittest::Harness<'_, Home>) -> Vec<String> {
 fn gallery_button_shows_pictures_and_videos_and_pages_older_history() {
     for dark in [true, false] {
         let mut f = fixture(dark, Vec2::new(1100.0, 700.0), false);
-        assert!(f.h.query_by_label(t!("gallery.hide")).is_none());
+        assert!(!crate::home::gallery::shown(&f.h.ctx, PROJECTS));
         f.open_gallery();
         assert!(crate::home::gallery::shown(&f.h.ctx, PROJECTS));
         let rest = f.load_thumbnails();
@@ -255,7 +259,7 @@ fn gallery_button_shows_pictures_and_videos_and_pages_older_history() {
         let rest = f.load_thumbnails();
         assert!(!rest.iter().any(|c| matches!(c, Command::Older(..))));
         // Hiding it brings the chat back.
-        f.h.get_by_label(t!("gallery.hide")).click();
+        f.h.get_by_label(t!("layout.tab_chat")).click();
         f.h.run_steps(3);
         assert!(!crate::home::gallery::shown(&f.h.ctx, PROJECTS));
     }
