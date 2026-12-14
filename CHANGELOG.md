@@ -11,6 +11,8 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Settings → Appearance → "Compact messages" puts the time, a small avatar and the name on one line with each message, so more of the chat fits on the screen.
+
 ## v0.16.0 - 2026-12-11
 
 - Linux has .deb, .rpm and Arch packages next to the AppImage, for x64 and ARM64. A package install updates itself through your package manager after asking for your password.
