@@ -65,7 +65,7 @@ impl Action {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::ToggleMute => t!("hotkeys.toggle_mute"),
             Self::ToggleDeafen => t!("hotkeys.toggle_deafen"),
@@ -75,7 +75,7 @@ impl Action {
         }
     }
 
-    fn help(self) -> &'static str {
+    pub(crate) fn help(self) -> &'static str {
         match self {
             Self::ToggleMute | Self::ToggleDeafen => "",
             Self::PushToTalk => t!("hotkeys.push_to_talk_help"),

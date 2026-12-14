@@ -11,6 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Ctrl+K finds every setting by its name or what it does (try "compact" or "smaller"). Pick one and Settings opens at that option, lit up for a moment.
 - Settings → Appearance → "Server list" puts your servers on the left, in a bar along the top or on the right edge of the window, and "Slim server list" makes their icons smaller. Folders, unread marks and dragging work everywhere, and the top bar scrolls sideways when your servers don't fit.
 - Settings → Appearance → "Server tree" shows your servers and their channels in one list that opens like folders, instead of icons beside the channel list. Open as many servers as you like and jump to any channel in one click.
 - Settings → Appearance → "Compact messages" puts the time, a small avatar and the name on one line with each message, so more of the chat fits on the screen.

@@ -4,7 +4,8 @@
 
 use eframe::egui::{
     self, Align, Color32, CursorIcon, FontId, Frame, Id, Label, Layout, Margin, Rect, Response,
-    RichText, Sense, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role,
+    RichText, Sense, Shape, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role,
+    layers::ShapeIdx,
 };
 
 use super::{
@@ -37,6 +38,99 @@ pub struct Sections {
     pub tops: Vec<f32>,
     /// The section to scroll to while drawing.
     pub jump: Option<usize>,
+}
+
+/// How long a found setting stays lit (#856).
+const FOUND_SECONDS: f64 = 2.0;
+/// How long a setting is looked for before giving up, as when it isn't on the page.
+const FIND_SECONDS: f64 = 2.0;
+
+/// A setting asked for by `show_setting`.
+#[derive(Clone)]
+struct Wanted {
+    label: String,
+    asked: f64,
+    /// When its row was first drawn.
+    seen: Option<f64>,
+}
+
+fn wanted_id() -> Id {
+    Id::unique("rusttalk wanted setting")
+}
+
+/// Scroll to the setting called `label` (a `setting_row` or a `page_section`) when it
+/// is drawn next, and light it up for a moment: what the quick switcher picked (#856).
+pub fn show_setting(ctx: &egui::Context, label: &str) {
+    let now = ctx.input(|input| input.time);
+    let wanted = Wanted {
+        label: label.to_owned(),
+        asked: now,
+        seen: None,
+    };
+    ctx.data_mut(|data| data.insert_temp(wanted_id(), wanted));
+    ctx.request_repaint();
+}
+
+/// Where a setting was drawn, behind `background`: scrolls there and lights it up when it
+/// is the one asked for.
+fn spot(ui: &Ui, label: &str, help: &str, rect: Rect, background: ShapeIdx) {
+    #[cfg(test)]
+    ui.data_mut(|data| {
+        let seen = data.get_temp_mut_or_default::<Vec<(String, String)>>(drawn_id());
+        seen.push((label.to_owned(), help.to_owned()));
+    });
+    #[cfg(not(test))]
+    let _ = help;
+    let Some(mut wanted) = ui.data(|data| data.get_temp::<Wanted>(wanted_id())) else {
+        return;
+    };
+    let now = ui.input(|input| input.time);
+    let forget = |ui: &Ui| ui.data_mut(|data| data.remove::<Wanted>(wanted_id()));
+    if wanted.label != label {
+        if wanted.seen.is_none() && now - wanted.asked > FIND_SECONDS {
+            forget(ui);
+        }
+        return;
+    }
+    let seen = *wanted.seen.get_or_insert(now);
+    let age = now - seen;
+    if age >= FOUND_SECONDS {
+        forget(ui);
+        return;
+    }
+    // A little while, not once: the page may still settle its row sizes.
+    if age < 0.3 {
+        ui.scroll_to_rect(rect.expand(SPACE_L), Some(Align::Center));
+    }
+    let fade = 1.0 - (age / FOUND_SECONDS) as f32;
+    let fade = fade * fade;
+    let accent = accent(ui).base;
+    let rect = rect.expand(SPACE_XS);
+    let light = Shape::Vec(vec![
+        Shape::rect_filled(rect, RADIUS, accent.gamma_multiply(0.16 * fade)),
+        Shape::rect_stroke(
+            rect,
+            RADIUS,
+            Stroke::new(2.0, accent.gamma_multiply(fade)),
+            egui::StrokeKind::Inside,
+        ),
+    ]);
+    ui.painter().set(background, light);
+    ui.data_mut(|data| data.insert_temp(wanted_id(), wanted));
+    ui.ctx().request_repaint();
+}
+
+#[cfg(test)]
+fn drawn_id() -> Id {
+    Id::unique("rusttalk drawn settings")
+}
+
+/// The settings (label, help) drawn since the last call, for tests that check every
+/// setting can be found.
+#[cfg(test)]
+pub fn drawn_settings(ctx: &egui::Context) -> Vec<(String, String)> {
+    ctx.data_mut(|data| data.remove_temp(drawn_id()))
+        .unwrap_or_default()
 }
 
 fn sections_id() -> Id {
@@ -84,7 +178,9 @@ pub fn page_section(ui: &mut Ui, title: &str) -> Response {
         .family(bold_family())
         .size(TEXT_SECTION)
         .color(colors(ui).strong);
+    let background = ui.painter().add(Shape::Noop);
     let response = ui.add(Label::new(text).selectable(false));
+    spot(ui, title, "", response.rect, background);
     ui.add_space(SPACE_S);
     if let Some(s) = &mut sections {
         if s.jump == Some(s.titles.len()) {
@@ -131,9 +227,14 @@ pub fn tagged_row<R>(
     let id = ui.scope_id().with(("setting row", label));
     let (control_size, text_height): (Vec2, f32) =
         ui.data(|data| data.get_temp(id)).unwrap_or_default();
+    let background = ui.painter().add(Shape::Noop);
     // Also when the control would leave the text less than its share.
     if width < STACK_WIDTH || control_size.x + SPACE_L > width * 0.6 {
-        return stacked_row(ui, id, label, tag, help, control);
+        let top = ui.cursor().min;
+        let inner = stacked_row(ui, id, label, tag, help, control);
+        let rect = Rect::from_min_max(top, egui::pos2(top.x + width, ui.cursor().min.y));
+        spot(ui, label, help, rect, background);
+        return inner;
     }
     let height = control_size.y.max(text_height).max(CONTROL_HEIGHT);
     let min = ui.cursor().min + Vec2::new(0.0, ROW_PAD);
@@ -185,13 +286,12 @@ pub fn tagged_row<R>(
         ui.ctx().request_discard("settings row size");
     }
     let height = new_control.y.max(new_text).max(CONTROL_HEIGHT);
-    ui.allocate_rect(
-        Rect::from_min_size(
-            min - Vec2::new(0.0, ROW_PAD),
-            Vec2::new(width, height + 2.0 * ROW_PAD),
-        ),
-        Sense::hover(),
+    let row = Rect::from_min_size(
+        min - Vec2::new(0.0, ROW_PAD),
+        Vec2::new(width, height + 2.0 * ROW_PAD),
     );
+    ui.allocate_rect(row, Sense::hover());
+    spot(ui, label, help, row, background);
     inner
 }
 

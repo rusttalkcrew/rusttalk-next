@@ -7,8 +7,11 @@ use chacha20poly1305::{
 use ed25519_dalek::{Signature, Signer};
 use hkdf::hmac::{Hmac, Mac};
 use hpke::{
-    Deserializable, Kem, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
-    kem::X25519HkdfSha256, single_shot_open, single_shot_seal_with_rng,
+    Deserializable, Kem, OpModeR, OpModeS, Serializable,
+    aead::ChaCha20Poly1305,
+    kdf::HkdfSha256,
+    kem::{X25519HkdfSha256, XWing},
+    single_shot_open, single_shot_seal_with_rng,
 };
 use rand::{SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -18,7 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     auth::{decode, encode},
-    identity::{DeviceCertificate, DeviceIdentity, IdentityError, random_bytes},
+    identity::{DeviceCertificate, DeviceIdentity, IdentityError, PqCertificate, random_bytes},
 };
 
 type Dh = X25519HkdfSha256;
@@ -31,6 +34,14 @@ const HEADER: usize = 8 + NONCE;
 /// The largest avatar, server icon or server emoji that still seals within `IMAGE_CIPHERTEXT`.
 pub const IMAGE_PLAINTEXT: usize = IMAGE_CIPHERTEXT - HEADER - TAG;
 pub const INVITE_BYTES: usize = NONCE + 8 + 32 + TAG;
+/// A classic envelope: X25519 enc, the sealed 32-byte key, and the sender's signature.
+pub const CLASSIC_ENVELOPE_LEN: usize = 32 + 32 + TAG + 64;
+/// A hybrid envelope's first byte. Classic envelopes have no version byte.
+const HYBRID: u8 = 0x02;
+const XWING_ENC: usize = 1120;
+/// A hybrid envelope: version, X-Wing enc, the sealed 32-byte key, and the sender's
+/// signature. Not used yet (#797).
+pub const HYBRID_ENVELOPE_LEN: usize = 1 + XWING_ENC + 32 + TAG + 64;
 
 #[derive(Debug, Error)]
 pub enum KeyError {
@@ -343,8 +354,17 @@ impl EnvelopeContext {
     }
 
     fn info(&self, recipient: &[u8; 32]) -> Vec<u8> {
+        self.info_in(b"rusttalk-envelope-v1", recipient)
+    }
+
+    /// The same fields as `info`, under the hybrid envelope's own domain.
+    fn hybrid_info(&self, recipient: &[u8; 32]) -> Vec<u8> {
+        self.info_in(b"rusttalk-envelope-v2", recipient)
+    }
+
+    fn info_in(&self, domain: &[u8], recipient: &[u8; 32]) -> Vec<u8> {
         [
-            b"rusttalk-envelope-v1".as_slice(),
+            domain,
             &self.server_id,
             &[self.scope.kind as u8],
             &self.scope.id,
@@ -384,17 +404,55 @@ impl EnvelopeContext {
         Ok(bytes)
     }
 
+    /// Like `wrap`, but hybrid post-quantum: HPKE with X-Wing (ML-KEM-768 + X25519) to the
+    /// recipient's v3 certificate, so the key stays safe if either half holds. The format is
+    /// `0x02 || enc (1,120) || ciphertext (48) || signature (64)`; the signature covers
+    /// `hybrid_info || commitment || 0x02 || enc || ciphertext`. Not used yet (#797).
+    pub fn wrap_hybrid(
+        &self,
+        key: &Key,
+        recipient: &PqCertificate,
+        sender: &DeviceIdentity,
+    ) -> Result<Vec<u8>, KeyError> {
+        if self.epoch <= 0 {
+            return Err(KeyError::Encoding);
+        }
+        let info = self.hybrid_info(recipient.certificate.signing_key().as_bytes());
+        let mut rng = StdRng::from_seed(*random_key()?);
+        let (enc, ciphertext) = single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, XWing>(
+            &OpModeS::Base,
+            recipient.xwing_key(),
+            &info,
+            key.as_ref(),
+            &[],
+            &mut rng,
+        )
+        .map_err(|_| KeyError::Authentication)?;
+        let mut bytes = [&[HYBRID], enc.to_bytes().as_slice(), &ciphertext].concat();
+        let signature = sender
+            .signing_key
+            .sign(&[info.as_slice(), &self.commitment, &bytes].concat());
+        bytes.extend_from_slice(&signature.to_bytes());
+        Ok(bytes)
+    }
+
+    /// Check the sender's signature on a classic or hybrid envelope, told apart by length
+    /// and the hybrid version byte.
     pub fn verify(
         &self,
         recipient: &[u8; 32],
         sender: &DeviceCertificate,
         bytes: &[u8],
     ) -> Result<(), KeyError> {
-        if self.epoch <= 0 || bytes.len() != 32 + 32 + TAG + 64 {
+        if self.epoch <= 0 {
             return Err(KeyError::Encoding);
         }
+        let info = match (bytes.len(), bytes.first()) {
+            (CLASSIC_ENVELOPE_LEN, _) => self.info(recipient),
+            (HYBRID_ENVELOPE_LEN, Some(&HYBRID)) => self.hybrid_info(recipient),
+            _ => return Err(KeyError::Encoding),
+        };
         let (sealed, signature) = bytes.split_last_chunk().ok_or(KeyError::Encoding)?;
-        let info = self.info(recipient);
         sender
             .signing_key()
             .verify_strict(
@@ -427,31 +485,48 @@ impl EnvelopeContext {
     ) -> Result<Key, KeyError> {
         let device = recipient.certificate.signing_key().as_bytes();
         self.verify(device, sender, bytes)?;
-        let info = self.info(device);
+        if bytes.len() == HYBRID_ENVELOPE_LEN {
+            let (enc, ciphertext) = bytes[1..HYBRID_ENVELOPE_LEN - 64].split_at(XWING_ENC);
+            return open_sealed::<XWing>(
+                &recipient.xwing_secret(),
+                enc,
+                &self.hybrid_info(device),
+                ciphertext,
+            );
+        }
         let secret = <Dh as Kem>::PrivateKey::from_bytes(recipient.agreement_key.as_bytes())
             .map_err(|_| KeyError::Encoding)?;
-        let enc =
-            <Dh as Kem>::EncappedKey::from_bytes(&bytes[..32]).map_err(|_| KeyError::Encoding)?;
-        let key = Zeroizing::new(
-            single_shot_open::<ChaCha20Poly1305, HkdfSha256, Dh>(
-                &OpModeR::Base,
-                &secret,
-                &enc,
-                &info,
-                &bytes[32..80],
-                &[],
-            )
-            .map_err(|_| KeyError::Authentication)?,
-        );
-        Ok(Key::new(
-            key.as_slice().try_into().map_err(|_| KeyError::Encoding)?,
-        ))
+        open_sealed::<Dh>(&secret, &bytes[..32], &self.info(device), &bytes[32..80])
     }
 
     /// Whether this envelope's commitment is the plain (non-DM) one for `key`.
     pub fn commits(&self, key: &Key) -> bool {
         self.key_mac(key).verify_slice(&self.commitment).is_ok()
     }
+}
+
+/// Open one HPKE base-mode seal of a 32-byte key with empty AAD.
+fn open_sealed<K: Kem>(
+    secret: &K::PrivateKey,
+    enc: &[u8],
+    info: &[u8],
+    ciphertext: &[u8],
+) -> Result<Key, KeyError> {
+    let enc = K::EncappedKey::from_bytes(enc).map_err(|_| KeyError::Encoding)?;
+    let key = Zeroizing::new(
+        single_shot_open::<ChaCha20Poly1305, HkdfSha256, K>(
+            &OpModeR::Base,
+            secret,
+            &enc,
+            info,
+            ciphertext,
+            &[],
+        )
+        .map_err(|_| KeyError::Authentication)?,
+    );
+    Ok(Key::new(
+        key.as_slice().try_into().map_err(|_| KeyError::Encoding)?,
+    ))
 }
 
 /// The two people of a DM in a fixed order, as DM commitments name them.
