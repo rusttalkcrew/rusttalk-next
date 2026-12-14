@@ -1354,6 +1354,14 @@ fn appearance_page(ui: &mut Ui, home: &mut Home) {
             }
         }
     });
+    ui::page_section(ui, t!("settings.layout"));
+    let compact_messages = settings.compact_messages;
+    ui::toggle_row(
+        ui,
+        &mut settings.compact_messages,
+        t!("settings.compact_messages"),
+        t!("settings.compact_messages_help"),
+    );
     ui::page_section(ui, t!("settings.motion"));
     ui::setting_row(
         ui,
@@ -1389,6 +1397,7 @@ fn appearance_page(ui: &mut Ui, home: &mut Home) {
         || settings.clock != clock
         || settings.emoji_on_hover != emoji_on_hover
         || settings.show_you != show_you
+        || settings.compact_messages != compact_messages
     {
         crate::i18n::set(&settings.language);
         crate::i18n::set_clock(&settings.clock);

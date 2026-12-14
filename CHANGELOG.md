@@ -11,6 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Settings → Appearance → "Compact messages" puts the time, a small avatar and the name on one line with each message, so more of the chat fits on the screen.
 - Servers can now store each device's post-quantum key and accept post-quantum key wraps, ready for apps that use them. Nothing changes for current apps.
 
 ## v0.16.0 - 2026-12-11

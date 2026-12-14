@@ -85,6 +85,8 @@ const SERVER_HEADER: f32 = 44.0;
 const MESSAGE_AVATAR: f32 = 38.0;
 /// The replied-to person's picture on a reply line.
 const REPLY_AVATAR: f32 = 16.0;
+/// A compact message's avatar, in its first line (#852).
+const COMPACT_AVATAR: f32 = 20.0;
 /// How long a message jumped to from a reply stays highlighted, fading out.
 const REPLY_FLASH_SECS: f64 = 1.5;
 /// Older pages (of `net::PAGE` messages) to look through for a replied-to message.
@@ -6280,6 +6282,7 @@ fn handle_live_file(
 
 /// Shows a chat. In a DM, also returns what the person picked on the friend card.
 fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<friends::Card> {
+    let compact = home.voice.audio.snapshot().compact_messages;
     let (title, dm, in_voice, icon) = match at {
         At::Channel(index, channel) => {
             let server = &home.servers[index];
@@ -6756,6 +6759,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
                 &embeds,
                 message_channel,
                 profile,
+                compact,
                 |ui| {
                     let mut shown = Vec::new();
                     if let Some(server) = held_on.map(|i| &servers[i]) {
@@ -6794,7 +6798,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
             }
             let start = after != Some((out.person, false));
             after = Some((out.person, false));
-            if let Some(retry) = outgoing(ui, chat, out, start, dir, key, writable) {
+            if let Some(retry) = outgoing(ui, chat, out, start, dir, key, writable, compact) {
                 resend = Some((out.draft.id, retry));
             }
         }
@@ -7952,6 +7956,58 @@ fn blocked_line(ui: &mut Ui) -> bool {
     shown.inner
 }
 
+/// A compact message's start (#852): its time, a small avatar and the name, each in a
+/// column of its own so the messages line up. The avatar and name open the profile
+/// when `clickable`; returns them then.
+fn compact_lead(
+    ui: &mut Ui,
+    dir: &Directory,
+    msg: &Msg,
+    name: &str,
+    clickable: bool,
+) -> Option<Response> {
+    let line = ui
+        .text_style_height(&egui::TextStyle::Body)
+        .max(COMPACT_AVATAR);
+    let column = |ui: &mut Ui, width: f32, add: &mut dyn FnMut(&mut Ui) -> Response| {
+        let layout = Layout::left_to_right(Align::Center);
+        (ui.allocate_ui_with_layout(Vec2::new(width, line), layout, |ui| {
+            ui.set_width(width);
+            ui.set_min_height(line);
+            add(ui)
+        }))
+        .inner
+    };
+    // Only the clock: day lines say which day. The widest time sets the column.
+    let local = |at: i64| DateTime::from_timestamp(at, 0).map(|at| at.with_timezone(&Local));
+    let clock = local(msg.at).map_or_else(String::new, |at| crate::i18n::clock_time(at.time()));
+    let widest = (chrono::NaiveTime::from_hms_opt(22, 22, 0))
+        .map_or_else(String::new, crate::i18n::clock_time);
+    let font = FontId::proportional(ui::TEXT_CAPTION);
+    let width = ui
+        .painter()
+        .layout_no_wrap(widest, font, Color32::WHITE)
+        .size()
+        .x;
+    let mut full = time(msg.at);
+    if msg.backfilled {
+        full = format!("{full} · {}", t!("home.restored"));
+    }
+    column(ui, width, &mut |ui| {
+        ui.label(ui::caption(&clock)).on_hover_text(&full)
+    });
+    let avatar = column(ui, COMPACT_AVATAR, &mut |ui| {
+        face(ui, dir, &msg.person, name, COMPACT_AVATAR, false)
+    });
+    let width = (ui.available_width() * 0.15).clamp(60.0, 120.0);
+    let label = column(ui, width, &mut |ui| match clickable {
+        true => person::profile_name(ui, name),
+        false => ui.add(quiet(ui::bold(name))),
+    });
+    clickable
+        .then(|| person::profile_trigger(ui, avatar.interact(Sense::click()), name).union(label))
+}
+
 fn message_time(ui: &mut Ui, msg: &Msg) {
     ui.label(ui::caption(time(msg.at)));
     if msg.backfilled {
@@ -7961,6 +8017,7 @@ fn message_time(ui: &mut Ui, msg: &Msg) {
 
 /// One of my messages on its way: dimmed while sending; when that failed, said so
 /// with Try again and Delete. Returns `true` to send it again, `false` to delete it.
+#[allow(clippy::too_many_arguments)]
 fn outgoing(
     ui: &mut Ui,
     chat: &Chat,
@@ -7969,25 +8026,30 @@ fn outgoing(
     dir: &Directory,
     channel: Id,
     online: bool,
+    compact: bool,
 ) -> Option<bool> {
     let msg = out.msg();
     let name = member_name(dir, &msg.person);
     let mut action = None;
-    if start {
+    if start && !compact {
         ui.add_space(10.0);
     }
     ui.push_id(("outgoing", msg.id), |ui| {
         ui.horizontal_top(|ui| {
-            if start {
+            if compact {
+                compact_lead(ui, dir, &msg, &name, false);
+            } else if start {
                 face(ui, dir, &msg.person, &name, MESSAGE_AVATAR, false);
             } else {
                 ui.add_space(MESSAGE_AVATAR + ui.spacing().item_spacing.x);
             }
-            ui.add_space(ui::SPACE_XS);
+            if !compact {
+                ui.add_space(ui::SPACE_XS);
+            }
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = ui::SPACE_XS;
-                if start {
+                if start && !compact {
                     ui::text_row(ui, false, |ui| ui.label(ui::bold(&name)));
                 }
                 ui.scope(|ui| {
@@ -8046,6 +8108,7 @@ fn message(
     embeds: &Embeds,
     channel: Id,
     profile: Option<(usize, person::Person<'_>)>,
+    compact: bool,
     attachments: impl FnOnce(&mut Ui) -> Vec<files::Shown>,
 ) -> Option<Pick> {
     let names = |person: &Id| member_name(dir, person);
@@ -8123,7 +8186,7 @@ fn message(
     let background = ui.painter().add(Shape::Noop);
     let name = names(&msg.person);
     let mut invite = None;
-    if start {
+    if start && !compact {
         ui.add_space(10.0);
     }
     // The row senses clicks behind its contents, for the right-click menu. Not a Tab
@@ -8150,7 +8213,9 @@ fn message(
                 invite = Some(Pick::JumpToReply(reply, msg.quoted_author));
             }
             ui.horizontal_top(|ui| {
-                if start {
+                if compact {
+                    trigger = compact_lead(ui, dir, msg, &name, profile.is_some());
+                } else if start {
                     let avatar = face(ui, dir, &msg.person, &name, MESSAGE_AVATAR, false);
                     if profile.is_some() {
                         let button = avatar.interact(Sense::click());
@@ -8159,10 +8224,12 @@ fn message(
                 } else {
                     ui.add_space(MESSAGE_AVATAR + ui.spacing().item_spacing.x);
                 }
-                ui.add_space(ui::SPACE_XS);
+                if !compact {
+                    ui.add_space(ui::SPACE_XS);
+                }
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
-                    if start || msg.backfilled {
+                    if !compact && (start || msg.backfilled) {
                         // At the avatar's top edge, the text right below.
                         ui::text_row(ui, false, |ui| {
                             if start {

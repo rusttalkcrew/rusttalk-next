@@ -141,3 +141,66 @@ fn message_spacing_screenshots() {
         }
     }
 }
+
+/// The same chat with "Compact messages" on (#852).
+fn compact(dark: bool, size: Vec2) -> egui_kittest::Harness<'static, Option<Home>> {
+    let mut h = harness(dark, size);
+    let home = h.state_mut().as_mut().unwrap();
+    let mut settings = home.voice.audio.settings();
+    settings.compact_messages = true;
+    home.voice.audio.set_settings(settings);
+    h.run_steps(4);
+    h
+}
+
+#[test]
+fn compact_messages_put_time_avatar_name_and_text_on_one_line() {
+    for size in [Vec2::new(390., 844.), Vec2::new(1100., 700.)] {
+        let h = compact(true, size);
+        for (name, line) in [("Ann", PLAIN), ("Me", MENTIONS_TAIL), ("Ann", REPLY)] {
+            let text = (h.query_all_by_label_contains(line))
+                .map(|node| node.rect())
+                .next()
+                .unwrap();
+            // Every message names its sender, on the text's first line, before it.
+            let label = (h.query_all_by_label(name))
+                .map(|node| node.rect())
+                .filter(|rect| (rect.width() - COMPACT_AVATAR).abs() > 0.5)
+                .find(|rect| (rect.center().y - (text.top() + 10.0)).abs() < 6.0)
+                .unwrap_or_else(|| panic!("{name}: no name beside {text:?}"));
+            assert!(label.right() <= text.left(), "{name}: {label:?} {text:?}");
+        }
+        // Names sit in one column, so the texts line up.
+        let starts: Vec<f32> = [PLAIN, MENTIONS_TAIL, REPLY]
+            .iter()
+            .map(|line| {
+                let node = h.query_all_by_label_contains(line).next().unwrap();
+                node.rect().left()
+            })
+            .collect();
+        for start in &starts {
+            assert!((start - starts[0]).abs() < 30.0, "{starts:?}");
+        }
+    }
+}
+
+#[test]
+fn compact_message_screenshots() {
+    let Ok(dir) = std::env::var("RUSTTALK_SPACING_SCREENSHOTS") else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (tag, size) in [
+            ("desktop-1100x700", Vec2::new(1100.0, 700.0)),
+            ("phone-390x844", Vec2::new(390.0, 844.0)),
+        ] {
+            let mut h = compact(dark, size);
+            h.run_steps(2);
+            h.render()
+                .unwrap()
+                .save(format!("{dir}/compact-{tag}-{theme}.png"))
+                .unwrap();
+        }
+    }
+}
