@@ -1392,14 +1392,12 @@ async fn classic_and_hybrid_envelopes_open_for_the_space_channels_and_dms() -> R
     assert_eq!(bytes.len(), keys::HYBRID_ENVELOPE_LEN);
     bytes[1130] ^= 1;
     tampered.envelope = encode(&bytes);
-    // The server drops what this device rejects.
-    let kept = envelopes.clone();
     envelopes.push(tampered);
 
     api.devices(&[&me, &sibling, &peer]);
     api.set("POST /v1/keys/reject", vec![(200, "{}".into())]);
     let scopes = [(space(), 3), (text, 2), (dm, 2)];
-    api.keys(&[state(&scopes, envelopes), state(&scopes, kept)]);
+    api.keys(&[state(&scopes, envelopes)]);
     let pins = HashMap::from([(
         dm.id,
         DmPin::With {
@@ -1418,5 +1416,55 @@ async fn classic_and_hybrid_envelopes_open_for_the_space_channels_and_dms() -> R
     }
     assert!(client.key(space(), 3).is_none());
     assert_eq!(api.asked("POST /v1/keys/reject"), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_keeps_listing_bad_envelopes_cannot_stall_the_sync() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    let (words, me) = DeviceIdentity::create("reader")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let key = keys::random_key()?;
+    let good = (space(), 1);
+    let valid = wrap_hybrid(SERVER, good, &key, plain(SERVER, good, &key), &me, &sibling)?;
+    // A hybrid envelope for epoch 2 with one ciphertext byte changed, under a fresh key.
+    let bad = || -> Result<WrappedKey> {
+        let key = keys::random_key()?;
+        let slot = (space(), 2);
+        let mut wrapped =
+            wrap_hybrid(SERVER, slot, &key, plain(SERVER, slot, &key), &me, &sibling)?;
+        let mut bytes = crate::auth::decode_bytes(&wrapped.envelope)?;
+        bytes[1130] ^= 1;
+        wrapped.envelope = encode(&bytes);
+        Ok(wrapped)
+    };
+    api.devices(&[&me, &sibling]);
+    api.set("POST /v1/keys/reject", vec![(200, "{}".into())]);
+    let scopes = [(space(), 2)];
+
+    // The same bad envelope on every fetch: rejected once, then treated as gone.
+    api.keys(&[state(&scopes, vec![valid.clone(), bad()?])]);
+    let client = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    assert!(client.key(space(), 1) == Some(&key));
+    assert!(client.key(space(), 2).is_none());
+    assert_eq!(api.asked("POST /v1/keys/reject"), 1);
+    assert_eq!(api.asked("GET /v1/keys"), 2);
+
+    // A new bad envelope on every fetch: the sync fetches again at most three times.
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    api.devices(&[&me, &sibling]);
+    api.set("POST /v1/keys/reject", vec![(200, "{}".into())]);
+    let states: Vec<_> = (0..20)
+        .map(|_| Ok(state(&scopes, vec![valid.clone(), bad()?])))
+        .collect::<Result<_>>()?;
+    api.keys(&states);
+    let client = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    assert!(client.key(space(), 1) == Some(&key));
+    assert!(client.key(space(), 2).is_none());
+    assert_eq!(api.asked("POST /v1/keys/reject"), 4);
+    assert_eq!(api.asked("GET /v1/keys"), 4);
     Ok(())
 }

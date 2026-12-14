@@ -1822,6 +1822,8 @@ async fn session<'a>(
         }
         Err(error) => {
             tracing::warn!(error = %format_args!("{error:#}"), "reading server version failed");
+            // Only a server-info that says so gets the tail.
+            api.hybrid_wraps = false;
             None
         }
     };
