@@ -1806,6 +1806,8 @@ async fn session<'a>(
         Ok(info) => {
             dm_backfill = info.dm_backfill;
             max_files = info.max_files();
+            // Sign-in sends this device's PQ tail only where the server stores it.
+            api.hybrid_wraps = info.hybrid_wraps;
             Some(info.protocol)
         }
         Err(error) if pin_changed(&error) => return Err(stop_or_retry(error)),
@@ -1815,6 +1817,7 @@ async fn session<'a>(
                 .and_then(reqwest::Error::status)
                 == Some(StatusCode::NOT_FOUND) =>
         {
+            api.hybrid_wraps = false;
             Some(None)
         }
         Err(error) => {

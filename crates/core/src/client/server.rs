@@ -10,13 +10,13 @@ use std::{
 use crate::{
     auth::{
         Challenge, Fingerprint, InviteCode, KnownServer, ServerInfo, Session, SignIn, check_pin,
-        decode,
+        decode, encode,
     },
-    identity::{DeviceIdentity, fingerprint},
+    identity::{DeviceIdentity, PUBLIC_CERT_LEN, fingerprint},
     pinned_tls,
 };
 use anyhow::{Context, Result, ensure};
-use reqwest::{Client, RequestBuilder, Response};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use url::Url;
 
 type RevokedDevice = (crate::identity::PersonId, [u8; 32]);
@@ -59,6 +59,8 @@ struct Spare {
 pub struct Server {
     /// Protocol advertised by this origin, used to choose the outgoing message format.
     pub protocol: u32,
+    /// The server advertises `hybrid_wraps`, so sign-in sends this device's PQ tail.
+    pub hybrid_wraps: bool,
     pub(super) revocations: Option<super::revocations::Revocations>,
     known_revocations: Arc<Mutex<HashSet<RevokedDevice>>>,
     spare: Arc<Mutex<Spare>>,
@@ -80,6 +82,7 @@ impl Server {
         crate::pinned_tls::install_crypto_provider();
         Self {
             protocol,
+            hybrid_wraps: false,
             revocations: Some(super::revocations::Revocations::in_profile(profile)),
             known_revocations: Default::default(),
             spare: Default::default(),
@@ -122,16 +125,16 @@ impl Server {
             challenge: Some((challenge, fetched)),
             info: None,
         };
-        let protocol = match info {
+        let (protocol, hybrid_wraps) = match info {
             Ok(info) => {
-                let protocol = info.protocol.unwrap_or(1);
+                let read = (info.protocol.unwrap_or(1), info.hybrid_wraps);
                 spare.info = Some((info, fetched));
-                protocol
+                read
             }
             Err(error) if pinned_tls::is_pin_mismatch(error.as_ref()) => return Err(error),
             Err(_) => {
                 tracing::warn!("server protocol unavailable, using protocol 1");
-                1
+                (1, false)
             }
         };
         Ok(Self {
@@ -141,6 +144,7 @@ impl Server {
             spare: Arc::new(Mutex::new(spare)),
             revocations: Some(super::revocations::Revocations::in_profile(data)),
             protocol,
+            hybrid_wraps,
         })
     }
 
@@ -164,6 +168,7 @@ impl Server {
                 info: None,
             })),
             protocol: 1,
+            hybrid_wraps: false,
         })
     }
 
@@ -240,13 +245,46 @@ impl Server {
         invite: Option<&InviteCode>,
         path: &str,
     ) -> Result<Response> {
+        // The PQ tail is rebuilt from the device seed each time, so nothing new is stored.
+        let pq = (self.hybrid_wraps)
+            .then(|| identity.pq_certificate().ok())
+            .flatten()
+            .map(|v3| encode(&v3[PUBLIC_CERT_LEN..]));
+        let sent_pq = pq.is_some();
+        let reply = self.send_proof(identity, invite, path, pq).await?;
+        if !sent_pq
+            || !matches!(
+                reply.status(),
+                StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+            )
+        {
+            return Ok(reply);
+        }
+        // `invalid_pq` or `device_pq_changed` should never happen, as the tail is derived,
+        // but must not lock the person out: try once more, without the tail. Any other
+        // 400 or 409 simply comes back again.
+        let retry = self.send_proof(identity, invite, path, None).await?;
+        if retry.status().is_success() {
+            tracing::warn!(status = %reply.status(), "server refused this device's PQ key; signed in without it");
+        }
+        Ok(retry)
+    }
+
+    async fn send_proof(
+        &self,
+        identity: &DeviceIdentity,
+        invite: Option<&InviteCode>,
+        path: &str,
+        pq: Option<String>,
+    ) -> Result<Response> {
         let challenge = match self.spare_challenge() {
             Some(challenge) => challenge,
             None => challenge(&self.http, &self.server.address)
                 .await?
                 .verify(&self.server.server_id)?,
         };
-        let request = SignIn::signed(identity, &challenge, &self.server.server_id, invite)?;
+        let mut request = SignIn::signed(identity, &challenge, &self.server.server_id, invite)?;
+        request.pq = pq;
         self.request(reqwest::Method::POST, path)
             .json(&request)
             .send()
@@ -477,6 +515,149 @@ mod tests {
         // The retry has to ask the server for a new challenge, which fails here.
         let retry = server.sign_in(&identity, None).await.unwrap_err();
         assert!(format!("{retry:#}").contains("request server proof"));
+    }
+
+    /// A plain-HTTP stand-in that hands out signed challenges and answers each sign-in with
+    /// the next of `replies` (the last repeats). Returns the server and the sign-in bodies.
+    async fn sign_in_stand_in(
+        hybrid_wraps: bool,
+        replies: Vec<(u16, &'static str)>,
+    ) -> (Server, Arc<Mutex<Vec<serde_json::Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut server = Server::for_test(3, Path::new("unused"));
+        server.server.address = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        server.server.server_id = key.verifying_key().to_bytes();
+        server.hybrid_wraps = hybrid_wraps;
+        let bodies = Arc::<Mutex<Vec<serde_json::Value>>>::default();
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            let mut replies = std::collections::VecDeque::from(replies);
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut chunk = [0; 8192];
+                let (head, body) = loop {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = (head.lines())
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if read == 0 || body.len() >= length {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                };
+                let (status, reply) = if head.starts_with("GET /v1/auth/challenge") {
+                    let challenge = Challenge::signed(&[9; 32], &key);
+                    (200, serde_json::to_string(&challenge).unwrap())
+                } else {
+                    seen.lock()
+                        .unwrap()
+                        .push(serde_json::from_str(&body).unwrap());
+                    let next = if replies.len() > 1 {
+                        replies.pop_front()
+                    } else {
+                        replies.front().copied()
+                    };
+                    let (status, reply) = next.unwrap();
+                    (status, reply.to_owned())
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (server, bodies)
+    }
+
+    const SIGNED_IN: (u16, &str) = (200, r#"{"token":"t","expires_at":1}"#);
+
+    #[tokio::test]
+    async fn sign_in_sends_the_pq_tail_only_where_the_server_stores_it() {
+        let (_, identity) = DeviceIdentity::create("test").unwrap();
+        for hybrid_wraps in [false, true] {
+            let (server, bodies) = sign_in_stand_in(hybrid_wraps, vec![SIGNED_IN]).await;
+            assert!(
+                server
+                    .sign_in(&identity, None)
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+            assert!(
+                server
+                    .join_open(&identity)
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+            for body in bodies.lock().unwrap().iter() {
+                if !hybrid_wraps {
+                    assert!(body.get("pq").is_none(), "an older server gets no tail");
+                    continue;
+                }
+                // `certificate || pq` is this device's v3 certificate.
+                let v3 = [
+                    crate::auth::decode_bytes(body["certificate"].as_str().unwrap()).unwrap(),
+                    crate::auth::decode_bytes(body["pq"].as_str().unwrap()).unwrap(),
+                ]
+                .concat();
+                assert_eq!(v3, identity.pq_certificate().unwrap());
+                let person = *identity.certificate.person_id();
+                crate::identity::PqCertificate::verify(person, &v3).unwrap();
+            }
+            assert_eq!(bodies.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_pq_tail_signs_in_once_more_without_it() {
+        let (_, identity) = DeviceIdentity::create("test").unwrap();
+        for refusal in [
+            (409, r#"{"error":"device_pq_changed"}"#),
+            (400, r#"{"error":"invalid_pq"}"#),
+        ] {
+            let (server, bodies) = sign_in_stand_in(true, vec![refusal, SIGNED_IN]).await;
+            assert!(
+                server
+                    .sign_in(&identity, None)
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 2);
+            assert!(bodies[0].get("pq").is_some() && bodies[1].get("pq").is_none());
+        }
+
+        // A refusal that has nothing to do with the tail comes back after one retry, not a loop.
+        let (server, bodies) =
+            sign_in_stand_in(true, vec![(409, r#"{"error":"device_limit"}"#)]).await;
+        let reply = server.sign_in(&identity, None).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::CONFLICT);
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+
+        // Other failures are not retried.
+        let (server, bodies) =
+            sign_in_stand_in(true, vec![(403, r#"{"error":"person_banned"}"#)]).await;
+        let reply = server.sign_in(&identity, None).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        assert_eq!(bodies.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -800,6 +800,43 @@ async fn membership() -> Result<()> {
     assert!(cli("owner-invite")?.is_empty());
     println!("owner claimed via CLI invite; the previous invite and further issuance were refused");
 
+    // This server advertises `hybrid_wraps`, so sign-in stored the device's PQ tail.
+    assert!(owner_bot.hybrid_wraps);
+    let device = encode(owner_id.certificate.signing_key().as_bytes());
+    let tails: Value = owner_bot
+        .request(Method::POST, "/v1/member-devices/pq")
+        .bearer_auth(&owner.token)
+        .json(&json!({ "devices": [device] }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let tail = &owner_id.pq_certificate()?[rusttalk_core::identity::PUBLIC_CERT_LEN..];
+    ensure!(
+        tails == json!([{ "device": device, "pq": encode(tail) }]),
+        "sign-in did not store the PQ tail: {tails}"
+    );
+    // The same tail again is accepted as unchanged (not refused and retried without it).
+    let challenge: rusttalk_core::auth::Challenge = owner_bot
+        .request(Method::GET, "/v1/auth/challenge")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let challenge = challenge.verify(&known.server_id)?;
+    let mut again =
+        rusttalk_core::auth::SignIn::signed(&owner_id, &challenge, &known.server_id, None)?;
+    again.pq = Some(encode(tail));
+    let reply = owner_bot
+        .request(Method::POST, "/v1/auth/sign-in")
+        .json(&again)
+        .send()
+        .await?;
+    // A sign-in replaces the device's session, so carry on with the new one.
+    let owner = session(reply, &mut secrets).await?;
+    println!("sign-in stored this device's PQ tail, and a second sign-in kept it");
+
     index::exercise(&project, &owner_bot, &owner).await?;
 
     let mut owner_keys = KeyClient::connect(&owner_bot, &owner_id, &owner).await?;
