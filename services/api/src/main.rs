@@ -754,6 +754,43 @@ mod tests {
     use super::*;
     use crate::testing;
 
+    /// The four routes that carry key envelopes take 8 KiB bodies; the rest keep 4 KiB.
+    #[tokio::test]
+    async fn envelope_routes_take_bigger_bodies() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let router = routes(testing::app(dir.path(), 1).await?);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        rusttalk_core::pinned_tls::install_crypto_provider();
+        let http = reqwest::Client::new();
+        let status = |path: &'static str, len: usize| {
+            http.post(format!("http://{address}{path}"))
+                .headers(testing::as_person(1))
+                .header("content-type", "application/json")
+                .body(vec![b' '; len])
+                .send()
+        };
+        let too_large = reqwest::StatusCode::PAYLOAD_TOO_LARGE;
+        for path in ["/v1/keys", "/v1/keys/epochs", "/v1/channels", "/v1/dms"] {
+            // Past the size layer, the blank body fails as JSON instead.
+            assert_ne!(status(path, 6000).await?.status(), too_large, "{path}");
+            assert_ne!(
+                status(path, keys::ENVELOPE_BODY_LIMIT).await?.status(),
+                too_large,
+                "{path}"
+            );
+            assert_eq!(
+                status(path, keys::ENVELOPE_BODY_LIMIT + 1).await?.status(),
+                too_large,
+                "{path}"
+            );
+        }
+        assert_eq!(status("/v1/keys/reject", 4097).await?.status(), too_large);
+        assert_ne!(status("/v1/keys/reject", 4096).await?.status(), too_large);
+        Ok(())
+    }
+
     /// These tests count `CHANGES` permits, so they run one at a time.
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

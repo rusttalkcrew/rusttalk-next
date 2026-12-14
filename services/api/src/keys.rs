@@ -1114,14 +1114,32 @@ mod tests {
         assert!(stored_pq(&app, &device).await.is_none());
 
         // An old app signs in without one; the same device later sends a valid one.
+        // What sign-in sent: (a member change, only a session change).
+        let mut sent = || {
+            let (mut member, mut session) = (false, false);
+            while let Ok(change) = events.try_recv() {
+                match change {
+                    Change::Update(notice) => {
+                        member |= matches!(
+                            notice.update,
+                            rusttalk_core::presence::Update::Event(Event::MemberChanged { .. })
+                        )
+                    }
+                    Change::Session(_) => session = true,
+                    _ => {}
+                }
+            }
+            (member, session && !member)
+        };
         sign_in_with(&app, &device, None).await?;
-        while events.try_recv().is_ok() {}
+        sent();
         sign_in_with(&app, &device, Some(&tail(&device))).await?;
         assert_eq!(stored_pq(&app, &device).await, Some(tail(&device)));
-        assert!(events.try_recv().is_ok(), "a new tail is a member change");
+        assert_eq!(sent(), (true, false), "a new tail is a member change");
 
         // Sending it again, or leaving it out, changes nothing.
         sign_in_with(&app, &device, Some(&tail(&device))).await?;
+        assert_eq!(sent(), (false, true), "the same tail is only a new session");
         sign_in_with(&app, &device, None).await?;
         assert_eq!(stored_pq(&app, &device).await, Some(tail(&device)));
 
