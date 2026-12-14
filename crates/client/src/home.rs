@@ -6548,13 +6548,17 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
     };
     let name = title.clone();
     // A voice channel's chat sits under its call, which already shows the title.
-    let title = match at {
-        _ if dm => format!("@ {title}"),
-        // The tree shows no server name on top, so the title says where this is.
-        At::Channel(index, _) if rail_look(ui).tree => {
-            format!("{} / {icon} {title}", home.servers[index].name())
+    let title = if dm {
+        format!("@ {title}")
+    } else {
+        format!("{icon} {title}")
+    };
+    // The tree shows no server name on top, so the header says where this is.
+    let header = match at {
+        At::Channel(index, _) if !dm && rail_look(ui).tree => {
+            format!("{} / {title}", home.servers[index].name())
         }
-        _ => format!("{icon} {title}"),
+        _ => title.clone(),
     };
     // The server for names and pictures, the servers a message goes to, and the
     // channel for live files.
@@ -6657,7 +6661,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
             At::Dm(_) => false,
         };
         let members = in_server.then_some(&mut *layout);
-        pane_title_with(ui, "chat-title", &title, files, |ui| {
+        pane_title_with(ui, "chat-title", &header, files, |ui| {
             if let Some(layout) = members {
                 layout::members_button(ui, layout);
             }
