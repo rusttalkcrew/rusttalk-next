@@ -147,6 +147,11 @@ async fn sign_in_device(
     challenges().take(&challenge, now()?)?;
     let server_id = app.key.verifying_key().to_bytes();
     let cert = verify_device(&request, &challenge, &server_id)?;
+    let pq = request
+        .pq
+        .as_deref()
+        .map(|tail| keys::checked_pq(&cert, tail))
+        .transpose()?;
     let person = cert.person_id().as_slice();
     let device = cert.signing_key().as_bytes().as_slice();
 
@@ -181,6 +186,10 @@ async fn sign_in_device(
 
     keys::init_space(&mut tx, &server_id).await?;
     let added = keys::register_device(&mut tx, &cert).await?;
+    let pq_added = match &pq {
+        Some(tail) => keys::store_pq(&mut tx, device, tail).await?,
+        None => false,
+    };
     if member && added {
         audit(
             &mut tx,
@@ -199,7 +208,8 @@ async fn sign_in_device(
     if locked {
         crate::lockdown::auto_locked(app);
     }
-    if added || !member {
+    // A new tail is a member change too, so other apps learn they can wrap hybrid to it.
+    if added || !member || pq_added {
         keys::changed(app, person, Some(device));
     } else {
         app.signal(Change::Session(*cert.person_id()));

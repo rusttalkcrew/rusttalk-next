@@ -269,6 +269,9 @@ pub enum Part {
 pub struct MemberDevice {
     pub person: String,
     pub certificate: String,
+    /// The first 16 bytes of SHA-256 over the device's PQ tail, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_id: Option<String>,
 }
 
 #[derive(Clone, Copy)]

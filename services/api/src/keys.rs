@@ -5,20 +5,28 @@ use axum::{
 };
 use rusttalk_core::{
     auth::{decode, decode_bytes, encode},
-    identity::{DeviceCertificate, PersonId},
+    identity::{DeviceCertificate, PQ_CERT_LEN, PUBLIC_CERT_LEN, PersonId, PqCertificate},
     keys::{
-        CLASSIC_ENVELOPE_LEN, EnvelopeContext, Event, Excluded, KeyNeed, KeyState, Kind,
-        MAX_INLINE_EVENT_BYTES, MemberDevice, MemberProfile, Scope, ScopeState, WrappedKey,
+        CLASSIC_ENVELOPE_LEN, EnvelopeContext, Event, Excluded, HYBRID_ENVELOPE_LEN, KeyNeed,
+        KeyState, Kind, MAX_INLINE_EVENT_BYTES, MemberDevice, MemberProfile, Scope, ScopeState,
+        WrappedKey,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqliteConnection, query, query_as, query_scalar};
 
 use crate::{
     ApiError, ApiResult, App, Change,
     auth::{Actor, authenticate, authenticate_read},
     payload,
+    store::hash,
 };
+
+/// Body limit for routes that carry a key envelope: a new channel can hold two encrypted
+/// names and a 1,233-byte hybrid envelope.
+pub const ENVELOPE_BODY_LIMIT: usize = 8192;
+/// Devices one `POST /v1/member-devices/pq` may ask for.
+const PQ_BATCH: usize = 64;
 
 pub fn space(app: &App) -> Scope {
     Scope {
@@ -27,24 +35,112 @@ pub fn space(app: &App) -> Scope {
     }
 }
 
+/// A device's person, v2 certificate and PQ tail, if it has one.
+type DeviceRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+
 pub async fn devices(
     State(app): State<App>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<MemberDevice>>> {
     let (mut tx, _) = authenticate_read(&app, &headers).await?;
-    let rows: Vec<(Vec<u8>, Vec<u8>)> =
-        query_as("SELECT person_id, certificate FROM member_devices ORDER BY person_id, device_id")
-            .fetch_all(&mut *tx)
-            .await?;
+    let rows: Vec<DeviceRow> = query_as(
+        "SELECT person_id, certificate, pq FROM member_devices ORDER BY person_id, device_id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(
         rows.into_iter()
-            .map(|(person, certificate)| MemberDevice {
+            .map(|(person, certificate, pq)| MemberDevice {
                 person: encode(&person),
                 certificate: encode(&certificate),
+                pq_id: pq.map(|tail| encode(&hash(&tail)[..16])),
             })
             .collect(),
     ))
+}
+
+#[derive(Deserialize)]
+pub struct PqRequest {
+    devices: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct PqTail {
+    device: String,
+    pq: String,
+}
+
+/// The PQ tails of up to 64 devices. Devices without one, or unknown here, are left out.
+pub async fn pq_tails(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Result<Json<PqRequest>, JsonRejection>,
+) -> ApiResult<Json<Vec<PqTail>>> {
+    let PqRequest { devices } = payload(body)?;
+    if devices.len() > PQ_BATCH {
+        return Err(ApiError::bad_request("too_many_devices"));
+    }
+    let devices = devices
+        .iter()
+        .map(|device| decode::<32>(device))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (mut tx, _) = authenticate_read(&app, &headers).await?;
+    let mut tails = Vec::new();
+    for device in devices {
+        let pq: Option<Vec<u8>> =
+            query_scalar("SELECT pq FROM member_devices WHERE device_id = ? AND pq IS NOT NULL")
+                .bind(device.as_slice())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(pq) = pq {
+            tails.push(PqTail {
+                device: encode(&device),
+                pq: encode(&pq),
+            });
+        }
+    }
+    tx.commit().await?;
+    Ok(Json(tails))
+}
+
+/// Check a device's PQ tail: the device must have signed it over its own v2 certificate,
+/// and its X-Wing key must pass the encapsulation key check.
+pub fn checked_pq(cert: &DeviceCertificate, tail: &str) -> ApiResult<Vec<u8>> {
+    let tail = decode_bytes(tail)?;
+    let certificate = cert
+        .public_bytes()
+        .map_err(|_| ApiError::bad_request("invalid_certificate"))?;
+    if tail.len() != PQ_CERT_LEN - PUBLIC_CERT_LEN {
+        return Err(ApiError::bad_request("invalid_pq"));
+    }
+    PqCertificate::verify(*cert.person_id(), &[certificate, &tail].concat())
+        .map_err(|_| ApiError::bad_request("invalid_pq"))?;
+    Ok(tail)
+}
+
+/// Store a registered device's checked PQ tail. It is set once: sending the same tail
+/// again is fine, a different one is refused. Returns whether it was newly stored.
+pub async fn store_pq(db: &mut SqliteConnection, device: &[u8], tail: &[u8]) -> ApiResult<bool> {
+    let stored = query("UPDATE member_devices SET pq = ? WHERE device_id = ? AND pq IS NULL")
+        .bind(tail)
+        .bind(device)
+        .execute(&mut *db)
+        .await?
+        .rows_affected();
+    if stored != 0 {
+        return Ok(true);
+    }
+    let same: bool = query_scalar("SELECT pq = ? FROM member_devices WHERE device_id = ?")
+        .bind(tail)
+        .bind(device)
+        .fetch_one(db)
+        .await?;
+    if same {
+        Ok(false)
+    } else {
+        Err(conflict("device_pq_changed"))
+    }
 }
 
 pub async fn register_device(
@@ -376,16 +472,27 @@ async fn checked_envelope(
     )
     .bind(&actor.device)
     .bind(actor.person.as_slice())
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?
     .ok_or(ApiError::forbidden("device_certificate_required"))?;
     let sender = DeviceCertificate::verify_public(actor.person, &stored)
         .map_err(|_| ApiError::internal("invalid_stored_certificate"))?;
     let bytes = decode_bytes(envelope)?;
-    // Core can verify hybrid envelopes too, but this server doesn't store them until it
-    // advertises `hybrid_wraps` (#801), so it keeps taking classic ones only.
-    if bytes.len() != CLASSIC_ENVELOPE_LEN {
-        return Err(ApiError::bad_request("invalid_envelope"));
+    match bytes.len() {
+        CLASSIC_ENVELOPE_LEN => {}
+        // Only a device that published its X-Wing key could open a hybrid envelope.
+        HYBRID_ENVELOPE_LEN => {
+            let has_pq: bool = query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM member_devices WHERE device_id = ? AND pq IS NOT NULL)",
+            )
+            .bind(device.as_slice())
+            .fetch_one(&mut *db)
+            .await?;
+            if !has_pq {
+                return Err(ApiError::bad_request("invalid_envelope"));
+            }
+        }
+        _ => return Err(ApiError::bad_request("invalid_envelope")),
     }
     context
         .verify(device, &sender, &bytes)
@@ -941,19 +1048,169 @@ mod tests {
         assert!(register_device(&mut tx, &extra.certificate).await.unwrap());
     }
 
+    /// A member's real device signed in with `crate::auth::sign_in`, optionally with a PQ tail.
+    async fn sign_in_with(
+        app: &App,
+        identity: &DeviceIdentity,
+        pq: Option<&[u8]>,
+    ) -> ApiResult<()> {
+        let headers = crate::testing::as_person(1);
+        let Json(challenge) = crate::auth::challenge(State(app.clone()), headers.clone()).await?;
+        let server_id = space(app).id;
+        let mut request = rusttalk_core::auth::SignIn::signed(
+            identity,
+            &decode(&challenge.challenge)?,
+            &server_id,
+            None,
+        )
+        .unwrap();
+        request.pq = pq.map(encode);
+        crate::auth::sign_in(State(app.clone()), headers, Ok(Json(request)))
+            .await
+            .map(drop)
+    }
+
+    fn tail(identity: &DeviceIdentity) -> Vec<u8> {
+        identity.pq_certificate().unwrap()[PUBLIC_CERT_LEN..].to_vec()
+    }
+
+    async fn stored_pq(app: &App, identity: &DeviceIdentity) -> Option<Vec<u8>> {
+        query_scalar("SELECT pq FROM member_devices WHERE device_id = ?")
+            .bind(identity.certificate.signing_key().as_bytes().as_slice())
+            .fetch_optional(&app.db)
+            .await
+            .unwrap()
+            .flatten()
+    }
+
     #[tokio::test]
-    async fn only_classic_envelopes_are_accepted_until_hybrid_wraps() {
+    async fn sign_in_stores_a_checked_pq_tail_once() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = crate::testing::app(dir.path(), 1).await?;
+        let (words, device) = DeviceIdentity::create("device")?;
+        let other = DeviceIdentity::add_device(&words, "other")?;
+        let (_, stranger) = DeviceIdentity::create("stranger")?;
+        query("INSERT INTO members (person_id, joined_at) VALUES (?, 0)")
+            .bind(device.certificate.person_id().as_slice())
+            .execute(&app.db)
+            .await?;
+        let mut events = app.changes.subscribe();
+        let code = |result: ApiResult<()>| result.unwrap_err().code;
+
+        // A bad signature, a short tail, or a tail moved from another device or person.
+        let mut forged = tail(&device);
+        *forged.last_mut().unwrap() ^= 1;
+        for bad in [
+            forged,
+            tail(&device)[1..].to_vec(),
+            tail(&other),
+            tail(&stranger),
+        ] {
+            assert_eq!(
+                code(sign_in_with(&app, &device, Some(&bad)).await),
+                "invalid_pq"
+            );
+        }
+        assert!(stored_pq(&app, &device).await.is_none());
+
+        // An old app signs in without one; the same device later sends a valid one.
+        // What sign-in sent: (a member change, only a session change).
+        let mut sent = || {
+            let (mut member, mut session) = (false, false);
+            while let Ok(change) = events.try_recv() {
+                match change {
+                    Change::Update(notice) => {
+                        member |= matches!(
+                            notice.update,
+                            rusttalk_core::presence::Update::Event(Event::MemberChanged { .. })
+                        )
+                    }
+                    Change::Session(_) => session = true,
+                    _ => {}
+                }
+            }
+            (member, session && !member)
+        };
+        sign_in_with(&app, &device, None).await?;
+        sent();
+        sign_in_with(&app, &device, Some(&tail(&device))).await?;
+        assert_eq!(stored_pq(&app, &device).await, Some(tail(&device)));
+        assert_eq!(sent(), (true, false), "a new tail is a member change");
+
+        // Sending it again, or leaving it out, changes nothing.
+        sign_in_with(&app, &device, Some(&tail(&device))).await?;
+        assert_eq!(sent(), (false, true), "the same tail is only a new session");
+        sign_in_with(&app, &device, None).await?;
+        assert_eq!(stored_pq(&app, &device).await, Some(tail(&device)));
+
+        // A different stored tail is never replaced.
+        query("UPDATE member_devices SET pq = x'00' WHERE device_id = ?")
+            .bind(device.certificate.signing_key().as_bytes().as_slice())
+            .execute(&app.db)
+            .await?;
+        assert_eq!(
+            code(sign_in_with(&app, &device, Some(&tail(&device))).await),
+            "device_pq_changed"
+        );
+        assert_eq!(stored_pq(&app, &device).await, Some(vec![0]));
+
+        // A new device can bring its tail on its first sign-in.
+        sign_in_with(&app, &other, Some(&tail(&other))).await?;
+        assert_eq!(stored_pq(&app, &other).await, Some(tail(&other)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_directory_lists_pq_ids_and_tails_come_in_batches() -> anyhow::Result<()> {
+        use crate::testing::{as_person, person};
+        let dir = tempfile::tempdir()?;
+        let app = crate::testing::app(dir.path(), 2).await?;
+        for (device, owner, pq) in [(1u8, 1, Some(vec![9; 3])), (2, 2, None)] {
+            query("INSERT INTO member_devices (device_id, person_id, certificate, pq) VALUES (?, ?, x'00', ?)")
+                .bind(vec![device; 32]).bind(person(owner)).bind(pq).execute(&app.db).await?;
+        }
+        let Json(listed) = devices(State(app.clone()), as_person(2)).await?;
+        let ids: Vec<_> = listed.into_iter().map(|device| device.pq_id).collect();
+        assert_eq!(ids, [Some(encode(&hash(&[9; 3])[..16])), None]);
+
+        let ask = |devices: Vec<String>| {
+            pq_tails(
+                State(app.clone()),
+                as_person(2),
+                Ok(Json(PqRequest { devices })),
+            )
+        };
+        // Devices without a tail, or unknown here, are left out.
+        let mut wanted = vec![encode(&[1; 32]), encode(&[2; 32])];
+        wanted.resize(PQ_BATCH, encode(&[3; 32]));
+        let Json(tails) = ask(wanted.clone()).await?;
+        assert_eq!(tails.len(), 1);
+        assert_eq!(
+            (tails[0].device.as_str(), tails[0].pq.as_str()),
+            (encode(&[1; 32]).as_str(), encode(&[9; 3]).as_str())
+        );
+        wanted.push(encode(&[1; 32]));
+        assert_eq!(ask(wanted).await.err().unwrap().code, "too_many_devices");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hybrid_envelopes_need_a_recipient_tail_and_a_valid_signature() {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::store::open(dir.path()).await.unwrap();
         let mut tx = crate::store::write(&db).await.unwrap();
         let (_, sender) = DeviceIdentity::create("sender").unwrap();
         let (_, recipient) = DeviceIdentity::create("recipient").unwrap();
-        query("INSERT INTO members (person_id, joined_at) VALUES (?, 0)")
-            .bind(sender.certificate.person_id().as_slice())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        register_device(&mut tx, &sender.certificate).await.unwrap();
+        for identity in [&sender, &recipient] {
+            query("INSERT INTO members (person_id, joined_at) VALUES (?, 0)")
+                .bind(identity.certificate.person_id().as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            register_device(&mut tx, &identity.certificate)
+                .await
+                .unwrap();
+        }
         let actor = Actor {
             person: *sender.certificate.person_id(),
             device: sender.certificate.signing_key().to_bytes().to_vec(),
@@ -970,25 +1227,38 @@ mod tests {
         let context = EnvelopeContext::new([3; 32], scope, 1, &key);
         let device = recipient.certificate.signing_key().as_bytes();
         let classic = context.wrap(&key, &recipient.certificate, &sender).unwrap();
-        let pq = rusttalk_core::identity::PqCertificate::verify(
+        let pq = PqCertificate::verify(
             *recipient.certificate.person_id(),
             &recipient.pq_certificate().unwrap(),
         )
         .unwrap();
         let hybrid = context.wrap_hybrid(&key, &pq, &sender).unwrap();
-        assert!(context.verify(device, &sender.certificate, &hybrid).is_ok());
-        assert!(
-            checked_envelope(&mut tx, &actor, context, device, &encode(&classic))
+        assert_eq!(hybrid.len(), HYBRID_ENVELOPE_LEN);
+        let check = async |tx: &mut SqliteConnection, bytes: &[u8]| {
+            checked_envelope(tx, &actor, context, device, &encode(bytes))
                 .await
-                .is_ok()
-        );
-        assert_eq!(
-            checked_envelope(&mut tx, &actor, context, device, &encode(&hybrid))
-                .await
-                .unwrap_err()
-                .code,
-            "invalid_envelope"
-        );
+                .map(|_| ())
+                .map_err(|error| error.code)
+        };
+        assert_eq!(check(&mut tx, &classic).await, Ok(()));
+        // The recipient hasn't published an X-Wing key, so it couldn't open this.
+        assert_eq!(check(&mut tx, &hybrid).await, Err("invalid_envelope"));
+        let tail = checked_pq(&recipient.certificate, &encode(&tail(&recipient))).unwrap();
+        assert!(store_pq(&mut tx, device, &tail).await.unwrap());
+        assert_eq!(check(&mut tx, &hybrid).await, Ok(()));
+        assert_eq!(check(&mut tx, &classic).await, Ok(()));
+        let mut signature = hybrid.clone();
+        *signature.last_mut().unwrap() ^= 1;
+        let mut version = hybrid.clone();
+        version[0] = 0x03;
+        for bad in [
+            signature,
+            version,
+            hybrid[..HYBRID_ENVELOPE_LEN - 1].to_vec(),
+            [hybrid.as_slice(), &[0]].concat(),
+        ] {
+            assert_eq!(check(&mut tx, &bad).await, Err("invalid_envelope"));
+        }
     }
 
     /// `GET /v1/keys` lists pending envelopes in the order the SQL `ORDER BY` used to give.

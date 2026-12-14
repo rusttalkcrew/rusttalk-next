@@ -425,6 +425,7 @@ mod tests {
             version: None,
             protocol: Some(3),
             max_files: None,
+            hybrid_wraps: false,
         }
     }
 

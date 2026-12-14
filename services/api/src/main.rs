@@ -427,10 +427,9 @@ fn routes(app: App) -> Router {
             post(guestbook::approve),
         )
         .route("/v1/events", get(events::upgrade))
-        .route("/v1/keys", get(keys::state).post(keys::upload))
-        .route("/v1/keys/epochs", post(keys::new_epoch))
         .route("/v1/keys/reject", post(keys::reject))
         .route("/v1/member-devices", get(keys::devices))
+        .route("/v1/member-devices/pq", post(keys::pq_tails))
         .route("/v1/invite-preview", post(members::preview))
         .route("/v1/catalog", get(channels::catalog))
         .route("/v1/calendar/{id}", delete(calendar::remove))
@@ -454,7 +453,6 @@ fn routes(app: App) -> Router {
             post(voice::data_token),
         )
         .route("/v1/channels/{id}/live-file", post(voice::data_accept))
-        .route("/v1/dms", post(dms::create))
         .route(
             "/v1/channels/{id}/message-devices/{device}/{person}",
             get(messages::device),
@@ -462,10 +460,6 @@ fn routes(app: App) -> Router {
         .route(
             "/v1/channels/{id}/messages/{message}",
             get(messages::get).delete(messages::delete),
-        )
-        .route(
-            "/v1/channels",
-            get(channels::list_channels).post(channels::create_channel),
         )
         .route(
             "/v1/channels/{id}",
@@ -527,6 +521,17 @@ fn routes(app: App) -> Router {
         .route("/v1/emoji/{id}/image", get(emoji::image))
         .route("/v1/emoji/{id}/name", put(emoji::rename))
         .layer(RequestBodyLimitLayer::new(4096))
+        .merge(
+            Router::new()
+                .route("/v1/keys", get(keys::state).post(keys::upload))
+                .route("/v1/keys/epochs", post(keys::new_epoch))
+                .route("/v1/dms", post(dms::create))
+                .route(
+                    "/v1/channels",
+                    get(channels::list_channels).post(channels::create_channel),
+                )
+                .layer(RequestBodyLimitLayer::new(keys::ENVELOPE_BODY_LIMIT)),
+        )
         .merge(
             Router::new()
                 .route("/v1/takedowns", get(takedown::list).post(takedown::create))
@@ -608,7 +613,7 @@ const fn max(a: usize, b: usize) -> usize {
 /// The largest body any buffered route accepts; each route still applies its own limit.
 const BUFFERED_BODY_LIMIT: usize = max(
     max(
-        max(4096, rusttalk_core::index::BODY_LIMIT),
+        max(keys::ENVELOPE_BODY_LIMIT, rusttalk_core::index::BODY_LIMIT),
         max(
             rusttalk_core::calendar::BODY_LIMIT,
             channels::ORDER_BODY_LIMIT,
@@ -748,6 +753,43 @@ mod tests {
 
     use super::*;
     use crate::testing;
+
+    /// The four routes that carry key envelopes take 8 KiB bodies; the rest keep 4 KiB.
+    #[tokio::test]
+    async fn envelope_routes_take_bigger_bodies() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let router = routes(testing::app(dir.path(), 1).await?);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        rusttalk_core::pinned_tls::install_crypto_provider();
+        let http = reqwest::Client::new();
+        let status = |path: &'static str, len: usize| {
+            http.post(format!("http://{address}{path}"))
+                .headers(testing::as_person(1))
+                .header("content-type", "application/json")
+                .body(vec![b' '; len])
+                .send()
+        };
+        let too_large = reqwest::StatusCode::PAYLOAD_TOO_LARGE;
+        for path in ["/v1/keys", "/v1/keys/epochs", "/v1/channels", "/v1/dms"] {
+            // Past the size layer, the blank body fails as JSON instead.
+            assert_ne!(status(path, 6000).await?.status(), too_large, "{path}");
+            assert_ne!(
+                status(path, keys::ENVELOPE_BODY_LIMIT).await?.status(),
+                too_large,
+                "{path}"
+            );
+            assert_eq!(
+                status(path, keys::ENVELOPE_BODY_LIMIT + 1).await?.status(),
+                too_large,
+                "{path}"
+            );
+        }
+        assert_eq!(status("/v1/keys/reject", 4097).await?.status(), too_large);
+        assert_ne!(status("/v1/keys/reject", 4096).await?.status(), too_large);
+        Ok(())
+    }
 
     /// These tests count `CHANGES` permits, so they run one at a time.
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

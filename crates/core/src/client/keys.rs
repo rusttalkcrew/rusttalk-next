@@ -3217,6 +3217,7 @@ mod tests {
         MemberDevice {
             person: encode(person),
             certificate: encode(certificate),
+            pq_id: None,
         }
     }
 

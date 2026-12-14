@@ -78,6 +78,10 @@ pub struct SignIn {
     pub challenge: String,
     pub signature: String,
     pub invite: Option<String>,
+    /// The device's PQ tail (the v3 certificate after its first `PUBLIC_CERT_LEN` bytes), for
+    /// servers that advertise `hybrid_wraps`. Older servers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<String>,
 }
 
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -92,6 +96,9 @@ pub struct ServerInfo {
     /// Stored files a message may carry here; servers that leave it out take four.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_files: Option<u8>,
+    /// This server stores PQ tails and accepts hybrid key envelopes (#797).
+    #[serde(default)]
+    pub hybrid_wraps: bool,
 }
 
 impl ServerInfo {
@@ -349,6 +356,7 @@ impl SignIn {
                     .to_bytes(),
             ),
             invite: invite.map(|code| encode(code)),
+            pq: None,
         })
     }
 }

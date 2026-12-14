@@ -32,6 +32,7 @@ pub async fn server_info(State(app): State<App>) -> ApiResult<Json<ServerInfo>> 
         version: Some(env!("CARGO_PKG_VERSION").into()),
         protocol: Some(PROTOCOL_VERSION),
         max_files: Some(rusttalk_core::messages::MAX_ATTACHMENTS as u8),
+        hybrid_wraps: true,
     }))
 }
 
@@ -1032,7 +1033,8 @@ mod tests {
                     "dm_backfill": true,
                     "version": env!("CARGO_PKG_VERSION"),
                     "protocol": PROTOCOL_VERSION,
-                    "max_files": 10
+                    "max_files": 10,
+                    "hybrid_wraps": true
                 })
             );
         }
