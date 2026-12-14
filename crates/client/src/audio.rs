@@ -166,6 +166,9 @@ pub struct Settings {
     /// Servers in a bar along the top instead of the rail on the left. This device
     /// only, never synced: what fits depends on the screen.
     pub servers_on_top: bool,
+    /// Compact chat: time, avatar and name share a line with the message. This
+    /// device only, never synced: what fits depends on the screen.
+    pub compact_messages: bool,
     /// Link previews by site (see `previews`): missing until the person answers the
     /// first card's question. This device only, never synced.
     pub link_previews: std::collections::BTreeMap<String, bool>,
@@ -291,6 +294,7 @@ impl Default for Settings {
             hide_offline: Default::default(),
             emoji_on_hover: false,
             servers_on_top: false,
+            compact_messages: false,
             link_previews: Default::default(),
             create_link_previews: None,
             keep_photo_details: false,

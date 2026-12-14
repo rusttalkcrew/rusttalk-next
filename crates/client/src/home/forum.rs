@@ -865,6 +865,7 @@ pub(super) fn view(ui: &mut Ui, home: &mut Home, index: usize, channel: Id, chat
                                     &embeds,
                                     channel,
                                     profile,
+                                    false,
                                     |ui| {
                                         let links: Vec<String> = match &msg.body {
                                             Body::Text(text) => markdown::cached(ui, text)
