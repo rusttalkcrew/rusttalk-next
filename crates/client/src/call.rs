@@ -105,6 +105,8 @@ pub struct Voice {
     /// The share dialog's open tab and pictures.
     picker: share_picker::Picker,
     pub watching: Option<Watching>,
+    /// Shared sounds the sound mixer has shown, so a new one marks its button.
+    pub sounds_seen: HashSet<String>,
     /// The newest picture of our own share, while its preview is on.
     preview: Option<TextureHandle>,
     pub camera: Camera,
@@ -304,6 +306,7 @@ impl Voice {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             phone: phone::Phone::default(),
             external_phones: Vec::new(),
+            sounds_seen: HashSet::new(),
             highlight: None,
         }
     }
@@ -746,6 +749,11 @@ fn watch(home: &mut Home, screen: &Screen) {
             texture: None,
         });
     }
+}
+
+#[cfg(test)]
+pub(crate) fn watch_for_test(home: &mut Home, screen: &Screen) {
+    watch(home, screen);
 }
 
 fn stop_watching(home: &mut Home) {
@@ -1784,6 +1792,476 @@ fn calibrate(ui: &mut Ui, voice: &mut Voice, s: &mut Settings) {
                 voice.calibration = Some(Calibration::Quiet(now + Duration::from_secs(2)));
             }
         }
+    }
+}
+
+/// What a click in the sound mixer asks for, done once the panel is drawn.
+enum SoundAct {
+    Listen(String, bool),
+    /// Watch the screen that goes with a sound, and listen to it.
+    WatchAndListen(Screen, String),
+    Mute(bool),
+    /// Share this device's microphone with a phone call into the room, or stop.
+    Talk(rusttalk_core::client::voice::phone::Call, bool),
+}
+
+/// Whether someone in this device's call shares a sound the mixer has not shown yet.
+pub fn new_sound(home: &Home) -> bool {
+    let Some(call) = &home.voice.call else {
+        return false;
+    };
+    let Some(server) = call_server(home) else {
+        return false;
+    };
+    (server.voice.get(&call.channel).into_iter().flatten())
+        .flat_map(|peer| &peer.apps)
+        .any(|(sid, _)| !home.voice.sounds_seen.contains(sid.as_str()))
+}
+
+/// The sound mixer in the side panel of a voice channel: this device's microphone and
+/// what it plays, then every person with their voice and each sound they share. A
+/// sound nobody listens to stays dimmed with a Listen button; one whose screen isn't
+/// watched offers Watch and listen. Returns whether it was closed.
+pub fn audio_panel(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
+    let mut close = false;
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(ui::SPACE_XS);
+        ui::caption_label(ui, t!("call.audio_title"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            close = ui::small_close(ui, t!("layout.hide_audio")).clicked();
+        });
+    });
+    ui.add_space(ui::SPACE_S);
+    let server = &home.servers[index];
+    if !home.voice.in_call(server, &channel) {
+        ui.label(ui::caption(t!("call.audio_join_first")));
+        return close;
+    }
+    let audio = &home.voice.audio;
+    let watching = home.voice.watching.as_ref().map(|w| w.sid.as_str());
+    let peers: Vec<_> = (server.voice.get(&channel).into_iter().flatten())
+        .filter(|peer| peer.person != server.dir.me)
+        .collect();
+    let mut acts = Vec::new();
+    let mut all = audio.mix();
+    let before = all.clone();
+    // Rows never grow past the panel, so nothing is cut off at its edges.
+    let width = ui.available_width();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_max_width(width);
+            // You: your microphone and how loud the call plays here.
+            person_name(ui, t!("call.audio_you"));
+            let mut muted = audio.muted();
+            let mic = (!muted).then(|| crate::audio::bar_level(audio.level()));
+            if mute_row(ui, "🎤", t!("call.audio_mic"), mic, &mut muted) {
+                acts.push(SoundAct::Mute(muted));
+            }
+            master(ui, t!("call.voices"), &mut all.voices);
+            master(ui, t!("call.shared_audio"), &mut all.shared);
+            ui.add_space(ui::SPACE_M);
+            // Phone calls into the room first: a caller is heard only after a choice here.
+            for (call, label, status) in &home.voice.external_phones {
+                let Some(peer) = peers
+                    .iter()
+                    .find(|p| p.apps.iter().any(|(s, _)| s.as_str() == call.track))
+                else {
+                    continue;
+                };
+                let mut mix = all.person(&peer.person);
+                phone_block(
+                    ui,
+                    audio,
+                    &mut mix,
+                    &peer.name(server),
+                    call,
+                    label,
+                    *status,
+                    &mut acts,
+                );
+                all.set_person(&peer.person, mix);
+                ui.add_space(ui::SPACE_M);
+            }
+            let phone = |sid: &str| {
+                home.voice
+                    .external_phones
+                    .iter()
+                    .any(|(c, ..)| c.track == sid)
+            };
+            if peers.is_empty() {
+                ui.label(ui::caption(t!("call.audio_nobody")));
+            }
+            for peer in &peers {
+                let mut mix = all.person(&peer.person);
+                person_name(ui, &peer.name(server));
+                let voice = &mut mix.voice;
+                let level = audio.voice_level(&peer.person);
+                sound_row(
+                    ui,
+                    "🎤",
+                    t!("call.voice"),
+                    level,
+                    &mut voice.volume,
+                    &mut voice.muted,
+                );
+                // Sound with a screen plays only while that screen is watched.
+                let screen = peer.screens.first();
+                let seen = peer
+                    .screens
+                    .iter()
+                    .any(|s| Some(s.sid.as_str()) == watching);
+                for (sid, app) in &peer.apps {
+                    let sid = sid.to_string();
+                    if phone(&sid) {
+                        continue;
+                    }
+                    let icon = if screen.is_some() { "🖥" } else { "🎵" };
+                    let on = audio.is_listening(&sid);
+                    let unseen = screen.filter(|_| !seen);
+                    if !on {
+                        // Not heard: dimmed, one button that starts it.
+                        ui.horizontal(|ui| {
+                            ui.add_space(ui::SPACE_S);
+                            let c = ui::colors(ui);
+                            ui.label(RichText::new(icon).size(ui::TEXT_SMALL).color(c.muted));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(ui::SPACE_XS);
+                                let label = if unseen.is_some() {
+                                    t!("call.watch_and_listen")
+                                } else {
+                                    t!("call.listen")
+                                };
+                                let button = ui::secondary(ui, label);
+                                button.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        Role::Button,
+                                        true,
+                                        format!("{label}: {app}"),
+                                    )
+                                });
+                                if button.clicked() {
+                                    acts.push(match unseen {
+                                        Some(screen) => {
+                                            SoundAct::WatchAndListen(screen.clone(), sid.clone())
+                                        }
+                                        None => SoundAct::Listen(sid.clone(), true),
+                                    });
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    let text =
+                                        RichText::new(app).size(ui::TEXT_SMALL).color(c.muted);
+                                    ui.add(Label::new(text).truncate().selectable(false));
+                                });
+                            });
+                        });
+                        continue;
+                    }
+                    let level = audio.app_level(&sid);
+                    let entry = mix.apps.entry(app.clone()).or_default();
+                    let mut muted = entry.muted;
+                    let mut volume = *mix.app_volume(app);
+                    let before = volume;
+                    sound_row(ui, icon, app, level, &mut volume, &mut muted);
+                    mix.apps.entry(app.clone()).or_default().muted = muted;
+                    if volume != before {
+                        *mix.app_volume(app) = volume;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space(ui::SPACE_L);
+                        if let Some(screen) = unseen {
+                            let c = ui::colors(ui);
+                            let text = RichText::new(t!("call.audio_watch_to_hear"));
+                            ui.label(text.size(ui::TEXT_CAPTION).color(c.warning));
+                            if ui::secondary(ui, t!("call.watch")).clicked() {
+                                acts.push(SoundAct::WatchAndListen(screen.clone(), sid.clone()));
+                            }
+                        }
+                        let label = t!("call.stop_listening");
+                        let stop = ui.link(RichText::new(label).size(ui::TEXT_CAPTION));
+                        if stop.clicked() {
+                            acts.push(SoundAct::Listen(sid.clone(), false));
+                        }
+                    });
+                }
+                all.set_person(&peer.person, mix);
+                ui.add_space(ui::SPACE_M);
+            }
+        });
+    if all != before {
+        audio.set_mix(all);
+    }
+    let sids = peers
+        .iter()
+        .flat_map(|peer| &peer.apps)
+        .map(|(sid, _)| sid.to_string());
+    let sids: Vec<_> = sids.collect();
+    home.voice.sounds_seen.extend(sids);
+    for act in acts {
+        match act {
+            SoundAct::Listen(sid, on) => {
+                if let Some(server) = call_server(home) {
+                    server.send(Command::Listen(sid, on));
+                }
+            }
+            SoundAct::WatchAndListen(screen, sid) => {
+                if home
+                    .voice
+                    .watching
+                    .as_ref()
+                    .is_none_or(|w| w.sid != screen.sid)
+                {
+                    watch(home, &screen);
+                }
+                if let Some(server) = call_server(home) {
+                    server.send(Command::Listen(sid, true));
+                }
+            }
+            SoundAct::Mute(on) => home.voice.audio.set_muted(on),
+            SoundAct::Talk(call, on) => {
+                if !on {
+                    // The microphone pauses until the phone confirms it stopped.
+                    home.voice.audio.request_phone_withdrawal();
+                    for (known, _, status) in &mut home.voice.external_phones {
+                        if *known == call {
+                            *status = crate::phone::ConsentStatus::Withdrawing;
+                        }
+                    }
+                }
+                if let Some(server) = call_server(home) {
+                    if on {
+                        server.send(Command::Listen(call.track.clone(), true));
+                    }
+                    server.send(Command::PhoneConsent(call, on));
+                }
+            }
+        }
+    }
+    close
+}
+
+/// A phone call into the room: who is on the phone and through whom. Until this
+/// device listens, two choices: just listen, or listen and share the microphone with
+/// the caller. Then its meter, mute and volume, like any other sound.
+#[allow(clippy::too_many_arguments)]
+fn phone_block(
+    ui: &mut Ui,
+    audio: &Audio,
+    mix: &mut mixer::PersonMix,
+    host: &str,
+    call: &rusttalk_core::client::voice::phone::Call,
+    label: &str,
+    status: crate::phone::ConsentStatus,
+    acts: &mut Vec<SoundAct>,
+) {
+    use crate::phone::ConsentStatus;
+    let c = ui::colors(ui);
+    ui.horizontal(|ui| {
+        ui.add_space(ui::SPACE_XS);
+        let text = format!("📞 {}", t!("call.phone_caller", name = label, host = host));
+        ui.add(Label::new(RichText::new(text).strong()).wrap());
+    });
+    let on = audio.is_listening(&call.track);
+    if !on {
+        ui.horizontal(|ui| {
+            ui.add_space(ui::SPACE_S);
+            let text = RichText::new(t!("call.phone_silent")).size(ui::TEXT_CAPTION);
+            ui.label(text.color(c.muted));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(ui::SPACE_S);
+            if ui::secondary(ui, t!("call.phone_listen")).clicked() {
+                acts.push(SoundAct::Listen(call.track.clone(), true));
+            }
+            if ui::primary(ui, t!("call.phone_talk")).clicked() {
+                acts.push(SoundAct::Talk(call.clone(), true));
+            }
+        });
+        return;
+    }
+    let level = audio.app_level(&call.track);
+    let mut muted = mix.apps.entry(label.to_owned()).or_default().muted;
+    let mut volume = *mix.app_volume(label);
+    let before = volume;
+    sound_row(ui, "📞", label, level, &mut volume, &mut muted);
+    mix.apps.entry(label.to_owned()).or_default().muted = muted;
+    if volume != before {
+        *mix.app_volume(label) = volume;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(ui::SPACE_L);
+        match status {
+            ConsentStatus::Off => {
+                if ui::secondary(ui, t!("call.phone_talk")).clicked() {
+                    acts.push(SoundAct::Talk(call.clone(), true));
+                }
+            }
+            ConsentStatus::On => {
+                if ui::secondary(ui, t!("phone.withdraw")).clicked() {
+                    acts.push(SoundAct::Talk(call.clone(), false));
+                }
+            }
+            ConsentStatus::Withdrawing => {
+                let text = RichText::new(t!("phone.withdrawing")).size(ui::TEXT_CAPTION);
+                ui.label(text.color(c.warning));
+            }
+            ConsentStatus::Failed => {
+                let text = RichText::new(t!("phone.withdraw_failed")).size(ui::TEXT_CAPTION);
+                ui.label(text.color(c.warning));
+            }
+        }
+        let stop = ui.link(RichText::new(t!("call.stop_listening")).size(ui::TEXT_CAPTION));
+        if stop.clicked() {
+            acts.push(SoundAct::Listen(call.track.clone(), false));
+        }
+    });
+}
+
+/// A person's name over their sounds in the mixer.
+fn person_name(ui: &mut Ui, name: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(ui::SPACE_XS);
+        ui.add(Label::new(RichText::new(name).strong()).truncate());
+    });
+}
+
+/// One of this device's own volumes in the mixer: a label over its slider.
+fn master(ui: &mut Ui, label: &str, value: &mut f32) {
+    name_line(ui, "", label, None, None, false);
+    volume_line(ui, label, value, 1.0, true, None);
+}
+
+/// A label with how loud it is now and a mute button, and no volume. True when the
+/// mute button was clicked.
+fn mute_row(ui: &mut Ui, icon: &str, label: &str, level: Option<f32>, muted: &mut bool) -> bool {
+    name_line(ui, icon, label, level, Some(muted), true)
+}
+
+/// One sound in the mixer: its name with mute, and its volume under it, which also
+/// shows how loud the sound plays right now.
+fn sound_row(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    level: Option<f32>,
+    volume: &mut f32,
+    muted: &mut bool,
+) {
+    let level = (!*muted).then_some(level).flatten();
+    name_line(ui, icon, label, None, Some(muted), false);
+    let name = format!("{}: {label}", t!("call.volume"));
+    volume_line(ui, &name, volume, mixer::MAX, !*muted, level);
+}
+
+/// Width of the level meter beside a sound's name.
+const SOUND_METER_WIDTH: f32 = 36.0;
+/// Width of the percent beside a slider, enough for "200%".
+const PERCENT_WIDTH: f32 = 38.0;
+
+/// A sound's name in one line, kept within the panel: the name gives way to its meter
+/// and mute button. True when mute was clicked.
+fn name_line(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    level: Option<f32>,
+    muted: Option<&mut bool>,
+    metered: bool,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.add_space(ui::SPACE_S);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(ui::SPACE_XS);
+            if let Some(muted) = muted {
+                let (look, tip) = if *muted {
+                    (ui::Look::Struck, t!("call.unmute"))
+                } else {
+                    (ui::Look::Ghost, t!("call.mute"))
+                };
+                if ui::icon_button(ui, "🔊", tip, look, Vec2::new(24.0, 20.0)).clicked() {
+                    *muted = !*muted;
+                    clicked = true;
+                }
+            }
+            if metered {
+                level_meter(ui, level);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if !icon.is_empty() {
+                    ui.label(RichText::new(icon).size(ui::TEXT_SMALL));
+                }
+                let text = RichText::new(label).size(ui::TEXT_SMALL);
+                ui.add(Label::new(text).truncate().selectable(false));
+            });
+        });
+    });
+    clicked
+}
+
+/// A volume slider as wide as the panel allows, with its percent after it. `level`
+/// (0 to 1) shows in its track how loud the sound plays now: up to the handle when the
+/// sound is at full strength, less when it is quieter.
+fn volume_line(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    max: f32,
+    enabled: bool,
+    level: Option<f32>,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(ui::SPACE_L);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(ui::SPACE_XS);
+            let size = Vec2::new(PERCENT_WIDTH, ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                let text = RichText::new(format!("{:.0}%", *value * 100.0));
+                ui.label(text.size(ui::TEXT_CAPTION).color(ui::colors(ui).muted));
+            });
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 2.0).max(30.0);
+                let slider = mixer::percent(value, max).show_value(false);
+                let slider = ui.add_enabled(enabled, slider);
+                slider.widget_info(|| WidgetInfo::labeled(Role::Slider, enabled, label));
+                if let Some(level) = level {
+                    track_level(ui, slider.rect, level * *value / max);
+                }
+            });
+        });
+    });
+}
+
+/// How loud a sound plays, as a thin bar along a slider's track from its left end,
+/// `share` (0 to 1) of the way; it stops short of the handle so the handle stays clear.
+fn track_level(ui: &mut Ui, slider: Rect, share: f32) {
+    let radius = slider.height() / 2.5;
+    let left = slider.left() + radius;
+    let width = slider.width() - 2.0 * radius;
+    let end = (left + width * share.clamp(0.0, 1.0)).min(slider.right() - radius);
+    if end > left {
+        let y = slider.center().y;
+        let bar = Rect::from_min_max(egui::pos2(left, y - 3.0), egui::pos2(end, y + 3.0));
+        ui.painter().rect_filled(bar, 3.0, ui::colors(ui).success);
+    }
+    // Only while something plays, so silence costs no redraws.
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(66));
+}
+
+/// How loud a sound is right now, as a short bar; empty in silence.
+fn level_meter(ui: &mut Ui, level: Option<f32>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(SOUND_METER_WIDTH, 6.0), Sense::hover());
+    let c = ui::colors(ui);
+    ui.painter().rect_filled(rect, 3.0, c.field);
+    if let Some(level) = level {
+        let mut fill = rect;
+        fill.set_width(rect.width() * level.clamp(0.0, 1.0));
+        ui.painter().rect_filled(fill, 3.0, c.success);
+        // Only while something plays, so silence costs no redraws.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(66));
     }
 }
 

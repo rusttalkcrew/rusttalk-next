@@ -1351,3 +1351,141 @@ fn a_dropped_connection_keeps_the_calls_room_and_watch() {
         assert_eq!(home.voice.terminals.watched(), Some("ann-shell"));
     }
 }
+
+/// Watching a screen that sends sound: a sound button beside the sharer's name, green
+/// while listening, and the Sound panel beside Members lists the stream.
+#[test]
+fn a_watched_screen_has_a_sound_button_and_the_sound_panel_lists_it() {
+    for (size, dark) in [Vec2::new(1100.0, 1000.0), Vec2::new(1100.0, 1000.0)]
+        .into_iter()
+        .zip([true, false])
+    {
+        let data = tempfile::tempdir().unwrap();
+        let mut h = in_call(dark, size, data.path());
+        let screen = crate::server::Screen {
+            viewers: 1,
+            local: false,
+            sid: "TR_screen".into(),
+            name: "Ann's screen".into(),
+            control: None,
+        };
+        {
+            let home = &mut h.state_mut().as_mut().unwrap().0;
+            let sid = "TR_sound".to_owned().try_into().unwrap();
+            let ann = &mut home.servers[0].voice.get_mut(&PROJECTS).unwrap()[1];
+            ann.apps = vec![(sid, "System sound".into())];
+            ann.screens = vec![screen.clone()];
+            crate::call::watch_for_test(home, &screen);
+            home.layout.split.chat_hidden = false;
+            home.layout.split.side_by_side = false;
+        }
+        h.run_steps(4);
+        h.get_by_label(t!("call.stream_sound_on"));
+        capture(&mut h, size, dark, "stream-sound-off");
+        home(&h).voice.audio.set_listening("TR_sound", true);
+        h.run_steps(4);
+        h.get_by_label(t!("call.stream_sound_off"));
+        assert!(
+            crate::call::new_sound(home(&h)),
+            "a new sound marks the button"
+        );
+        h.get_by_label(t!("layout.show_audio")).click();
+        h.run_steps(4);
+        assert!(home(&h).layout.audio_panel);
+        assert!(!crate::call::new_sound(home(&h)), "the panel showed it");
+        // Its volume in the channel list, and in the panel.
+        let volume = format!("{}: System sound", t!("call.volume"));
+        assert_eq!(h.query_all_by_label(&volume).count(), 2);
+        // Playing loud: its level shows in the slider's track.
+        let ann = home(&h).servers[0].voice[&PROJECTS][1].person;
+        let stream = (ann, Some("System sound".to_owned()));
+        home(&h)
+            .voice
+            .audio
+            .play_app_for_test("TR_sound", stream, -25.0);
+        h.run_steps(2);
+        capture(&mut h, size, dark, "sound-panel");
+        // Not listening: dimmed in the panel, with a Listen button.
+        home(&h).voice.audio.set_listening("TR_sound", false);
+        h.run_steps(4);
+        let listen = format!("{}: System sound", t!("call.listen"));
+        assert_eq!(h.query_all_by_label(&listen).count(), 2);
+        capture(&mut h, size, dark, "sound-panel-off");
+        // Members switches the same panel back.
+        h.get_by_label(t!("layout.show_members")).click();
+        h.run_steps(4);
+        assert!(!home(&h).layout.audio_panel);
+        assert!(home(&h).layout.members_shown());
+    }
+}
+
+/// The Sound panel fits a phone and a small desktop window, in both themes.
+#[test]
+fn the_sound_panel_fits_phone_and_desktop() {
+    for (size, dark) in [Vec2::new(390.0, 844.0), Vec2::new(1100.0, 700.0)]
+        .into_iter()
+        .flat_map(|size| [(size, true), (size, false)])
+    {
+        let data = tempfile::tempdir().unwrap();
+        let mut h = in_call(dark, size, data.path());
+        {
+            let home = &mut h.state_mut().as_mut().unwrap().0;
+            let sid = "TR_sound".to_owned().try_into().unwrap();
+            let ann = &mut home.servers[0].voice.get_mut(&PROJECTS).unwrap()[1];
+            ann.apps = vec![(sid, "System sound".into())];
+            home.voice.audio.set_listening("TR_sound", true);
+        }
+        h.run_steps(2);
+        h.get_by_label(t!("layout.show_audio")).click();
+        h.run_steps(4);
+        h.get_by_label(t!("call.audio_you"));
+        let ann = home(&h).servers[0].voice[&PROJECTS][1].person;
+        let stream = (ann, Some("System sound".to_owned()));
+        home(&h)
+            .voice
+            .audio
+            .play_app_for_test("TR_sound", stream, -25.0);
+        h.run_steps(2);
+        capture(&mut h, size, dark, "sound-panel-fit");
+    }
+}
+
+/// A phone call into the room heads the Sound panel with its two choices, and is not
+/// listed again under the person whose app carries it.
+#[test]
+fn a_phone_caller_heads_the_sound_panel_with_listen_and_talk() {
+    for dark in [true, false] {
+        let size = Vec2::new(1100.0, 900.0);
+        let data = tempfile::tempdir().unwrap();
+        let mut h = in_call(dark, size, data.path());
+        {
+            let home = &mut h.state_mut().as_mut().unwrap().0;
+            let sid = "TR_phone".to_owned().try_into().unwrap();
+            let ann = &mut home.servers[0].voice.get_mut(&PROJECTS).unwrap()[1];
+            ann.apps = vec![(sid, "Grandma".into())];
+            let call = rusttalk_core::client::voice::phone::Call {
+                host: "ann".into(),
+                session: "s".into(),
+                track: "TR_phone".into(),
+            };
+            let off = crate::phone::ConsentStatus::Off;
+            home.voice.external_phones = vec![(call, "Grandma".into(), off)];
+            home.layout.split.chat_hidden = false;
+            home.layout.split.side_by_side = false;
+        }
+        h.run_steps(2);
+        h.get_by_label(t!("layout.show_audio")).click();
+        h.run_steps(4);
+        h.get_by_label(t!("call.phone_listen"));
+        h.get_by_label(t!("call.phone_talk"));
+        let again = format!("{}: Grandma", t!("call.listen"));
+        // Only its row in the channel list: the panel shows it once, on top.
+        assert_eq!(h.query_all_by_label(&again).count(), 1);
+        capture(&mut h, size, dark, "sound-panel-phone");
+        // Chat beside the call: a narrower panel, and still nothing spills over.
+        h.state_mut().as_mut().unwrap().0.layout.split.side_by_side = true;
+        h.run_steps(4);
+        h.get_by_label(t!("call.phone_talk"));
+        capture(&mut h, size, dark, "sound-panel-beside");
+    }
+}
