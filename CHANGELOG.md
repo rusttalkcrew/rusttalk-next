@@ -11,6 +11,8 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Keys to your channels and DMs are now locked with post-quantum encryption for every device that supports it, on servers that support it.
+
 ## v0.17.0 - 2026-12-15
 
 - Ctrl+K finds every setting by its name or what it does (try "compact" or "smaller"). Pick one and Settings opens at that option, lit up for a moment.

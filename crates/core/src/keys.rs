@@ -40,7 +40,7 @@ pub const CLASSIC_ENVELOPE_LEN: usize = 32 + 32 + TAG + 64;
 const HYBRID: u8 = 0x02;
 const XWING_ENC: usize = 1120;
 /// A hybrid envelope: version, X-Wing enc, the sealed 32-byte key, and the sender's
-/// signature. Not used yet (#797).
+/// signature.
 pub const HYBRID_ENVELOPE_LEN: usize = 1 + XWING_ENC + 32 + TAG + 64;
 
 #[derive(Debug, Error)]
@@ -274,6 +274,22 @@ pub struct MemberDevice {
     pub pq_id: Option<String>,
 }
 
+/// Devices whose PQ tails `POST /v1/member-devices/pq` may ask for at once.
+pub const PQ_BATCH: usize = 64;
+
+/// `POST /v1/member-devices/pq`: up to `PQ_BATCH` device signing keys.
+#[derive(Serialize, Deserialize)]
+pub struct PqRequest {
+    pub devices: Vec<String>,
+}
+
+/// One device's PQ tail; devices without one are left out of the reply.
+#[derive(Serialize, Deserialize)]
+pub struct PqTail {
+    pub device: String,
+    pub pq: String,
+}
+
 #[derive(Clone, Copy)]
 pub struct EnvelopeContext {
     pub server_id: [u8; 32],
@@ -410,7 +426,7 @@ impl EnvelopeContext {
     /// Like `wrap`, but hybrid post-quantum: HPKE with X-Wing (ML-KEM-768 + X25519) to the
     /// recipient's v3 certificate, so the key stays safe if either half holds. The format is
     /// `0x02 || enc (1,120) || ciphertext (48) || signature (64)`; the signature covers
-    /// `hybrid_info || commitment || 0x02 || enc || ciphertext`. Not used yet (#797).
+    /// `hybrid_info || commitment || 0x02 || enc || ciphertext`.
     pub fn wrap_hybrid(
         &self,
         key: &Key,

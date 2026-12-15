@@ -1787,7 +1787,9 @@ retained. A contact that both sides hold with a `changed` time keeps the later
 change instead. Leaving a server records its origin in `left`, and removing a
 setting or contact sets it to `null`, so an older or replayed blob cannot bring
 it back. Pin conflicts are reported and never adopted; local and saved pins
-stay. Devices persist their snapshot and version so a server cannot roll them
+stay. `pq` maps each own device's signing key to SHA-256 of its PQ tail (see
+[Crypto](crypto.md#hybrid-envelopes-and-v3-device-certificates)); it is merged
+as a union, the first value per device winning, and left out when empty. Devices persist their snapshot and version so a server cannot roll them
 back by serving an older blob.
 Apply pending local edits after merging and publish the next version to all
 current peers. A failed peer is reported separately and can catch up after

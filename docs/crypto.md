@@ -318,15 +318,34 @@ A historical key requires a remaining holder when a new envelope must
 be created. If all holders lose a key, an old envelope whose sender is
 no longer current cannot restore that history.
 
-### Hybrid envelopes and v3 device certificates (not sent yet)
+### Hybrid envelopes and v3 device certificates
 
 Core can build, verify and open these formats (#797). Servers that advertise
 `hybrid_wraps` (#801) store device PQ tails and accept hybrid envelopes (see
 [Protocol](protocol.md#hybrid-key-envelopes)). Apps send their PQ tail when
 they sign in to such a server, and open hybrid envelopes addressed to them on
-every key path; they don't wrap hybrid yet (#803). Should a server refuse the
-tail (`invalid_pq` or `device_pq_changed`), the app signs in once more without
-it.
+every key path. Should a server refuse the tail (`invalid_pq` or
+`device_pq_changed`), the app signs in once more without it.
+
+**Sending (#803).** On a server with `hybrid_wraps`, the app wraps hybrid to
+every device, its own included, whose tail it fetched (by `pq_id`, through
+`POST /v1/member-devices/pq`) and verified against that device's certificate;
+other devices get classic wraps. Tails are cached per connection and fetched
+again only when a device's `pq_id` changes. This covers key uploads, new epochs
+and rotations, new channels and DMs; report keys stay classic (#806).
+
+**Downgrade pins.** The first verified tail of each device is pinned, as
+SHA-256 of the tail, for the whole profile (`revocations/pq/<device>`, shared
+by every server). The app also remembers each server that advertised
+`hybrid_wraps` (`revocations/pq/servers/<server>`). Pins never change or
+expire, because a device's tail is derived from its key. The app never wraps
+classic to a pinned device on a server that takes, or once took, hybrid wraps:
+if that server lists the device without its tail, or with another one, the
+wrap is refused and logged, and the device waits for the key from another
+member. Own devices' pins also travel in the encrypted sync blob (`pq`), which
+no server can change. A server that never advertised `hybrid_wraps` can't
+store hybrid envelopes, so everything there stays classic. A server can still
+hide a tail from someone who has never seen it (trust on first use).
 Everything below is additive: classic 144-byte envelopes and v2
 certificates are unchanged.
 

@@ -390,6 +390,9 @@ impl DeviceSync {
             for snapshot in &snapshots {
                 deletes.merge(&dm_deleted(&snapshot.state.settings));
             }
+            // PQ pins from every server, not only the newest blob, which an older app
+            // may have pushed without them.
+            sync::union_pq(&mut saved.snapshot.state, &snapshots);
             if let Some(remote) = snapshots.into_iter().next() {
                 for conflict in sync::merge(data, &mut saved.snapshot, remote)? {
                     tracing::warn!(reason = %conflict.reason, "a synced server pin differs; not adopted");
@@ -406,6 +409,9 @@ impl DeviceSync {
             }
             keep_deletes(&mut saved.snapshot.state, &deletes);
             saved.snapshot.state.revocations = verified;
+            if let Err(error) = records.sync_pq(identity, &mut saved.snapshot.state.pq) {
+                tracing::warn!(error = %format_args!("{error:#}"), "syncing PQ pins failed");
+            }
             let first_matches_local = first_meta.is_some_and(|(version, state)| {
                 version == saved.snapshot.version && state == saved.snapshot.state
             });
