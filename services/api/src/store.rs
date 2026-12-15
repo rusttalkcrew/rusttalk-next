@@ -290,21 +290,30 @@ pub fn log_closed(sessions: Vec<i64>, at: i64, reason: &'static str) {
 }
 
 /// Hourly is soon enough: this only matters for keys that are otherwise left alone.
-async fn pq_rotations(app: &crate::App) {
+/// Returns how many scopes were asked to rotate.
+pub(crate) async fn pq_rotations(app: &crate::App, at: i64) -> u64 {
     let result = async {
+        // Usually nothing is due, so check with a read before taking the writer.
+        let mut read = app.db.begin().await?;
+        let due = crate::keys::pq_rotation_due(&mut read, at).await?;
+        read.commit().await?;
+        if !due {
+            return Ok(0);
+        }
         let mut tx = write(&app.db).await?;
-        let asked = crate::keys::request_pq_rotations(&mut tx, now()?).await?;
+        let asked = crate::keys::request_pq_rotations(&mut tx, at).await?;
         tx.commit().await?;
         if asked != 0 {
             tracing::info!(scopes = asked, "asked for post-quantum key rotations");
             app.signal(crate::Change::Keys);
         }
-        Ok::<_, ApiError>(())
+        Ok::<_, ApiError>(asked)
     }
     .await;
-    if let Err(error) = result {
+    result.unwrap_or_else(|error| {
         tracing::error!(reason = error.code, "post-quantum rotation check failed");
-    }
+        0
+    })
 }
 
 pub async fn expire_records(app: crate::App) {
@@ -316,7 +325,9 @@ pub async fn expire_records(app: crate::App) {
         ticks = (ticks + 1) % 120;
         if ticks == 0 {
             optimize(&app.db, "PRAGMA optimize").await;
-            pq_rotations(&app).await;
+            if let Ok(at) = now() {
+                pq_rotations(&app, at).await;
+            }
         }
         let result = async {
             let mut tx = write(&app.db).await?;
