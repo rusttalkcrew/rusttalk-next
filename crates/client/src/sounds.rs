@@ -135,25 +135,153 @@ impl Cue {
             // A single note, so it is not mistaken for any two- or three-note chime.
             Self::Muted => &[369.99],
             Self::Unmuted => &[554.37],
-            // Two short trills like a small phone, with a rest (0 Hz) between.
-            Self::Ring => &[
-                783.99, 987.77, 783.99, 987.77, 0.0, 783.99, 987.77, 783.99, 987.77,
-            ],
+            // A tune of its own, see `Ringtone`.
+            Self::Ring => &[],
             // Higher than the call chimes, so a message is not mistaken for one.
             Self::Message => &[1046.5, 1318.51],
             // High, down and back up, like a tap on the shoulder.
             Self::Poked => &[1318.51, 1046.5, 1318.51],
         };
         let volume = volume.clamp(0.0, 1.0);
-        notes.iter().flat_map(move |&hz| {
-            (0..rate / 12).map(move |i| {
-                let secs = i as f32 / rate as f32;
-                let gain = (secs / 0.008).min(1.0) * (1.0 - secs / 0.075).max(0.0).powi(2);
-                let phase = std::f32::consts::TAU * hz * secs;
-                ((phase.sin() + 0.15 * (2.0 * phase).sin()) * gain * volume * 6000.0) as i16
-            })
-        })
+        let ring = if self == Self::Ring {
+            Ringtone::default().samples(rate, volume)
+        } else {
+            Vec::new()
+        };
+        ring.into_iter().chain(chimes(notes, rate, volume))
     }
+}
+
+/// Sine notes of 1/12 s with a soft attack and decay; 0 Hz is a rest.
+fn chimes(notes: &'static [f32], rate: u32, volume: f32) -> impl Iterator<Item = i16> {
+    notes.iter().flat_map(move |&hz| {
+        (0..rate / 12).map(move |i| {
+            let secs = i as f32 / rate as f32;
+            let gain = (secs / 0.008).min(1.0) * (1.0 - secs / 0.075).max(0.0).powi(2);
+            let phase = std::f32::consts::TAU * hz * secs;
+            ((phase.sin() + 0.15 * (2.0 * phase).sin()) * gain * volume * 6000.0) as i16
+        })
+    })
+}
+
+/// What rings for a call or a voice request, picked in the sound settings. A new one
+/// is a variant here, its label and its samples.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ringtone {
+    Classic,
+    /// Also for a ringtone this version doesn't know, from a newer app's settings;
+    /// serde wants this one last, so new ringtones go above it.
+    #[default]
+    #[serde(other)]
+    EveningWave,
+}
+
+impl Ringtone {
+    pub const ALL: [Self; 2] = [Self::EveningWave, Self::Classic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EveningWave => t!("sounds.ringtone_evening_wave"),
+            Self::Classic => t!("sounds.ringtone_classic"),
+        }
+    }
+
+    pub fn samples(self, rate: u32, volume: f32) -> Vec<i16> {
+        match self {
+            Self::EveningWave => evening_wave(rate, volume),
+            // Two short trills like a small phone, with a rest between.
+            Self::Classic => chimes(
+                &[
+                    783.99, 987.77, 783.99, 987.77, 0.0, 783.99, 987.77, 783.99, 987.77,
+                ],
+                rate,
+                volume,
+            )
+            .collect(),
+        }
+    }
+
+    /// Seconds from one ring to the next while a call rings: a long tune needs longer.
+    pub fn every(self) -> f64 {
+        match self {
+            Self::EveningWave => 8.0,
+            Self::Classic => 4.0,
+        }
+    }
+}
+
+/// The evening wave ringtone: an electric piano playing A minor, F, C and G as broken
+/// chords, each note a (beat, MIDI note, loudness).
+const EVENING_WAVE: &[(f32, u8, f32)] = &[
+    (0.0, 45, 0.6),
+    (0.0, 69, 0.8),
+    (0.5, 72, 0.7),
+    (1.0, 76, 0.8),
+    (1.5, 72, 0.6),
+    (2.0, 41, 0.6),
+    (2.0, 69, 0.8),
+    (2.5, 72, 0.7),
+    (3.0, 77, 0.9),
+    (3.5, 76, 0.7),
+    (4.0, 48, 0.6),
+    (4.0, 67, 0.8),
+    (4.5, 72, 0.7),
+    (5.0, 76, 0.9),
+    (6.0, 43, 0.6),
+    (6.0, 71, 0.8),
+    (6.0, 74, 0.8),
+    (6.0, 79, 0.8),
+];
+
+/// `EVENING_WAVE` at 84 beats a minute, each note ringing out for 3 s over a soft echo:
+/// about 7 s.
+fn evening_wave(rate: u32, volume: f32) -> Vec<i16> {
+    use std::f32::consts::TAU;
+    const BEAT: f32 = 60.0 / 84.0;
+    const NOTE: f32 = 3.0;
+    // The piano's partials: (frequency ratio, level, decay in seconds).
+    const PARTIALS: [(f32, f32, f32); 3] = [(1.0, 1.0, 1.6), (2.0, 0.35, 0.8), (3.0, 0.12, 0.4)];
+    let rate = rate as f32;
+    let last = EVENING_WAVE
+        .iter()
+        .map(|(beat, ..)| *beat)
+        .fold(0.0, f32::max);
+    let mut out = vec![0.0f32; ((last * BEAT + NOTE) * rate) as usize];
+    for &(beat, note, loudness) in EVENING_WAVE {
+        let hz = 440.0 * 2f32.powf((f32::from(note) - 69.0) / 12.0);
+        let start = (beat * BEAT * rate) as usize;
+        let length = (NOTE * rate) as usize;
+        for (i, sample) in out[start..].iter_mut().take(length).enumerate() {
+            let secs = i as f32 / rate;
+            // A quick attack, a slow tremolo and a short fade at the end, so nothing clicks.
+            let envelope = (secs / 0.006).min(1.0)
+                * (1.0 - 0.075 * (1.0 - (TAU * 4.5 * secs).cos()))
+                * ((NOTE - secs) / 0.3).min(1.0);
+            let tone: f32 = (PARTIALS.iter())
+                .map(|&(ratio, level, decay)| {
+                    level * (-secs / decay).exp() * (TAU * hz * ratio * secs).sin()
+                })
+                .sum();
+            *sample += tone * envelope * loudness;
+        }
+    }
+    let delay = (0.36 * rate) as usize;
+    for i in delay..out.len() {
+        out[i] += out[i - delay] * 0.22;
+    }
+    // The echo carries on past the notes' own fade: fade the whole end out too.
+    let fade = (0.4 * rate) as usize;
+    let end = out.len() - fade;
+    for (i, sample) in out[end..].iter_mut().enumerate() {
+        *sample *= 1.0 - i as f32 / fade as f32;
+    }
+    let peak = out
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    // A little louder than the chimes, so it is heard across the room.
+    let gain = 9000.0 * volume / peak.max(f32::EPSILON);
+    out.iter().map(|sample| (sample * gain) as i16).collect()
 }
 
 /// The bundled lines of one pack folder in `assets/voice/`, one Ogg file per cue,
@@ -281,6 +409,7 @@ pub struct Preferences {
     #[serde(deserialize_with = "known_cues")]
     pub disabled: Vec<Cue>,
     pub voice: VoicePack,
+    pub ringtone: Ringtone,
 }
 
 impl Default for Preferences {
@@ -290,6 +419,7 @@ impl Default for Preferences {
             volume: 0.5,
             disabled: Vec::new(),
             voice: VoicePack::Off,
+            ringtone: Ringtone::default(),
         }
     }
 }
@@ -318,6 +448,11 @@ impl Preferences {
         let volume = self.volume.clamp(0.0, 1.0);
         Some(match self.voice.line(cue) {
             Some(line) => Box::new(line.iter().map(move |&s| (f32::from(s) * volume) as i16)),
+            None if cue == Cue::Ring => Box::new(
+                self.ringtone
+                    .samples(crate::audio::RATE, volume)
+                    .into_iter(),
+            ),
             None => Box::new(cue.samples(crate::audio::RATE, volume)),
         })
     }
@@ -494,6 +629,46 @@ mod tests {
             for other in &sounds[index + 1..] {
                 assert_ne!(sound, other, "{:?}", Cue::ALL[index]);
             }
+        }
+    }
+
+    #[test]
+    fn the_ringtone_is_a_tune_that_fits_between_rings() {
+        let ring: Vec<i16> = Cue::Ring.samples(48_000, 1.0).collect();
+        let secs = ring.len() as f32 / 48_000.0;
+        assert!((6.0..8.0).contains(&secs), "{secs} s");
+        let peak = ring
+            .iter()
+            .map(|sample| sample.unsigned_abs())
+            .max()
+            .unwrap();
+        assert!((8_000..=9_000).contains(&peak), "{peak}");
+        // It fades out instead of stopping with a click.
+        assert!(
+            ring[ring.len() - 10..]
+                .iter()
+                .all(|sample| sample.abs() < 50)
+        );
+        assert!(Cue::Ring.samples(48_000, 0.0).all(|sample| sample == 0));
+    }
+
+    #[test]
+    fn the_picked_ringtone_rings_and_an_unknown_one_falls_back() {
+        let mut prefs = Preferences::default();
+        assert_eq!(prefs.ringtone, Ringtone::EveningWave);
+        let rings = |prefs: &Preferences| prefs.sound(Cue::Ring).unwrap().collect::<Vec<_>>();
+        let evening = rings(&prefs);
+        prefs.ringtone = Ringtone::Classic;
+        let classic = rings(&prefs);
+        assert_ne!(evening, classic);
+        assert!(classic.len() < evening.len() / 4);
+        assert!(Ringtone::Classic.every() < Ringtone::EveningWave.every());
+        let newer: Preferences =
+            serde_json::from_str(r#"{"ringtone": "from_the_future"}"#).unwrap();
+        assert_eq!(newer.ringtone, Ringtone::EveningWave);
+        for tone in Ringtone::ALL {
+            let secs = tone.samples(48_000, 1.0).len() as f64 / 48_000.0;
+            assert!(secs < tone.every(), "{tone:?} rings for {secs} s");
         }
     }
 
