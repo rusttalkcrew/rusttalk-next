@@ -129,6 +129,20 @@ const WRAP_SLOW_DOWN_MAX: Duration = Duration::from_secs(60);
 /// one turn per device, and the fewest turns it is cut into: 250 ms apart in small groups.
 const TURN_MAX: Duration = Duration::from_secs(3);
 const TURNS: u32 = 12;
+/// Fetches of the key state that one sync makes again because it rejected an envelope.
+const REJECT_REFETCHES: u32 = 3;
+
+/// Names a listed envelope by its slot, sender and bytes.
+fn rejection_id(wrapped: &keys::WrappedKey) -> [u8; 32] {
+    let need = &wrapped.need;
+    Sha256::new()
+        .chain_update(serde_json::to_vec(&(need.scope, need.epoch)).unwrap_or_default())
+        .chain_update(wrapped.sender.as_bytes())
+        .chain_update([0])
+        .chain_update(wrapped.envelope.as_bytes())
+        .finalize()
+        .into()
+}
 
 /// How long this device waits before taking shared key work. Every member ranks the
 /// devices by the same hash of `task`, so the first online one acts and the rest find the
@@ -614,6 +628,10 @@ impl<'a> KeyClient<'a> {
     async fn reconcile(&mut self, connecting: bool, paused: bool, urgent: bool) -> Result<()> {
         let mut waited = false;
         let mut attempted = HashSet::new();
+        // Envelopes this sync rejected, so a server that keeps listing them can't make it
+        // reject and fetch again for ever; and how often a rejection fetched again.
+        let mut rejected = HashSet::new();
+        let mut reject_refetches = 0;
         // Looping only because a wrap raced: a 429 now just puts the rest off.
         let mut wrap_race = false;
         loop {
@@ -659,6 +677,7 @@ impl<'a> KeyClient<'a> {
             }
 
             let mut refetch = false;
+            let mut rejected_now = false;
             let mut learned = false;
             for wrapped in state.envelopes {
                 let Some(sender) = self.device(&wrapped.sender) else {
@@ -678,6 +697,10 @@ impl<'a> KeyClient<'a> {
                     .get(&slot)
                     .is_some_and(|held| held.envelope == wrapped.envelope)
                 {
+                    continue;
+                }
+                if !rejected.is_empty() && rejected.contains(&rejection_id(&wrapped)) {
+                    // Rejected already this sync: as if the server no longer listed it.
                     continue;
                 }
                 if !self.dm_allows(slot.0, sender.person_id()) {
@@ -762,7 +785,8 @@ impl<'a> KeyClient<'a> {
                             .json(&json!({"scope": slot.0, "epoch": slot.1, "sender": wrapped.sender, "envelope": wrapped.envelope}))
                             .send().await?;
                         key_state_raced(reply).await?;
-                        refetch = true;
+                        rejected.insert(rejection_id(&wrapped));
+                        rejected_now = true;
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -774,8 +798,20 @@ impl<'a> KeyClient<'a> {
                             .json(&json!({"scope": slot.0, "epoch": slot.1, "sender": wrapped.sender, "envelope": wrapped.envelope}))
                             .send().await?;
                         key_state_raced(reply).await?;
-                        refetch = true;
+                        rejected.insert(rejection_id(&wrapped));
+                        rejected_now = true;
                     }
+                }
+            }
+            if rejected_now {
+                if reject_refetches < REJECT_REFETCHES {
+                    reject_refetches += 1;
+                    refetch = true;
+                } else if reject_refetches == REJECT_REFETCHES {
+                    reject_refetches += 1;
+                    tracing::warn!(
+                        "the server keeps listing bad key envelopes; going on without them"
+                    );
                 }
             }
             let readable: HashSet<_> = state.scopes.iter().map(|state| state.scope).collect();

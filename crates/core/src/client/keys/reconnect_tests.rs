@@ -227,6 +227,28 @@ fn wrap(
     })
 }
 
+/// Like `wrap`, but a hybrid (X-Wing) envelope to `recipient`'s v3 certificate.
+fn wrap_hybrid(
+    server_id: [u8; 32],
+    slot: (Scope, i64),
+    key: &Key,
+    commitment: [u8; 32],
+    recipient: &DeviceIdentity,
+    sender: &DeviceIdentity,
+) -> Result<WrappedKey> {
+    let mut wrapped = wrap(server_id, slot, key, commitment, recipient, sender)?;
+    let context = EnvelopeContext {
+        server_id,
+        scope: slot.0,
+        epoch: slot.1,
+        commitment,
+    };
+    let person = *recipient.certificate.person_id();
+    let v3 = crate::identity::PqCertificate::verify(person, &recipient.pq_certificate()?)?;
+    wrapped.envelope = encode(&context.wrap_hybrid(key, &v3, sender)?);
+    Ok(wrapped)
+}
+
 fn plain(server_id: [u8; 32], slot: (Scope, i64), key: &Key) -> [u8; 32] {
     EnvelopeContext::new(server_id, slot.0, slot.1, key).commitment
 }
@@ -1325,5 +1347,124 @@ async fn the_epoch_creator_waits_only_for_a_429() -> Result<()> {
     assert_eq!(api.asked("POST /v1/keys"), 3);
     assert!(live.wrap_cooldown.is_none());
     assert!(live.wrap_at == Some(later), "the pause was changed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn classic_and_hybrid_envelopes_open_for_the_space_channels_and_dms() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    let (words, me) = DeviceIdentity::create("reader")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let (_, peer) = DeviceIdentity::create("peer")?;
+    let (text, dm) = (channel(5), channel(6));
+    let peer_id = *peer.certificate.person_id();
+    let pair = keys::dm_pair(*me.certificate.person_id(), peer_id);
+    let mut envelopes = Vec::new();
+    let mut held = Vec::new();
+    // Epoch 1 of each scope arrives classic, epoch 2 hybrid.
+    for (scope, sender) in [(space(), &sibling), (text, &sibling), (dm, &peer)] {
+        for epoch in [1, 2] {
+            let key = keys::random_key()?;
+            let commitment = if scope == dm {
+                EnvelopeContext::new_dm(SERVER, scope, epoch, &key, pair).commitment
+            } else {
+                plain(SERVER, (scope, epoch), &key)
+            };
+            let make = if epoch == 1 { wrap } else { wrap_hybrid };
+            envelopes.push(make(SERVER, (scope, epoch), &key, commitment, &me, sender)?);
+            held.push(((scope, epoch), key));
+        }
+    }
+    // A hybrid envelope with one byte of its ciphertext changed is rejected.
+    let tampered_key = keys::random_key()?;
+    let slot = (space(), 3);
+    let mut tampered = wrap_hybrid(
+        SERVER,
+        slot,
+        &tampered_key,
+        plain(SERVER, slot, &tampered_key),
+        &me,
+        &sibling,
+    )?;
+    let mut bytes = crate::auth::decode_bytes(&tampered.envelope)?;
+    assert_eq!(bytes.len(), keys::HYBRID_ENVELOPE_LEN);
+    bytes[1130] ^= 1;
+    tampered.envelope = encode(&bytes);
+    envelopes.push(tampered);
+
+    api.devices(&[&me, &sibling, &peer]);
+    api.set("POST /v1/keys/reject", vec![(200, "{}".into())]);
+    let scopes = [(space(), 3), (text, 2), (dm, 2)];
+    api.keys(&[state(&scopes, envelopes)]);
+    let pins = HashMap::from([(
+        dm.id,
+        DmPin::With {
+            peer: peer_id,
+            anchor: None,
+        },
+    )]);
+    let client = connect(&server, &me, Some(pins), &Verified::default()).await?;
+    assert_eq!(opens(), 7);
+    for ((scope, epoch), key) in &held {
+        assert!(
+            client.key(*scope, *epoch) == Some(key),
+            "{:?} epoch {epoch}",
+            scope.kind
+        );
+    }
+    assert!(client.key(space(), 3).is_none());
+    assert_eq!(api.asked("POST /v1/keys/reject"), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_keeps_listing_bad_envelopes_cannot_stall_the_sync() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    let (words, me) = DeviceIdentity::create("reader")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let key = keys::random_key()?;
+    let good = (space(), 1);
+    let valid = wrap_hybrid(SERVER, good, &key, plain(SERVER, good, &key), &me, &sibling)?;
+    // A hybrid envelope for epoch 2 with one ciphertext byte changed, under a fresh key.
+    let bad = || -> Result<WrappedKey> {
+        let key = keys::random_key()?;
+        let slot = (space(), 2);
+        let mut wrapped =
+            wrap_hybrid(SERVER, slot, &key, plain(SERVER, slot, &key), &me, &sibling)?;
+        let mut bytes = crate::auth::decode_bytes(&wrapped.envelope)?;
+        bytes[1130] ^= 1;
+        wrapped.envelope = encode(&bytes);
+        Ok(wrapped)
+    };
+    api.devices(&[&me, &sibling]);
+    api.set("POST /v1/keys/reject", vec![(200, "{}".into())]);
+    let scopes = [(space(), 2)];
+
+    // The same bad envelope on every fetch: rejected once, then treated as gone.
+    api.keys(&[state(&scopes, vec![valid.clone(), bad()?])]);
+    let client = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    assert!(client.key(space(), 1) == Some(&key));
+    assert!(client.key(space(), 2).is_none());
+    assert_eq!(api.asked("POST /v1/keys/reject"), 1);
+    assert_eq!(api.asked("GET /v1/keys"), 2);
+
+    // A new bad envelope on every fetch: the sync fetches again at most three times.
+    let api = Api::start().await?;
+    let server = api.server(profile.path(), SERVER);
+    api.devices(&[&me, &sibling]);
+    api.set("POST /v1/keys/reject", vec![(200, "{}".into())]);
+    let states: Vec<_> = (0..20)
+        .map(|_| Ok(state(&scopes, vec![valid.clone(), bad()?])))
+        .collect::<Result<_>>()?;
+    api.keys(&states);
+    let client = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    assert!(client.key(space(), 1) == Some(&key));
+    assert!(client.key(space(), 2).is_none());
+    assert_eq!(api.asked("POST /v1/keys/reject"), 4);
+    assert_eq!(api.asked("GET /v1/keys"), 4);
     Ok(())
 }

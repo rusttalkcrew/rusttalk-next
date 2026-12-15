@@ -318,12 +318,15 @@ A historical key requires a remaining holder when a new envelope must
 be created. If all holders lose a key, an old envelope whose sender is
 no longer current cannot restore that history.
 
-### Hybrid envelopes and v3 device certificates (not used yet)
+### Hybrid envelopes and v3 device certificates (not sent yet)
 
-Core can build, verify and open these formats (#797), but no app makes
-them yet. Servers that advertise `hybrid_wraps` (#801) store device PQ tails
-and accept hybrid envelopes (see [Protocol](protocol.md#hybrid-key-envelopes)).
-Apps open a hybrid envelope if one ever arrives.
+Core can build, verify and open these formats (#797). Servers that advertise
+`hybrid_wraps` (#801) store device PQ tails and accept hybrid envelopes (see
+[Protocol](protocol.md#hybrid-key-envelopes)). Apps send their PQ tail when
+they sign in to such a server, and open hybrid envelopes addressed to them on
+every key path; they don't wrap hybrid yet (#803). Should a server refuse the
+tail (`invalid_pq` or `device_pq_changed`), the app signs in once more without
+it.
 Everything below is additive: classic 144-byte envelopes and v2
 certificates are unchanged.
 

@@ -16,6 +16,7 @@ Unreleased under the new version and date.
 - Settings → Appearance → "Server tree" shows your servers and their channels in one list that opens like folders, instead of icons beside the channel list. Open as many servers as you like and jump to any channel in one click.
 - Settings → Appearance → "Compact messages" puts the time, a small avatar and the name on one line with each message, so more of the chat fits on the screen.
 - Servers can now store each device's post-quantum key and accept post-quantum key wraps, ready for apps that use them. Nothing changes for current apps.
+- Apps now give servers that support it their post-quantum key when signing in, and can open post-quantum key wraps. Keys are still sent the classic way until a later update.
 
 ## v0.16.0 - 2026-12-11
 
