@@ -13,11 +13,17 @@ Unreleased under the new version and date.
 
 - A new Sound panel beside Members shows every voice and shared sound in the call, with its own volume and a live level, and a dot when someone starts sharing sound.
 - Channel headers are tidier: Chat, Files and Gallery are tabs, and a voice channel's view options are in one View menu.
+- Quiet channels and DMs get a new post-quantum key once everyone in them has an app that supports it.
+- Keys to your channels and DMs are now locked with post-quantum encryption for every device that supports it, on servers that support it.
+
+## v0.17.0 - 2026-12-15
+
 - Ctrl+K finds every setting by its name or what it does (try "compact" or "smaller"). Pick one and Settings opens at that option, lit up for a moment.
 - Settings → Appearance → "Server list" puts your servers on the left, in a bar along the top or on the right edge of the window, and "Slim server list" makes their icons smaller. Folders, unread marks and dragging work everywhere, and the top bar scrolls sideways when your servers don't fit.
 - Settings → Appearance → "Server tree" shows your servers and their channels in one list that opens like folders, instead of icons beside the channel list. Open as many servers as you like and jump to any channel in one click.
 - Settings → Appearance → "Compact messages" puts the time, a small avatar and the name on one line with each message, so more of the chat fits on the screen.
 - Servers can now store each device's post-quantum key and accept post-quantum key wraps, ready for apps that use them. Nothing changes for current apps.
+- Apps now give servers that support it their post-quantum key when signing in, and can open post-quantum key wraps. Keys are still sent the classic way until a later update.
 
 ## v0.16.0 - 2026-12-11
 

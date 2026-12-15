@@ -18,6 +18,8 @@ bip39 = { version = "3", features = ["zeroize"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "zeroize"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 hkdf = "0.12"
+# To hand back a sign-in refusal after reading its body (reqwest already uses it).
+http = { version = "1", optional = true }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"], optional = true }
 jpeg-decoder = { version = "0.3.2", default-features = false, optional = true }
 livekit = { version = "=0.11.0", optional = true }
@@ -91,7 +93,7 @@ windows = { version = "0.62.2", features = ["Wdk_System_SystemServices", "Win32_
 
 [features]
 https-client = ["dep:reqwest", "dep:rustls", "reqwest/http2"]
-client = ["dep:anyhow", "dep:boringtun", "dep:image", "dep:jpeg-decoder", "dep:futures-util", "https-client", "reqwest/json", "reqwest/socks", "reqwest/stream", "dep:serde_json", "dep:smoltcp", "dep:tempfile", "dep:tokio", "tokio/io-util", "tokio/macros", "tokio/rt", "dep:tokio-tungstenite", "dep:tracing"]
+client = ["dep:anyhow", "dep:http", "dep:boringtun", "dep:image", "dep:jpeg-decoder", "dep:futures-util", "https-client", "reqwest/json", "reqwest/socks", "reqwest/stream", "dep:serde_json", "dep:smoltcp", "dep:tempfile", "dep:tokio", "tokio/io-util", "tokio/macros", "tokio/rt", "dep:tokio-tungstenite", "dep:tracing"]
 livekit-tls = ["dep:async-trait", "dep:futures-util", "dep:livekit-net", "dep:livekit-protocol", "dep:prost", "dep:reqwest", "dep:rustls", "dep:tokio", "dep:tokio-tungstenite"]
 capture = ["dep:anyhow", "dep:serde_json", "dep:tracing", "dep:wasapi", "dep:windows", "dep:block2", "dep:dispatch2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-core-audio", "dep:objc2-core-audio-types", "dep:objc2-core-foundation", "dep:objc2-foundation"]
 voice = ["dep:rustix", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-misc", "dep:wayland-protocols-wlr", "dep:xkbcommon", "dep:v4l", "client", "livekit-tls", "dep:image", "dep:livekit", "dep:mime_guess", "dep:nokhwa", "dep:nokhwa-bindings-macos", "dep:block2", "dep:dispatch2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-core-foundation", "dep:objc2-core-graphics", "dep:objc2-core-media", "dep:objc2-core-video", "dep:objc2-foundation", "dep:objc2-screen-capture-kit", "dep:windows", "dep:windows-capture", "tokio/fs", "tokio/io-util", "tokio/process", "tokio/rt"]

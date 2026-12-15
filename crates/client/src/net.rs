@@ -1806,6 +1806,8 @@ async fn session<'a>(
         Ok(info) => {
             dm_backfill = info.dm_backfill;
             max_files = info.max_files();
+            // Sign-in sends this device's PQ tail only where the server stores it.
+            api.hybrid_wraps = info.hybrid_wraps;
             Some(info.protocol)
         }
         Err(error) if pin_changed(&error) => return Err(stop_or_retry(error)),
@@ -1815,10 +1817,19 @@ async fn session<'a>(
                 .and_then(reqwest::Error::status)
                 == Some(StatusCode::NOT_FOUND) =>
         {
+            api.hybrid_wraps = false;
             Some(None)
         }
         Err(error) => {
+            // A server that took PQ wraps before is no old server on a hiccup: without the
+            // flag, every device pinned there would get no keys all session. Try again.
+            let records = rusttalk_core::client::revocations::Revocations::in_profile(&ctx.data);
+            if records.hybrid_seen(&server.server_id).unwrap_or(true) {
+                return Err(stop_or_retry(error));
+            }
             tracing::warn!(error = %format_args!("{error:#}"), "reading server version failed");
+            // Only a server-info that says so gets the tail.
+            api.hybrid_wraps = false;
             None
         }
     };
