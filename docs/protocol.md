@@ -410,6 +410,12 @@ routes allow bodies up to 8,192 bytes. The protocol number is unchanged: older
 apps keep sending classic envelopes, and apps send hybrid ones only to servers
 that advertise `hybrid_wraps`.
 
+Once every device that reads a scope has a stored PQ tail, but the scope's
+current epoch still holds a classic envelope, the server sets that scope's
+`rotate` flag (checked hourly). It asks again at most once a week per scope,
+so an older app that takes the turn and wraps classic again can't make it loop.
+Earlier epochs keep their classic envelopes.
+
 Space and profile PUTs update the supplied fields. Omitted fields keep their
 values and explicit null clears a field. Metadata writes require the current
 space epoch.
