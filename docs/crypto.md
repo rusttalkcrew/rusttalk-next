@@ -329,8 +329,9 @@ a server that keeps its database, holds every envelope. A classic envelope
 rests on X25519 alone, so a future quantum computer could open a recorded one
 and read every message, file and call of that epoch. A hybrid envelope rests on
 X-Wing, which stays safe while either X25519 or ML-KEM-768 holds. The
-symmetric layers (XChaCha20-Poly1305, AES-GCM, HKDF-SHA256 with 256-bit keys)
-are not the weak point. Signatures are a different problem: a quantum computer
+symmetric layers for messages, files and keys (XChaCha20-Poly1305,
+ChaCha20-Poly1305 and HKDF-SHA256, all with 256-bit keys) are not the weak
+point; call frames use a 128-bit key (see "What stays classical"). Signatures are a different problem: a quantum computer
 built later can't change what was signed and verified today, so Ed25519 stays
 (see "What stays classical" below).
 
@@ -397,8 +398,11 @@ suite.
   self-addressed envelopes.
 - Classic for every other device, and everywhere on a server that never
   advertised `hybrid_wraps`, which can't store hybrid envelopes.
-- No wrap at all for a pinned device whose tail is missing or different (see
-  below). Classic is never the fallback for a pinned device.
+- No wrap at all for a pinned device whose tail is missing or different, on a
+  server that advertises, or once advertised, `hybrid_wraps` (see below).
+  There, classic is never the fallback for a pinned device, this one
+  included. On a server this profile never saw advertise it, pinned devices
+  get classic wraps too.
 
 Tails are fetched only for wraps this device would actually send, through
 `POST /v1/member-devices/pq` (64 per request). Each must hash to the listed
@@ -437,8 +441,10 @@ directory to get classic wraps it can later break. Against that:
 
 The limit is trust on first use. A server can hide a tail from an app that has
 never seen it, and an app that never saw a server advertise `hybrid_wraps`
-wraps classic there. Pins of other people's devices are per profile and not
-synced, so a new or restored device starts over for them. The profile keeps at
+wraps classic there. Pins of other people's devices and the recorded servers
+are per profile and not in the sync blob, so a new or restored device starts
+over for them: until it first sees a server advertise `hybrid_wraps`, it wraps
+classic there, even to this account's own devices. The profile keeps at
 most 16,384 pins (`MAX_PQ_PINS`); this account's own devices are exempt, but
 once the limit is reached, for example by one server listing many made-up
 members, other new devices still get hybrid wraps without downgrade
@@ -477,8 +483,12 @@ rotation stay exposed to a recording of those envelopes.
 - **Call DTLS:** WebRTC's DTLS-SRTP is classical. Call frames inside it are
   end-to-end encrypted with the media key derived from the channel's epoch
   key (see Media encryption), so a recorded call is as safe as that epoch's
-  wraps. LiveKit signaling uses TLS with the hybrid group where the server
-  offers it (see TLS key exchange).
+  wraps and the frame key. That frame key is AES-128-GCM: the SDK derives a
+  128-bit key from the 32-byte media key with PBKDF2, because webrtc-sys
+  doesn't set libwebrtc's `KeyProviderOptions::key_size`, which defaults to
+  128. AES-128 meets NIST's lowest post-quantum security category but is
+  below the 256-bit keys used everywhere else. LiveKit signaling uses TLS with
+  the hybrid group where the server offers it (see TLS key exchange).
 
 ### Metadata
 
@@ -965,6 +975,8 @@ epoch (8 bytes, positive signed integer, big endian)
 ```
 
 The SDK uses AES-GCM frame encryption from the start of the room session.
+It derives a 128-bit AES frame key from the media key with PBKDF2 (libwebrtc's
+default `key_size`, which webrtc-sys doesn't change).
 The primary key slot is `epoch mod 16` and the SDK's automatic ratchet is
 disabled. Each device reconciles the normal channel-key events, installs
 the newer derived key and switches every local sender to its slot.
