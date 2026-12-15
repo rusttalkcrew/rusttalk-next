@@ -27,7 +27,7 @@ const XWING_SEED_INFO: &[u8] = b"rusttalk device xwing v1";
 /// An X-Wing public key: ML-KEM-768 (1,184 bytes) followed by X25519 (32 bytes).
 pub const XWING_PUBLIC_LEN: usize = 1184 + 32;
 /// The length of a v3 device certificate: the v2 certificate, then the PQ tail
-/// (domain, X-Wing public key, device signature). Not used yet (#797).
+/// (domain, X-Wing public key, device signature).
 pub const PQ_CERT_LEN: usize = PUBLIC_CERT_LEN + PQ_DOMAIN.len() + XWING_PUBLIC_LEN + 64;
 
 pub type XWingPublicKey = <XWing as Kem>::PublicKey;
@@ -90,7 +90,7 @@ impl DeviceIdentity {
 
     /// This device's v3 certificate: the root-signed v2 certificate, the PQ domain and the
     /// X-Wing public key, signed by the device key. The root never signs the X-Wing key: the
-    /// chain is root → device key → X-Wing key. Not used yet (#797).
+    /// chain is root → device key → X-Wing key.
     pub fn pq_certificate(&self) -> Result<Vec<u8>, IdentityError> {
         let xwing = XWing::sk_to_pk(&self.xwing_secret()).to_bytes();
         let mut bytes = [self.certificate.public_bytes()?, PQ_DOMAIN, &xwing].concat();

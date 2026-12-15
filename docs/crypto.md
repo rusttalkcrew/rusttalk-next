@@ -20,7 +20,8 @@ the full person ID.
 Each new device draws independent Ed25519 signing and X25519 agreement
 secrets from the OS. Adding or restoring a device from the recovery words
 derives the same person ID and sync key and issues a new certificate for its
-fresh device keys.
+fresh device keys. A device's X-Wing key for post-quantum wraps is derived
+from its Ed25519 seed (see Hybrid envelopes and v3 device certificates).
 
 ### Signed records
 
@@ -320,51 +321,31 @@ no longer current cannot restore that history.
 
 ### Hybrid envelopes and v3 device certificates
 
-Core can build, verify and open these formats (#797). Servers that advertise
-`hybrid_wraps` (#801) store device PQ tails and accept hybrid envelopes (see
-[Protocol](protocol.md#hybrid-key-envelopes)). Apps send their PQ tail when
-they sign in to such a server, and open hybrid envelopes addressed to them on
-every key path. Should a server refuse the tail (`invalid_pq` or
-`device_pq_changed`), the app signs in once more without it.
+Epoch keys can also be wrapped post-quantum (#797). Classic 144-byte
+envelopes and v2 certificates are unchanged, and older apps keep working.
 
-**Sending (#803).** On a server with `hybrid_wraps`, the app wraps hybrid to
-every device, its own included, whose tail it fetched (by `pq_id`, through
-`POST /v1/member-devices/pq`) and verified against that device's certificate;
-other devices get classic wraps. Tails are cached per connection and fetched
-again only when a device's `pq_id` changes. This covers key uploads, new epochs
-and rotations, new channels and DMs; report keys stay classic (#806).
-
-**Rotation once a scope is post-quantum (#804).** An epoch key is only as safe
-as its weakest wrap, and quiet scopes never rotate on their own. So once every
-reader device of a space, channel or DM has a tail and the current epoch still
-holds a 144-byte envelope, the server sets the scope's `rotate` flag. It sees
-only envelope sizes, which it already stores. Each scope is asked at most once
-a week, because the app that takes the turn may be an older one that still
-wraps classic. History keeps its classic wraps.
-
-**Downgrade pins.** The first verified tail of each device is pinned, as
-SHA-256 of the tail, for the whole profile (`revocations/pq/<device>`, shared
-by every server). The app also remembers each server that advertised
-`hybrid_wraps` (`revocations/pq/servers/<server>`). Pins never change or
-expire, because a device's tail is derived from its key. The app never wraps
-classic to a pinned device on a server that takes, or once took, hybrid wraps:
-if that server lists the device without its tail, or with another one, the
-wrap is refused and logged, and the device waits for the key from another
-member. Own devices' pins also travel in the encrypted sync blob (`pq`), which
-no server can change. A server that never advertised `hybrid_wraps` can't
-store hybrid envelopes, so everything there stays classic. A server can still
-hide a tail from someone who has never seen it (trust on first use).
-Everything below is additive: classic 144-byte envelopes and v2
-certificates are unchanged.
+**Threat model: harvest now, decrypt later.** Anyone who records traffic, or
+a server that keeps its database, holds every envelope. A classic envelope
+rests on X25519 alone, so a future quantum computer could open a recorded one
+and read every message, file and call of that epoch. A hybrid envelope rests on
+X-Wing, which stays safe while either X25519 or ML-KEM-768 holds. The
+symmetric layers for messages, files and keys (XChaCha20-Poly1305,
+ChaCha20-Poly1305 and HKDF-SHA256, all with 256-bit keys) are not the weak
+point; call frames use a 128-bit key (see "What stays classical"). Signatures are a different problem: a quantum computer
+built later can't change what was signed and verified today, so Ed25519 stays
+(see "What stays classical" below).
 
 **X-Wing key.** Each device derives a 32-byte X-Wing seed from its Ed25519
 device seed with HKDF-SHA256 (no salt, info `"rusttalk device xwing v1"`).
-The seed is the X-Wing decapsulation key, so nothing new is stored. It is
-never derived from the X25519 secret, whose public key is in the
-certificate.
+The seed is the X-Wing decapsulation key, derived again for each open and
+never stored, so existing devices get one without re-pairing and older app
+versions still load the same keystore entry. It is never derived from the
+X25519 secret, whose public key is in the certificate. The Ed25519 public key
+reveals only a scalar made by SHA-512 of the seed, not the seed itself
+(`DeviceIdentity::xwing_secret`, `crates/core/src/identity.rs`).
 
 **v3 device certificate (1,492 bytes).** The unchanged root-signed v2
-certificate followed by a tail that the device key signs:
+certificate followed by a 1,301-byte PQ tail that the device key signs:
 
 ```text
 v2 certificate (191) || "rusttalk-device-pq-v1" (21) ||
@@ -372,9 +353,18 @@ X-Wing public key (1,216 = ML-KEM-768 1,184 || X25519 32) ||
 device Ed25519 signature (64) over everything before it
 ```
 
-Readers verify the first 191 bytes as a v2 certificate, then the device
-signature, then the X-Wing key: the ML-KEM half must pass the FIPS 203
-encapsulation key check and the X25519 half must not have low order.
+The root never signs the X-Wing key: the chain is root → device key → X-Wing
+key. The device signature covers the whole v2 certificate, so a tail can't
+move to another certificate. Readers verify the first 191 bytes as a v2
+certificate, then the device signature, then the X-Wing key: the ML-KEM half
+must pass the FIPS 203 encapsulation key check and the X25519 half must not
+have low order (`PqCertificate::verify`, `crates/core/src/identity.rs`). Apps
+rebuild the tail from the seed and send it with sign-in or join to servers
+that advertise `hybrid_wraps`; should a server refuse it (`invalid_pq` or
+`device_pq_changed`), the app signs in once more without it
+(`crates/core/src/client/server.rs`). The server stores the tail once per
+device and lists its `pq_id` (see
+[Protocol](protocol.md#hybrid-key-envelopes)).
 
 **Hybrid envelope (1,233 bytes).** RFC 9180 base mode with X-Wing
 (0x647a), HKDF-SHA256 (0x0001) and ChaCha20-Poly1305 (0x0003), empty AAD,
@@ -393,7 +383,112 @@ epoch (8, big endian) || recipient_Ed25519 (32)
 The sender signs the HPKE info, the epoch commitment, then `0x02`, enc and
 ciphertext. The commitment check is the same as for classic envelopes.
 Readers tell the formats apart by length (144 or 1,233) and, for 1,233
-bytes, the leading `0x02`; anything else is rejected.
+bytes, the leading `0x02`; anything else is rejected
+(`EnvelopeContext::wrap_hybrid` and `open`, `crates/core/src/keys.rs`). The
+X-Wing KEM comes from the `hpke` crate's `mlkem` feature (`x-wing` and
+RustCrypto `ml-kem`), tested against the draft-ietf-hpke-pq vector for this
+suite.
+
+**Choosing hybrid or classic.** The app picks the format per recipient device
+(`pq_wrap`, `crates/core/src/client/keys.rs`):
+
+- Hybrid when the server advertises `hybrid_wraps` and the device has a
+  verified tail that matches its pin, if any. This covers key uploads, new
+  epochs and rotations, new channels and DMs, and the app's own
+  self-addressed envelopes.
+- Classic for every other device, and everywhere on a server that never
+  advertised `hybrid_wraps`, which can't store hybrid envelopes.
+- No wrap at all for a pinned device whose tail is missing or different, on a
+  server that advertises, or once advertised, `hybrid_wraps` (see below).
+  There, classic is never the fallback for a pinned device, this one
+  included. On a server this profile never saw advertise it, pinned devices
+  get classic wraps too.
+
+Tails are fetched only for wraps this device would actually send, through
+`POST /v1/member-devices/pq` (64 per request). Each must hash to the listed
+`pq_id` and verify with `PqCertificate::verify` against the certificate this
+app already verified for that device. Verified tails are kept for the
+connection and the next connection of the same device to the same server,
+and fetched again when a device's `pq_id` changes. This device's own tail is
+rebuilt from its seed, never fetched.
+
+**Downgrade protection.** A server could strip a device's tail from the
+directory to get classic wraps it can later break. Against that:
+
+- **Pins.** The first verified tail of each device is pinned, as SHA-256 of the
+  tail, in the profile's revocation store (`revocations/pq/<device>`, shared
+  by every server in the profile, written under `store.lock`;
+  `crates/core/src/client/revocations.rs`). Pins never change or expire: a
+  tail is derived from its device key, so a different one is never
+  legitimate. This device is always pinned to its own tail. Own devices'
+  pins also travel in the encrypted sync blob (`pq`, unioned across every
+  server's blob, the first value per device winning), which no server can
+  change.
+- **Recorded servers.** Each server that advertised `hybrid_wraps` is recorded
+  (`revocations/pq/servers/<server>`). If it later stops advertising it,
+  pinned devices there still get no classic wrap. If server-info fails (other
+  than a 404) on a recorded server, the app retries the connection instead of
+  treating it as an old server (`crates/client/src/net.rs`).
+- **Fail closed.** A pin that can't be read, or a damaged one, refuses the
+  wrap, and a failed check for the server record counts as recorded. A refused
+  wrap is logged once per device per connection, and the device waits for the
+  key from another member. When this device's own tail is hidden, automatic
+  key work for that scope (new epochs, rotations, DM re-keys) is skipped, and
+  creating a channel or DM fails with "this server doesn't show this device's
+  post-quantum key".
+- **A pin that can't be saved** (full disk, read-only directory) is logged,
+  and the verified tail still wraps hybrid, just unpinned.
+
+The limit is trust on first use. A server can hide a tail from an app that has
+never seen it, and an app that never saw a server advertise `hybrid_wraps`
+wraps classic there. Pins of other people's devices and the recorded servers
+are per profile and not in the sync blob, so a new or restored device starts
+over for them: until it first sees a server advertise `hybrid_wraps`, it wraps
+classic there, even to this account's own devices. The profile keeps at
+most 16,384 pins (`MAX_PQ_PINS`); this account's own devices are exempt, but
+once the limit is reached, for example by one server listing many made-up
+members, other new devices still get hybrid wraps without downgrade
+protection.
+
+**Rotation once a scope is post-quantum (#804).** An epoch key is only as
+safe as its weakest wrap, and quiet scopes never rotate on their own. So once
+every reader device of a space, channel or DM has a tail and the current epoch
+still holds a 144-byte envelope, the server sets the scope's `rotate` flag,
+and apps rotate as they do after a removal. The server sees only envelope
+sizes, which it already stores. The check runs hourly, skips scopes with no
+reader devices or already flagged, and asks each scope at most once a week
+(`PQ_ROTATION_DUE` and `PQ_ROTATION_RETRY`, `services/api/src/keys.rs`),
+because the app that takes the turn may be an older one that wraps classic
+again. Earlier epochs keep their classic wraps: messages sent before the
+rotation stay exposed to a recording of those envelopes.
+
+**What stays classical.**
+
+- **Ed25519 signatures:** root, device, envelope, message and server
+  signatures, and the v3 tail itself. They protect against forgery at the
+  time they are checked, not recorded data, so a later quantum computer gains
+  nothing from old ones. An attacker with a quantum computer today could
+  forge them, which this design does not address.
+- **Classic wraps for compatibility:** devices without a tail, servers
+  without `hybrid_wraps`, and every wrap from an older app. A scope with
+  any such wrap in its current epoch is only as safe as X25519 until the
+  rotation above.
+- **Report wraps:** the report key is wrapped to reviewers with DHKEM(X25519)
+  (see Reports; #806 tracks hybrid ones). A recorded report wrap exposes that
+  report and the per-message keys it discloses, never an epoch key.
+- **The local cache key:** derived from the device's X25519 agreement secret
+  (see above). It never leaves the device, but someone with a copy of the
+  cache files and a quantum computer could recover the secret from the
+  public certificate and read them.
+- **Call DTLS:** WebRTC's DTLS-SRTP is classical. Call frames inside it are
+  end-to-end encrypted with the media key derived from the channel's epoch
+  key (see Media encryption), so a recorded call is as safe as that epoch's
+  wraps and the frame key. That frame key is AES-128-GCM: the SDK derives a
+  128-bit key from the 32-byte media key with PBKDF2, because webrtc-sys
+  doesn't set libwebrtc's `KeyProviderOptions::key_size`, which defaults to
+  128. AES-128 meets NIST's lowest post-quantum security category but is
+  below the 256-bit keys used everywhere else. LiveKit signaling uses TLS with
+  the hybrid group where the server offers it (see TLS key exchange).
 
 ### Metadata
 
@@ -830,7 +925,7 @@ followed by the nonce, commitment and ciphertext (at most 30,906 bytes in all).
 Each reviewer checks the unwrapped key against the signed commitment, so every
 reviewer's wrap must hold the same key and they all read the same report.
 The report key is wrapped to every reviewer device with RFC 9180 base mode, the
-same suite as key envelopes, empty AAD and HPKE info
+same suite as classic key envelopes (DHKEM(X25519)), empty AAD and HPKE info
 
 ```text
 "rusttalk-report-key-v1" || server_id (32 bytes) || report_id (32 bytes) ||
@@ -880,6 +975,8 @@ epoch (8 bytes, positive signed integer, big endian)
 ```
 
 The SDK uses AES-GCM frame encryption from the start of the room session.
+It derives a 128-bit AES frame key from the media key with PBKDF2 (libwebrtc's
+default `key_size`, which webrtc-sys doesn't change).
 The primary key slot is `epoch mod 16` and the SDK's automatic ratchet is
 disabled. Each device reconciles the normal channel-key events, installs
 the newer derived key and switches every local sender to its slot.
@@ -915,7 +1012,9 @@ The selected [hpke crate](https://github.com/rozbb/rust-hpke#security)
 uses the RFC 9180 construction and is dual-licensed MIT/Apache-2.0.
 The maintainers cite a Cloudflare security review of version 0.8 and
 report no formal audit. RustCrypto's `chacha20poly1305` is also
-dual-licensed MIT/Apache-2.0.
+dual-licensed MIT/Apache-2.0. Hybrid wraps add `x-wing` and RustCrypto
+`ml-kem` through hpke's `mlkem` feature, also MIT OR Apache-2.0 and not
+formally audited.
 
 ### What the server challenge signature does not cover
 
