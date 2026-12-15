@@ -1977,3 +1977,31 @@ async fn a_damaged_pin_fails_closed() -> Result<()> {
     assert!(posted(&api).is_empty());
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pin_that_cant_be_saved_still_wraps_hybrid() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let mut server = api.server(profile.path(), SERVER);
+    server.hybrid_wraps = true;
+    let (words, me) = DeviceIdentity::create("me")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let (_, other) = DeviceIdentity::create("other")?;
+    // A full or read-only disk: no pin can be written.
+    let pins = profile.path().join("revocations").join("pq");
+    std::fs::create_dir_all(&pins)?;
+    std::fs::set_permissions(&pins, std::fs::Permissions::from_mode(0o500))?;
+    list_pq(&api, &[(&me, true), (&sibling, true), (&other, true)])?;
+    api.keys(&[space_key_needed_by(&me, &sibling, &[&other])?]);
+    api.set("POST /v1/keys", vec![(200, "{}".into())]);
+    let result = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await;
+    let pinned = server.revocations.as_ref().unwrap();
+    let saved = pinned.pq_pin(other.certificate.signing_key().as_bytes());
+    std::fs::set_permissions(&pins, std::fs::Permissions::from_mode(0o700))?;
+    result?;
+    assert_eq!(saved?, None, "the directory was writable after all");
+    assert_eq!(posted(&api)[&id(&other)], keys::HYBRID_ENVELOPE_LEN);
+    Ok(())
+}

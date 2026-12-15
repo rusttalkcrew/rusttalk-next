@@ -959,12 +959,14 @@ impl<'a> KeyClient<'a> {
             if cooling {
                 pending.clear();
             }
+            let me = self.identity.certificate.person_id();
             pending.retain(|need| {
                 self.keys
                     .get(&(need.scope, need.epoch))
                     .zip(self.device(&need.device))
                     .is_some_and(|(held, device)| {
                         !held.excluded.contains(&keys::certificate_id(device))
+                            && may_wrap(&self.dms, me, need.scope, device.person_id(), held)
                     })
             });
             // Only for needs this device would wrap, so a server can't have it fetch
@@ -1423,17 +1425,24 @@ impl<'a> KeyClient<'a> {
                     found.insert(tail.device.clone(), checked);
                 }
             }
-            let pins: Vec<_> = (found.values())
-                .map(|(hash, v3)| (v3.certificate.signing_key().to_bytes(), *hash))
-                .collect();
-            let differ = match self.revocations.pin_pq(&pins, false) {
-                Ok(differ) => differ,
-                Err(error) => {
-                    // Not pinned, so not used: tried again with the next directory.
-                    tracing::warn!(%error, "couldn't save PQ pins");
-                    pins.iter().map(|(device, _)| *device).collect()
+            // This account's own devices may pass the pin limit, also before device sync
+            // and in bots, so made-up members can't keep them unpinned.
+            let me = self.identity.certificate.person_id();
+            let (own, others): (Vec<_>, Vec<_>) = (found.values())
+                .map(|(hash, v3)| (v3.certificate.signing_key().to_bytes(), *hash, v3))
+                .partition(|(_, _, v3)| v3.certificate.person_id() == me);
+            let mut differ = HashSet::new();
+            for (pins, own) in [(own, true), (others, false)] {
+                let pins: Vec<_> = pins
+                    .into_iter()
+                    .map(|(device, hash, _)| (device, hash))
+                    .collect();
+                match self.revocations.pin_pq(&pins, own) {
+                    Ok(found) => differ.extend(found),
+                    // A verified tail stays usable unpinned; `pq_wrap` checks any pin again.
+                    Err(error) => tracing::warn!(%error, "couldn't save PQ pins"),
                 }
-            };
+            }
             for id in batch {
                 let tail = found
                     .remove(id)

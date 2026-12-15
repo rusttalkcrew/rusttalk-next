@@ -270,8 +270,7 @@ impl Revocations {
 
     /// Pin each device to its tail's hash unless it already is. Pins never change or
     /// expire: a device's tail is derived from its key, so a different one is never
-    /// legitimate. Returns the devices already pinned to a different hash, or not pinned
-    /// because saving failed. `own` devices, from the sync blob, may pass the limit, so
+    /// legitimate. Returns the devices already pinned to a different hash. `own` devices, from the sync blob, may pass the limit, so
     /// other people's made-up devices can't keep this account's own from being pinned.
     pub fn pin_pq(&self, pins: &[([u8; 32], [u8; 32])], own: bool) -> Result<HashSet<[u8; 32]>> {
         let mut differ = HashSet::new();
@@ -302,11 +301,11 @@ impl Revocations {
                 Some(_) => {}
                 None if own || room > 0 => {
                     let file = dir.join(filename(&device));
-                    if let Err(error) = super::save_json(&dir, &file, &encode(&hash)) {
-                        tracing::warn!(%error, "couldn't save a PQ pin");
-                        differ.insert(device);
+                    // Unsaved, the tail is still verified: it wraps hybrid, just unpinned.
+                    match super::save_json(&dir, &file, &encode(&hash)) {
+                        Ok(()) => room = room.saturating_sub(1),
+                        Err(error) => tracing::warn!(%error, "couldn't save a PQ pin"),
                     }
-                    room = room.saturating_sub(1);
                 }
                 None => tracing::warn!("PQ pin limit reached; device not pinned"),
             }
