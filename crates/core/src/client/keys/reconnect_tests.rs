@@ -1615,7 +1615,10 @@ async fn a_pinned_device_whose_tail_is_stripped_or_changed_gets_no_wrap() -> Res
     let tail = pinned.pq_certificate()?;
     let records = super::super::revocations::Revocations::in_profile(profile.path());
     // Pinned on another server in this profile.
-    records.pin_pq(&[(device, Sha256::digest(&tail[PUBLIC_CERT_LEN..]).into())])?;
+    records.pin_pq(
+        &[(device, Sha256::digest(&tail[PUBLIC_CERT_LEN..]).into())],
+        false,
+    )?;
 
     // This server lists the device without its tail.
     let api = Api::start().await?;
@@ -1645,7 +1648,10 @@ async fn a_pinned_device_whose_tail_is_stripped_or_changed_gets_no_wrap() -> Res
     drop(client);
 
     // A different tail, validly signed by that device's key, is refused too.
-    records.pin_pq(&[(other.certificate.signing_key().to_bytes(), [7; 32])])?;
+    records.pin_pq(
+        &[(other.certificate.signing_key().to_bytes(), [7; 32])],
+        false,
+    )?;
     list_pq(
         &api,
         &[
@@ -1687,10 +1693,13 @@ async fn an_old_server_stays_classic() -> Result<()> {
     // hybrid ones, as it can't store anything else.
     let tail = pinned.pq_certificate()?;
     let records = server.revocations.as_ref().unwrap();
-    records.pin_pq(&[(
-        pinned.certificate.signing_key().to_bytes(),
-        Sha256::digest(&tail[PUBLIC_CERT_LEN..]).into(),
-    )])?;
+    records.pin_pq(
+        &[(
+            pinned.certificate.signing_key().to_bytes(),
+            Sha256::digest(&tail[PUBLIC_CERT_LEN..]).into(),
+        )],
+        false,
+    )?;
     list_pq(
         &api,
         &[
@@ -1711,5 +1720,260 @@ async fn an_old_server_stays_classic() -> Result<()> {
     let context = EnvelopeContext::new(SERVER, channel(4), 1, &key);
     let own = decode_bytes(&client.wrap_for_self(context, &key)?)?;
     assert_eq!(own.len(), keys::CLASSIC_ENVELOPE_LEN);
+    Ok(())
+}
+
+/// What `device`'s PQ tail is and what the directory lists for it.
+fn tail_of(device: &DeviceIdentity) -> Result<(Vec<u8>, String)> {
+    let tail = device.pq_certificate()?[PUBLIC_CERT_LEN..].to_vec();
+    let pq_id = encode(&Sha256::digest(&tail)[..16]);
+    Ok((tail, pq_id))
+}
+
+/// A directory entry for `device`, listing `pq_id` if given.
+fn entry(device: &DeviceIdentity, pq_id: Option<&str>) -> Result<Value> {
+    let cert = &device.certificate;
+    let mut entry = json!({"person": encode(cert.person_id()),
+        "certificate": encode(cert.public_bytes()?)});
+    if let Some(pq_id) = pq_id {
+        entry["pq_id"] = json!(pq_id);
+    }
+    Ok(entry)
+}
+
+/// The POST routes asked, other than wraps and tail fetches.
+fn other_posts(api: &Api) -> Vec<String> {
+    let log = api.log.lock().unwrap();
+    (log.iter())
+        .filter(|route| route.starts_with("POST "))
+        .filter(|route| !["POST /v1/keys", "POST /v1/member-devices/pq"].contains(&route.as_str()))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_server_hiding_this_devices_own_tail_gets_no_new_epoch_and_the_rest_carries_on()
+-> Result<()> {
+    // A fresh profile, as for a bot: no pin on disk, yet this device knows its own tail.
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let mut server = api.server(profile.path(), SERVER);
+    server.hybrid_wraps = true;
+    let (words, me) = DeviceIdentity::create("me")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let (_, peer) = DeviceIdentity::create("peer")?;
+    let (_, other) = DeviceIdentity::create("other")?;
+    // The server lists this device without its tail.
+    list_pq(
+        &api,
+        &[
+            (&me, false),
+            (&sibling, true),
+            (&peer, true),
+            (&other, true),
+        ],
+    )?;
+    let dm = channel(6);
+    let peer_id = *peer.certificate.person_id();
+    let pair = keys::dm_pair(*me.certificate.person_id(), peer_id);
+    // A DM key from the peer this device can't trust yet: it would re-key the DM.
+    let dm_key = keys::random_key()?;
+    let commitment = EnvelopeContext::new_dm(SERVER, dm, 1, &dm_key, pair).commitment;
+    let dm_wrap = wrap(SERVER, (dm, 1), &dm_key, commitment, &me, &peer)?;
+    let mut keys_state = space_key_needed_by(&me, &sibling, &[&other])?;
+    keys_state.envelopes.push(dm_wrap);
+    keys_state.scopes.push(ScopeState {
+        scope: dm,
+        epoch: 1,
+        rotate: false,
+        excluded: Excluded::new(),
+    });
+    // KeyState has no Clone: a copy through JSON.
+    api.keys(&[serde_json::from_value(serde_json::to_value(&keys_state)?)?]);
+    api.set("POST /v1/keys", vec![(200, "{}".into())]);
+    api.catalog(dm, Some(&peer_id));
+    let pins = HashMap::from([(
+        dm.id,
+        DmPin::With {
+            peer: peer_id,
+            anchor: None,
+        },
+    )]);
+    let mut client = connect(&server, &me, Some(pins), &Verified::default()).await?;
+    // Connected, the onward wrap went out, and no DM link or epoch was posted.
+    assert_eq!(posted(&api)[&id(&other)], keys::HYBRID_ENVELOPE_LEN);
+    assert_eq!(other_posts(&api), Vec::<String>::new());
+
+    // A rotation the server asks for is skipped too, without failing the sync, and the
+    // scope stays unusable until it is rotated.
+    keys_state.scopes[0].rotate = true;
+    api.keys(&[keys_state]);
+    client.sync_now().await?;
+    assert_eq!(other_posts(&api), Vec::<String>::new());
+    assert!(client.current_key(space()).is_err());
+
+    // Something the person asks for fails with the reason instead.
+    let error = client.create_dm(&peer_id).await.unwrap_err();
+    assert!(error.to_string().contains("post-quantum"), "{error:#}");
+    assert_eq!(other_posts(&api), Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn creating_a_channel_fails_where_this_devices_own_tail_is_hidden() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let mut server = api.server(profile.path(), SERVER);
+    server.hybrid_wraps = true;
+    let (words, me) = DeviceIdentity::create("me")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    list_pq(&api, &[(&me, false), (&sibling, true)])?;
+    api.keys(&[space_key_needed_by(&me, &sibling, &[])?]);
+    let mut client = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    assert!(client.current_key(space()).is_ok());
+    let error = (client.create_channel(&[3; 32], "text", b"name", b"").await).unwrap_err();
+    assert!(error.to_string().contains("post-quantum"), "{error:#}");
+    assert_eq!(other_posts(&api), Vec::<String>::new());
+
+    // Listed with its tail, the same device creates it with a hybrid envelope.
+    list_pq(&api, &[(&me, true), (&sibling, true)])?;
+    api.set("POST /v1/channels", vec![(200, "{}".into())]);
+    client.sync().await?;
+    let _ = client.create_channel(&[3; 32], "text", b"name", b"").await;
+    let bodies = api.bodies.lock().unwrap();
+    let (_, body) = (bodies.iter())
+        .find(|(route, _)| route == "POST /v1/channels")
+        .context("no channel created")?;
+    let body: Value = serde_json::from_str(body)?;
+    let envelope = decode_bytes(body["envelope"].as_str().unwrap())?;
+    assert_eq!(envelope.len(), keys::HYBRID_ENVELOPE_LEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bad_batch_replies_are_ignored_and_a_new_pq_id_is_fetched_again() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let mut server = api.server(profile.path(), SERVER);
+    server.hybrid_wraps = true;
+    let (words, me) = DeviceIdentity::create("me")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let [pinned, omitted, mismatched, swapped, source] = ["a", "b", "c", "d", "e"]
+        .map(|name| DeviceIdentity::create(name).map(|(_, device)| device));
+    let (pinned, omitted, mismatched, swapped, source) =
+        (pinned?, omitted?, mismatched?, swapped?, source?);
+    let records = server.revocations.as_ref().unwrap();
+    let (pinned_tail, pinned_id) = tail_of(&pinned)?;
+    records.pin_pq(
+        &[(
+            pinned.certificate.signing_key().to_bytes(),
+            Sha256::digest(&pinned_tail).into(),
+        )],
+        false,
+    )?;
+    let (mismatched_tail, mismatched_id) = tail_of(&mismatched)?;
+    let (source_tail, _) = tail_of(&source)?;
+    let listed = |mismatched_pq: &str| -> Result<Value> {
+        Ok(json!([
+            entry(&me, Some(&tail_of(&me)?.1))?,
+            entry(&sibling, None)?,
+            entry(&pinned, Some(&pinned_id))?,
+            entry(&omitted, Some(&tail_of(&omitted)?.1))?,
+            entry(&mismatched, Some(mismatched_pq))?,
+            // Listed under the other device's `pq_id`, and served its tail.
+            entry(&swapped, Some(&encode(&Sha256::digest(&source_tail)[..16])))?,
+        ]))
+    };
+    api.set(
+        "GET /v1/member-devices",
+        vec![(200, listed(&encode(&[5; 16]))?.to_string())],
+    );
+    // The pinned and the omitted device are left out; the mismatched one is served a
+    // tail that isn't the listed one; the swapped one another device's tail.
+    let reply = json!([
+        {"device": id(&mismatched), "pq": encode(&mismatched_tail)},
+        {"device": id(&swapped), "pq": encode(&source_tail)},
+    ]);
+    api.set("POST /v1/member-devices/pq", vec![(200, reply.to_string())]);
+    let waiting = [&pinned, &omitted, &mismatched, &swapped];
+    api.keys(&[space_key_needed_by(&me, &sibling, &waiting)?]);
+    api.set("POST /v1/keys", vec![(200, "{}".into())]);
+    let mut client = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    let sent = posted(&api);
+    assert!(!sent.contains_key(&id(&pinned)));
+    for device in [&omitted, &mismatched, &swapped] {
+        assert_eq!(sent[&id(device)], keys::CLASSIC_ENVELOPE_LEN);
+        let key = device.certificate.signing_key().as_bytes();
+        assert_eq!(records.pq_pin(key)?, None, "pinned a bad tail");
+    }
+    assert_eq!(api.asked("POST /v1/member-devices/pq"), 1);
+
+    // The directory now lists the mismatched device's real `pq_id`: fetched again.
+    api.set(
+        "GET /v1/member-devices",
+        vec![(200, listed(&mismatched_id)?.to_string())],
+    );
+    client.sync().await?;
+    assert!(api.asked("POST /v1/member-devices/pq") >= 2);
+    assert_eq!(posted(&api)[&id(&mismatched)], keys::HYBRID_ENVELOPE_LEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tails_come_64_at_a_time_and_a_429_puts_the_wraps_off() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let mut server = api.server(profile.path(), SERVER);
+    server.hybrid_wraps = true;
+    let (words, me) = DeviceIdentity::create("me")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let many: Vec<_> = (0..keys::PQ_BATCH + 1)
+        .map(|n| DeviceIdentity::add_device(&words, &format!("device {n}")))
+        .collect::<Result<_, _>>()?;
+    let mut listed: Vec<(&DeviceIdentity, bool)> = vec![(&me, true), (&sibling, true)];
+    listed.extend(many.iter().map(|device| (device, true)));
+    list_pq(&api, &listed)?;
+    let tails = api.routes.lock().unwrap()["POST /v1/member-devices/pq"][0].clone();
+    api.set(
+        "POST /v1/member-devices/pq",
+        vec![(429, "{}".into()), tails],
+    );
+    let waiting: Vec<_> = many.iter().collect();
+    api.keys(&[space_key_needed_by(&me, &sibling, &waiting)?]);
+    api.set("POST /v1/keys", vec![(200, "{}".into())]);
+    let mut client = connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    assert!(posted(&api).is_empty());
+    assert!(client.wrap_cooldown.is_some());
+
+    // The wait is over: two requests fetch all 65 tails.
+    client.wrap_cooldown = Some(std::time::Instant::now());
+    client.sync().await?;
+    assert_eq!(api.asked("POST /v1/member-devices/pq"), 3);
+    let sent = posted(&api);
+    assert_eq!(sent.len(), many.len());
+    assert!(sent.values().all(|len| *len == keys::HYBRID_ENVELOPE_LEN));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_damaged_pin_fails_closed() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let api = Api::start().await?;
+    let mut server = api.server(profile.path(), SERVER);
+    server.hybrid_wraps = true;
+    let (words, me) = DeviceIdentity::create("me")?;
+    let sibling = DeviceIdentity::add_device(&words, "sibling")?;
+    let (_, damaged) = DeviceIdentity::create("damaged")?;
+    let pins = profile.path().join("revocations").join("pq");
+    std::fs::create_dir_all(&pins)?;
+    let name: String = (damaged.certificate.signing_key().as_bytes().iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::fs::write(pins.join(name), [0xff, 0xfe, b'x'].repeat(100))?;
+    list_pq(&api, &[(&me, true), (&sibling, true), (&damaged, true)])?;
+    api.keys(&[space_key_needed_by(&me, &sibling, &[&damaged])?]);
+    api.set("POST /v1/keys", vec![(200, "{}".into())]);
+    connect(&server, &me, Some(HashMap::new()), &Verified::default()).await?;
+    assert!(posted(&api).is_empty());
     Ok(())
 }

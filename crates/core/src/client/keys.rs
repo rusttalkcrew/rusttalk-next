@@ -915,6 +915,9 @@ impl<'a> KeyClient<'a> {
                     if self.update_required.contains(&scope) || !self.may_create_epoch(scope) {
                         continue;
                     }
+                    if self.own_wrap_refused() {
+                        continue;
+                    }
                     if !attempted.insert(scope) {
                         retry = true;
                         continue;
@@ -956,6 +959,16 @@ impl<'a> KeyClient<'a> {
             if cooling {
                 pending.clear();
             }
+            pending.retain(|need| {
+                self.keys
+                    .get(&(need.scope, need.epoch))
+                    .zip(self.device(&need.device))
+                    .is_some_and(|(held, device)| {
+                        !held.excluded.contains(&keys::certificate_id(device))
+                    })
+            });
+            // Only for needs this device would wrap, so a server can't have it fetch
+            // and pin tails for any device it likes.
             let wanted: Vec<_> = pending.iter().map(|need| need.device.clone()).collect();
             match self.fetch_tails(wanted).await {
                 Err(error) if let Some(wait) = slow_down(&error) => {
@@ -966,16 +979,14 @@ impl<'a> KeyClient<'a> {
             }
             let mut refused = Vec::new();
             pending.retain(|need| {
-                self.keys
-                    .get(&(need.scope, need.epoch))
-                    .zip(self.device(&need.device))
-                    .is_some_and(|(held, device)| {
-                        if matches!(self.pq_wrap(device), Wrap::Refused) {
-                            refused.push(device.clone());
-                            return false;
-                        }
-                        !held.excluded.contains(&keys::certificate_id(device))
-                    })
+                let Some(device) = self.device(&need.device) else {
+                    return false;
+                };
+                let wrap = !matches!(self.pq_wrap(device), Wrap::Refused);
+                if !wrap {
+                    refused.push(device.clone());
+                }
+                wrap
             });
             for device in refused {
                 if self
@@ -1415,7 +1426,14 @@ impl<'a> KeyClient<'a> {
             let pins: Vec<_> = (found.values())
                 .map(|(hash, v3)| (v3.certificate.signing_key().to_bytes(), *hash))
                 .collect();
-            let differ = self.revocations.pin_pq(&pins)?;
+            let differ = match self.revocations.pin_pq(&pins, false) {
+                Ok(differ) => differ,
+                Err(error) => {
+                    // Not pinned, so not used: tried again with the next directory.
+                    tracing::warn!(%error, "couldn't save PQ pins");
+                    pins.iter().map(|(device, _)| *device).collect()
+                }
+            };
             for id in batch {
                 let tail = found
                     .remove(id)
@@ -1456,9 +1474,15 @@ impl<'a> KeyClient<'a> {
     /// Hybrid when this server takes hybrid wraps and `device` has a verified tail that
     /// matches its pin, if any. Otherwise classic, unless the device is pinned and this
     /// server takes (or once took) hybrid wraps: then nothing, so a server can't strip a
-    /// tail to get a classic wrap. Own devices' tails are pinned through device sync.
+    /// tail to get a classic wrap. This device is always pinned to its own tail; other
+    /// own devices are pinned through device sync.
     fn pq_wrap(&self, device: &DeviceCertificate) -> Wrap {
-        let pin = match self.revocations.pq_pin(device.signing_key().as_bytes()) {
+        let pin = if device.signing_key() == self.identity.certificate.signing_key() {
+            Ok(self.own_tail().map(|(hash, _)| hash))
+        } else {
+            self.revocations.pq_pin(device.signing_key().as_bytes())
+        };
+        let pin = match pin {
             Ok(pin) => pin,
             Err(error) => {
                 tracing::warn!(%error, "couldn't read a PQ pin");
@@ -1472,29 +1496,55 @@ impl<'a> KeyClient<'a> {
             return Wrap::Hybrid(Box::new(v3));
         }
         let server = self.server.known_server().server_id;
-        if pin.is_some() && (self.server.hybrid_wraps || self.revocations.hybrid_seen(&server)) {
+        // A store that can't be read counts as having seen hybrid wraps: fail closed.
+        let seen = || self.revocations.hybrid_seen(&server).unwrap_or(true);
+        if pin.is_some() && (self.server.hybrid_wraps || seen()) {
             Wrap::Refused
         } else {
             Wrap::Classic
         }
     }
 
-    /// `device`'s verified tail, if the directory still lists it. This device's own is
-    /// rebuilt from its seed rather than fetched.
+    /// `device`'s verified tail, if the directory still lists it for the very certificate
+    /// it was checked against. This device's own is rebuilt from its seed, not fetched.
     fn tail(&self, device: &DeviceCertificate) -> Option<([u8; 32], PqCertificate)> {
         let id = encode(device.signing_key().as_bytes());
         let pq_id = self.pq_ids.get(&id)?;
-        if device.signing_key() != self.identity.certificate.signing_key() {
-            let (fetched, tail) = self.tails.get(&id)?;
-            return tail.clone().filter(|_| fetched == pq_id);
+        if device.signing_key() == self.identity.certificate.signing_key() {
+            let (hash, v3) = self.own_tail()?;
+            return (*pq_id == encode(&hash[..16])).then_some((hash, v3));
         }
+        let (fetched, tail) = self.tails.get(&id)?;
+        let (hash, v3) = tail.as_ref().filter(|_| fetched == pq_id)?;
+        let listed = device.public_bytes().ok()?;
+        (v3.certificate.public_bytes().ok() == Some(listed)).then(|| (*hash, v3.clone()))
+    }
+
+    /// This device's own tail: its SHA-256 and the v3 certificate.
+    fn own_tail(&self) -> Option<([u8; 32], PqCertificate)> {
         let v3 = self.identity.pq_certificate().ok()?;
-        let hash: [u8; 32] = Sha256::digest(&v3[PUBLIC_CERT_LEN..]).into();
-        if *pq_id != encode(&hash[..16]) {
-            return None;
+        let hash = Sha256::digest(&v3[PUBLIC_CERT_LEN..]).into();
+        let person = *self.identity.certificate.person_id();
+        Some((hash, PqCertificate::verify(person, &v3).ok()?))
+    }
+
+    /// Whether this device may not start an epoch here, because the server doesn't show
+    /// its own post-quantum key (see `pq_wrap`). Logged once per connection. Automatic
+    /// key work skips such an epoch: its scope stays unusable, as `current_key` says,
+    /// while the connection and every other scope carry on.
+    fn own_wrap_refused(&mut self) -> bool {
+        let identity = self.identity;
+        let cert = &identity.certificate;
+        if !matches!(self.pq_wrap(cert), Wrap::Refused) {
+            return false;
         }
-        let v3 = PqCertificate::verify(*device.person_id(), &v3).ok()?;
-        Some((hash, v3))
+        if self
+            .pq_refused
+            .insert(encode(cert.signing_key().as_bytes()))
+        {
+            self.log_refused(cert);
+        }
+        true
     }
 
     /// Fails closed (#803): the key stays unwrapped for that device, and the log says why.
@@ -1759,7 +1809,8 @@ impl<'a> KeyClient<'a> {
                 self.rekeyed.remove(&slot);
                 continue;
             }
-            if !self.may_create_epoch(scope) {
+            // Checked before a link is posted, so none points at an epoch never made.
+            if !self.may_create_epoch(scope) || self.own_wrap_refused() {
                 continue;
             }
             let current = self.key(scope, epoch).cloned();
@@ -1929,12 +1980,18 @@ impl<'a> KeyClient<'a> {
                     "member device added"
                 );
             }
-            if let Some(pq_id) = device.pq_id {
-                pq_ids.insert(id.clone(), pq_id);
-            }
+            // A later duplicate replaces an earlier one, as in `devices`.
+            match device.pq_id {
+                Some(pq_id) => pq_ids.insert(id.clone(), pq_id),
+                None => pq_ids.remove(&id),
+            };
             devices.insert(id, certificate);
         }
         self.pq_ids = pq_ids;
+        // Keep tails only for listed devices, and look again for missing ones, which a
+        // race may have left out.
+        self.tails
+            .retain(|id, (_, tail)| tail.is_some() && self.pq_ids.contains_key(id));
         for (id, certificate) in &self.devices {
             if !devices.contains_key(id) {
                 if self.create_protected_epochs {

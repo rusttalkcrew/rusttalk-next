@@ -178,6 +178,15 @@ pub fn merge(data: &Path, local: &mut Snapshot, remote: Snapshot) -> Result<Vec<
     Ok(conflicts)
 }
 
+/// Add the PQ pins of every snapshot to `local`; the first value per device wins.
+pub fn union_pq(local: &mut State, snapshots: &[Snapshot]) {
+    for snapshot in snapshots {
+        for (device, hash) in &snapshot.state.pq {
+            (local.pq.entry(device.clone())).or_insert_with(|| hash.clone());
+        }
+    }
+}
+
 /// When a contact last changed, for contacts that record it.
 pub fn changed(contact: &Value) -> Option<i64> {
     contact.get("changed")?.as_i64()
@@ -431,6 +440,36 @@ mod tests {
         .unwrap();
         assert_eq!(local.version, 2);
         assert_eq!(local.state.pq, [("device".into(), "hash".into())].into());
+    }
+
+    #[test]
+    fn pq_pins_come_from_every_server_not_only_the_newest_blob() {
+        // Server one holds a newer blob an older app pushed without pins; server two an
+        // older one with them. This device has a pin of its own for one device.
+        let mut pinned = State::default();
+        pinned.pq.insert("sibling".into(), "a".into());
+        pinned.pq.insert("laptop".into(), "b".into());
+        let snapshots = [
+            Snapshot {
+                version: 3,
+                state: State::default(),
+            },
+            Snapshot {
+                version: 2,
+                state: pinned,
+            },
+        ];
+        let mut local = State::default();
+        local.pq.insert("laptop".into(), "kept".into());
+        union_pq(&mut local, &snapshots);
+        assert_eq!(
+            local.pq,
+            [
+                ("laptop".into(), "kept".into()),
+                ("sibling".into(), "a".into())
+            ]
+            .into()
+        );
     }
 
     #[test]

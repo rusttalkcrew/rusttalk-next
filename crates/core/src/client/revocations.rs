@@ -255,11 +255,13 @@ impl Revocations {
     /// The pinned hash of `device`'s PQ tail. A damaged pin still pins the device, to a
     /// hash no tail has, so it fails closed.
     pub fn pq_pin(&self, device: &[u8; 32]) -> Result<Option<[u8; 32]>> {
-        let text = match fs::read_to_string(self.pq_dir().join(filename(device))) {
+        let file = match fs::File::open(self.pq_dir().join(filename(device))) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
-        let hash = serde_json::from_str::<String>(&text).ok();
+        let mut bytes = Vec::new();
+        file.take(128).read_to_end(&mut bytes)?;
+        let hash = serde_json::from_slice::<String>(&bytes).ok();
         Ok(Some(
             hash.and_then(|hash| decode::<32>(&hash).ok())
                 .unwrap_or_default(),
@@ -268,8 +270,10 @@ impl Revocations {
 
     /// Pin each device to its tail's hash unless it already is. Pins never change or
     /// expire: a device's tail is derived from its key, so a different one is never
-    /// legitimate. Returns the devices already pinned to a different hash.
-    pub fn pin_pq(&self, pins: &[([u8; 32], [u8; 32])]) -> Result<HashSet<[u8; 32]>> {
+    /// legitimate. Returns the devices already pinned to a different hash, or not pinned
+    /// because saving failed. `own` devices, from the sync blob, may pass the limit, so
+    /// other people's made-up devices can't keep this account's own from being pinned.
+    pub fn pin_pq(&self, pins: &[([u8; 32], [u8; 32])], own: bool) -> Result<HashSet<[u8; 32]>> {
         let mut differ = HashSet::new();
         let mut new = Vec::new();
         for &(device, hash) in pins {
@@ -296,9 +300,13 @@ impl Revocations {
             match self.pq_pin(&device)? {
                 Some(pinned) if pinned != hash => _ = differ.insert(device),
                 Some(_) => {}
-                None if room > 0 => {
-                    super::save_json(&dir, &dir.join(filename(&device)), &encode(&hash))?;
-                    room -= 1;
+                None if own || room > 0 => {
+                    let file = dir.join(filename(&device));
+                    if let Err(error) = super::save_json(&dir, &file, &encode(&hash)) {
+                        tracing::warn!(%error, "couldn't save a PQ pin");
+                        differ.insert(device);
+                    }
+                    room = room.saturating_sub(1);
                 }
                 None => tracing::warn!("PQ pin limit reached; device not pinned"),
             }
@@ -308,15 +316,16 @@ impl Revocations {
 
     /// Whether `server` ever offered hybrid wraps. One that stops is treated as stripping
     /// every tail, not as an old server.
-    pub(super) fn hybrid_seen(&self, server: &[u8; 32]) -> bool {
-        self.pq_dir()
+    pub fn hybrid_seen(&self, server: &[u8; 32]) -> Result<bool> {
+        Ok(self
+            .pq_dir()
             .join("servers")
             .join(filename(server))
-            .exists()
+            .try_exists()?)
     }
 
     pub(super) fn saw_hybrid(&self, server: &[u8; 32]) -> Result<()> {
-        if !self.hybrid_seen(server) {
+        if !self.hybrid_seen(server)? {
             let dir = self.pq_dir().join("servers");
             fs::create_dir_all(&dir)?;
             fs::write(dir.join(filename(server)), [])?;
@@ -351,8 +360,15 @@ impl Revocations {
             kept
         });
         ensure!(listed.len() <= MAX_PER_REPLY, "oversized sync PQ pin list");
-        for _ in self.pin_pq(&pins)? {
+        for device in self.pin_pq(&pins, true)? {
             tracing::warn!("a synced PQ pin differs from this device's; kept this device's");
+            // Publish the pin kept, so the conflict isn't pushed again. A damaged pin
+            // (all zeros) is not worth spreading.
+            if let Some(pinned) = self.pq_pin(&device)?
+                && pinned != [0; 32]
+            {
+                listed.insert(encode(&device), encode(&pinned));
+            }
         }
         Ok(())
     }
@@ -527,10 +543,33 @@ mod tests {
             records.pq_pin(&key(&sibling)).unwrap(),
             Some(hash(&sibling))
         );
+        // The blob takes the kept pin back, so the conflict isn't pushed again.
+        assert_eq!(listed[&encode(&key(&sibling))], encode(&hash(&sibling)));
         assert_eq!(
-            records.pin_pq(&[(key(&sibling), [7; 32])]).unwrap().len(),
+            records
+                .pin_pq(&[(key(&sibling), [7; 32])], false)
+                .unwrap()
+                .len(),
             1
         );
+    }
+
+    #[test]
+    fn made_up_devices_can_fill_the_pins_but_never_block_own_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Revocations::in_profile(dir.path());
+        let pins = records.pq_dir();
+        fs::create_dir_all(&pins).unwrap();
+        for i in 0..MAX_PQ_PINS {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            fs::write(pins.join(filename(&key)), []).unwrap();
+        }
+        let (device, hash) = ([0xaa; 32], [1; 32]);
+        assert!(records.pin_pq(&[(device, hash)], false).unwrap().is_empty());
+        assert_eq!(records.pq_pin(&device).unwrap(), None);
+        records.pin_pq(&[(device, hash)], true).unwrap();
+        assert_eq!(records.pq_pin(&device).unwrap(), Some(hash));
     }
 
     #[test]
