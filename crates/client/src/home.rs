@@ -4639,6 +4639,16 @@ impl MemberGroups {
 
 fn member_list(ui: &mut Ui, home: &mut Home, index: usize) {
     const ROW: f32 = 40.0;
+    // In a voice channel the same panel can show the sound mixer instead.
+    let server = &home.servers[index];
+    if home.layout.audio_panel
+        && let Some(channel) = server.open.filter(|channel| server.is_voice(channel))
+    {
+        if call::audio_panel(ui, home, index, channel) {
+            home.layout.audio_panel = false;
+        }
+        return;
+    }
     let server = &home.servers[index];
     let dir = &server.dir;
     // A text or voice channel lists who can see it; Events and the like list everyone.
@@ -5706,6 +5716,8 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
         // With the chat shown, the members button sits at the end of its tabs.
         if occupied && split.chat_hidden {
             layout::members_button(ui, &mut home.layout);
+            let fresh = call::new_sound(home);
+            layout::audio_button(ui, &mut home.layout, fresh);
             ui.add_space(ui::SPACE_S);
         }
         if occupied {
@@ -5786,6 +5798,8 @@ fn voice_pane(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) -> bool {
         let mut bar_ui = ui.new_child(builder.max_rect(bar));
         bar_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             layout::members_button(ui, &mut home.layout);
+            let fresh = call::new_sound(home);
+            layout::audio_button(ui, &mut home.layout, fresh);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 channel_tabs(ui, channel);
             });

@@ -132,6 +132,8 @@ pub struct Layout {
     /// chat starts hidden so the call and its controls get the small screen.
     phone_panes: Panes,
     pub split_dragging: bool,
+    /// The side panel shows the sound mixer instead of the members, never saved.
+    pub audio_panel: bool,
     /// What the settings file holds, so it is written only after a change.
     saved: Saved,
 }
@@ -152,6 +154,7 @@ impl Layout {
             members_everyone: saved.members_everyone,
             peek: false,
             narrow: false,
+            audio_panel: false,
             list: true,
             phone: false,
             split: saved.split,
@@ -264,7 +267,7 @@ fn width(stored: f32, default: f32, range: RangeInclusive<f32>) -> f32 {
 
 /// The people button in a channel header that shows or hides the member list.
 pub fn members_button(ui: &mut Ui, layout: &mut Layout) {
-    let shown = layout.members_shown();
+    let shown = layout.members_shown() && !layout.audio_panel;
     let tip = if shown {
         t!("layout.hide_members")
     } else {
@@ -273,7 +276,41 @@ pub fn members_button(ui: &mut Ui, layout: &mut Layout) {
     // A soft fill while the list is open, like a pressed toggle.
     let look = if shown { Look::Plain } else { Look::Ghost };
     if ui::icon_button(ui, "👥", tip, look, Vec2::new(30.0, 26.0)).clicked() {
-        layout.toggle_members();
+        // From the sound mixer, the same panel switches to the members.
+        if layout.audio_panel && layout.members_shown() {
+            layout.audio_panel = false;
+        } else {
+            layout.toggle_members();
+        }
+    }
+}
+
+/// The button beside Members that shows the sound mixer in the same side panel.
+/// `fresh`: someone shares a sound the mixer hasn't shown yet, marked with a dot.
+pub fn audio_button(ui: &mut Ui, layout: &mut Layout, fresh: bool) {
+    let shown = layout.members_shown() && layout.audio_panel;
+    let tip = if shown {
+        t!("layout.hide_audio")
+    } else {
+        t!("layout.show_audio")
+    };
+    let look = if shown { Look::Plain } else { Look::Ghost };
+    let button = ui::icon_button(ui, "🎵", tip, look, Vec2::new(30.0, 26.0));
+    if fresh && !shown {
+        let color = ui::accent(ui).base;
+        let center = button.rect.right_top() + Vec2::new(-5.0, 5.0);
+        ui::paint_dot(ui.painter(), center, 4.0, color, false);
+    }
+    if button.clicked() {
+        if shown {
+            layout.toggle_members();
+            layout.audio_panel = false;
+        } else {
+            layout.audio_panel = true;
+            if !layout.members_shown() {
+                layout.toggle_members();
+            }
+        }
     }
 }
 

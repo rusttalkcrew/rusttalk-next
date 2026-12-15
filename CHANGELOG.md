@@ -11,6 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- A new Sound panel beside Members shows every voice and shared sound in the call, with its own volume and a live level, and a dot when someone starts sharing sound.
 - Channel headers are tidier: Chat, Files and Gallery are tabs, and a voice channel's view options are in one View menu.
 - Ctrl+K finds every setting by its name or what it does (try "compact" or "smaller"). Pick one and Settings opens at that option, lit up for a moment.
 - Settings → Appearance → "Server list" puts your servers on the left, in a bar along the top or on the right edge of the window, and "Slim server list" makes their icons smaller. Folders, unread marks and dragging work everywhere, and the top bar scrolls sideways when your servers don't fit.
