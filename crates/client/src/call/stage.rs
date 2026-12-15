@@ -26,6 +26,7 @@ use crate::{
     friends::Relation,
     home::{
         Home, face_speaking,
+        layout::Split,
         person::{self, Person, Pick},
     },
     net::Command,
@@ -90,7 +91,7 @@ pub struct Stage {
     /// When full screen shows its controls.
     chrome: Chrome,
     /// Something on the stage can be presented, as of its last frame; for its
-    /// buttons in the channel's header (`stage_tools`).
+    /// header's View menu (`view_menu`) and its full-screen toolbar.
     presentable: bool,
 }
 
@@ -637,7 +638,7 @@ fn entries<'p>(
 }
 
 /// The stage's buttons, laid out right to left: full screen (in the call), present
-/// a share, and only video. In the channel's header, or over the stage full screen.
+/// a share, and only video. Over the stage full screen.
 pub fn stage_tools(
     ui: &mut Ui,
     stage: &mut Stage,
@@ -682,36 +683,43 @@ pub fn stage_tools(
     }
 }
 
-/// `stage_tools` as one menu, for a header too narrow for all its buttons.
-pub fn stage_tools_menu(
-    ui: &mut Ui,
-    stage: &mut Stage,
-    video_only: &mut bool,
-    joined: bool,
-    size: Vec2,
-) {
-    let button = ui::icon_button(ui, "…", t!("call.more"), Look::Ghost, size);
-    ui::menu_below(&button, |m| {
-        if joined {
-            let label = if stage.whole {
-                t!("call.exit_full_screen")
-            } else {
-                t!("call.full_screen")
-            };
-            if m.item("⛶", label).clicked() {
-                stage.whole ^= true;
-            }
+/// The call's view options in a voice channel's header: what shows, and where the
+/// chat goes.
+pub fn view_menu(ui: &mut Ui, stage: &mut Stage, split: &mut Split, joined: bool) {
+    let label = format!("{} ⏷", t!("layout.view"));
+    let button = ui::secondary(ui, &label);
+    ui::menu_wide(&button, |m| {
+        let call = ui::Item::new("📺", t!("layout.show_call")).checked(!split.stage_hidden);
+        if m.add(call).clicked() {
+            split.stage_hidden ^= true;
+            split.chat_hidden = false;
         }
-        let presenting = ui::Item::new("🖥", t!("call.presentation_mode"))
+        let shown = !split.stage_hidden;
+        let video = ui::Item::new("👤", t!("call.show_only_video"))
+            .checked(split.video_only)
+            .enabled(shown);
+        if m.add(video).clicked() {
+            split.video_only ^= true;
+        }
+        let presenting = ui::Item::new("▶", t!("call.presentation_mode"))
             .checked(stage.presenting)
-            .enabled(joined && stage.presentable);
+            .enabled(shown && joined && stage.presentable);
         if m.add(presenting).clicked() {
             stage.presenting ^= true;
             stage.focus = None;
         }
-        let video = ui::Item::new("📷", t!("call.show_only_video")).checked(*video_only);
-        if m.add(video).clicked() {
-            *video_only ^= true;
+        m.separator();
+        let both = !split.chat_hidden && shown;
+        for (side, icon, label) in [
+            (false, "⬍", t!("layout.chat_below")),
+            (true, "⬌", t!("layout.chat_beside")),
+        ] {
+            let item = ui::Item::new(icon, label)
+                .picked(split.side_by_side == side)
+                .enabled(both);
+            if m.add(item).clicked() {
+                split.side_by_side = side;
+            }
         }
     });
 }
@@ -754,7 +762,7 @@ pub fn stage(ui: &mut Ui, home: &mut Home, index: usize, channel: Id) {
     }
     stage.presentable = presentable.is_some();
     // The toolbar, top right, only full screen: else it sits in the channel's
-    // header (`stage_tools`), so the call gets the room.
+    // header (`view_menu`), so the call gets the room.
     let bar = if stage.whole {
         let count = if joined { 3.0 } else { 2.0 };
         let bar = Rect::from_min_size(
@@ -1083,8 +1091,10 @@ fn tile(
     let controlling = state.remote == Some(true);
     // A click on the tile's own buttons (even a disabled one) is not a click on the tile.
     let bar = ui.data(|data| data.get_temp::<Rect>(tools_id(&entry.tile)));
-    let on_bar =
-        (bar.zip(response.interact_pointer_pos())).is_some_and(|(bar, at)| bar.contains(at));
+    let sound = ui.data(|data| data.get_temp::<Rect>(sound_id(&entry.tile)));
+    let on_bar = response.interact_pointer_pos().is_some_and(|at| {
+        bar.is_some_and(|bar| bar.contains(at)) || sound.is_some_and(|sound| sound.contains(at))
+    });
     if controlling {
         // Clicks and keys here go to the shared screen, not to the stage.
         let label = t!("call.control_name", name = entry.name);
@@ -1256,6 +1266,21 @@ fn tile(
         note_tag(ui, rect, text);
     }
     let badge = name_tag(ui, rect, entry, audio);
+    ui.data_mut(|data| data.remove::<Rect>(sound_id(&entry.tile)));
+    if stream_sound(entry, state.joined) {
+        // Always shown while watching, not only on hover: beside the live badge at
+        // the top left.
+        let at = match badge {
+            Some(badge) => pos2(badge.right() + 4.0, badge.center().y - TOOL.y / 2.0),
+            None => pos2(rect.left() + GAP, rect.top() + GAP),
+        };
+        let spot = Rect::from_min_size(at, TOOL);
+        if rect.contains_rect(spot) {
+            ui.data_mut(|data| data.insert_temp(sound_id(&entry.tile), spot));
+            let mut child = ui.new_child(UiBuilder::new().max_rect(spot));
+            sound_button(&mut child, entry, audio, TOOL, acts);
+        }
+    }
     overlay.paint(ui, rect, badge);
     // An open diagram has its own toolbar, which these would cover on a narrow tile.
     if !(matches!(entry.tile, Tile::Diagram(_)) && entry.watched) {
@@ -1778,6 +1803,48 @@ fn stream_badge(ui: &Ui, tile: Rect, entry: &Tile, viewers: Option<usize>) -> Re
 }
 
 /// Where a tile's buttons were last drawn (`tools`).
+fn sound_id(tile: &Tile) -> UiId {
+    UiId::unique(("tile sound", tile))
+}
+
+/// A screen this device watches whose sharer sends its sound.
+fn stream_sound(entry: &Entry, joined: bool) -> bool {
+    matches!(entry.tile, Tile::Screen(_))
+        && entry.watched
+        && joined
+        && !entry.me
+        && !entry.peer.unknown
+        && !entry.peer.apps.is_empty()
+}
+
+/// Listen to a watched screen's sound, or stop: all of its apps at once. Green while
+/// listening.
+fn sound_button(
+    ui: &mut Ui,
+    entry: &Entry,
+    audio: &crate::audio::Audio,
+    size: Vec2,
+    acts: &mut Vec<Act>,
+) {
+    let apps = &entry.peer.apps;
+    let on = apps.iter().any(|(sid, _)| audio.is_listening(sid.as_str()));
+    let (tip, look) = if on {
+        (
+            t!("call.stream_sound_off"),
+            Look::On(ui::colors(ui).success),
+        )
+    } else {
+        (t!("call.stream_sound_on"), Look::Plain)
+    };
+    if ui::icon_button(ui, "🎵", tip, look, size).clicked() {
+        for (sid, _) in apps {
+            if audio.is_listening(sid.as_str()) == on {
+                acts.push(Act::Listen(sid.to_string(), !on));
+            }
+        }
+    }
+}
+
 fn tools_id(tile: &Tile) -> UiId {
     UiId::unique(("tile tools", tile))
 }
@@ -2401,10 +2468,11 @@ pub fn full_view(ui: &mut Ui, home: &mut Home) {
             let sound = is_person || (!terminal && !entry.peer.apps.is_empty());
             let volume = sound && !mine && !entry.peer.unknown;
             let menu = matches!(tile, Tile::Screen(_) | Tile::Preview);
-            (control, volume, menu, watched)
+            let sound = stream_sound(entry, true);
+            (control, volume, menu, watched, sound)
         });
-        let (control, volume, menu, stop) = tools.unwrap_or_default();
-        let count = 1 + [control, volume, menu, stop]
+        let (control, volume, menu, stop, sound) = tools.unwrap_or_default();
+        let count = 1 + [control, volume, menu, stop, sound]
             .iter()
             .filter(|on| **on)
             .count();
@@ -2417,6 +2485,9 @@ pub fn full_view(ui: &mut Ui, home: &mut Home) {
         panels.push(top);
         panel(ui, top, |ui| {
             if let Some(entry) = &entry {
+                if sound {
+                    sound_button(ui, entry, &audio, FULL_TOOL, &mut acts);
+                }
                 if control {
                     control_button(ui, entry, state, FULL_TOOL, &mut acts);
                 }

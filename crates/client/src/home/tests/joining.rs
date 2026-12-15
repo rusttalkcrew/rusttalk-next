@@ -138,7 +138,11 @@ fn joining_save_waits_for_a_change() {
 fn joining_reloads_on_a_revisit_but_keeps_unsaved_edits() {
     let (mut h, mut sent) = screen(Vec2::new(1100.0, 700.0), true);
     // Back on Joining from another page: it asks the server again.
-    h.get_by_label(t!("admin.files")).click();
+    // The settings page, drawn over the channel and its Files tab.
+    (h.query_all_by_label(t!("admin.files")))
+        .last()
+        .unwrap()
+        .click();
     h.run_steps(3);
     sent_admin(&mut sent);
     h.get_by_label(t!("admin.joining")).click();

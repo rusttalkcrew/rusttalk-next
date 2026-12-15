@@ -1100,6 +1100,16 @@ impl Audio {
         (track.loud != 0 && now < track.loud + SPEAKING_MS).then(|| app_bar_level(track.level))
     }
 
+    /// How loud someone's voice plays, from 0 to 1, while they talk; `None` in silence.
+    pub fn voice_level(&self, person: &Id) -> Option<f32> {
+        let now = self.shared().now();
+        let mixer = lock(&self.shared().mixer);
+        (mixer.tracks.values())
+            .filter(|t| t.stream == (*person, None) && t.loud != 0 && now < t.loud + SPEAKING_MS)
+            .map(|t| app_bar_level(t.level))
+            .reduce(f32::max)
+    }
+
     /// A shared app playing at `level` dBFS right now, as if its track had a loud frame.
     #[cfg(test)]
     pub(crate) fn play_app_for_test(&self, sid: &str, stream: StreamId, level: f32) {
@@ -1327,6 +1337,11 @@ pub fn calibrate(quiet: &[f32], speech: &[f32]) -> Option<f32> {
 
 /// How full a shared app's sound bars are for a frame at `db` dBFS: quiet music
 /// still moves them visibly (square root), loud music fills them.
+/// A level in dBFS as the height of a sound meter, from 0 to 1.
+pub fn bar_level(db: f32) -> f32 {
+    app_bar_level(db)
+}
+
 fn app_bar_level(db: f32) -> f32 {
     ((db - APP_SILENT_DB) / (APP_FULL_DB - APP_SILENT_DB))
         .clamp(0.0, 1.0)
