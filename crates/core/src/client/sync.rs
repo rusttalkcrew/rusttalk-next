@@ -38,6 +38,10 @@ pub struct State {
     /// Origins left on some device, so other devices drop them instead of re-adding them.
     #[serde(default)]
     pub left: BTreeSet<Url>,
+    /// Own devices' PQ pins (#803): device key to SHA-256 of its PQ tail. Older apps drop
+    /// the field when they push; merging keeps it, as for `revocations`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pq: BTreeMap<String, String>,
 }
 
 impl State {
@@ -121,6 +125,9 @@ pub async fn load_all<'a>(peers: &[Peer<'a>], key: &[u8; 32]) -> (Vec<Snapshot>,
 pub fn merge(data: &Path, local: &mut Snapshot, remote: Snapshot) -> Result<Vec<PinConflict>> {
     let pins = load_pins(&data.join("servers.json"))?;
     local.state.revocations.extend(remote.state.revocations);
+    for (device, hash) in remote.state.pq {
+        local.state.pq.entry(device).or_insert(hash);
+    }
     let newer = remote.version > local.version;
     for address in remote.state.left {
         if newer || !local.state.servers.iter().any(|s| s.address == address) {
@@ -347,6 +354,7 @@ mod tests {
             contacts: [("friend".into(), json!({"name": "Finch"}))].into(),
             revocations: BTreeSet::new(),
             left: ["https://gone.example/".parse().unwrap()].into(),
+            pq: [("device".into(), "hash".into())].into(),
         };
         let body = seal(&KEY, 1, &state).unwrap();
         let decoded = open(&KEY, &body).unwrap();
@@ -384,6 +392,45 @@ mod tests {
         merge(dir.path(), &mut local, open(&KEY, &empty).unwrap()).unwrap();
         assert_eq!(local.version, 2);
         assert_eq!(local.state.revocations, [record].into());
+    }
+
+    #[test]
+    fn older_apps_read_the_pq_pins_blob_and_their_pushes_keep_the_pins() {
+        // The sync state as apps before #803 had it.
+        #[derive(Serialize, Deserialize)]
+        struct Older {
+            #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+            revocations: BTreeSet<String>,
+            settings: BTreeMap<String, Value>,
+            servers: Vec<KnownServer>,
+            contacts: BTreeMap<String, Value>,
+            #[serde(default)]
+            left: BTreeSet<Url>,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::default();
+        state.settings.insert("theme".into(), json!("night"));
+        // Without pins the blob is exactly what older apps wrote.
+        assert!(!serde_json::to_string(&state).unwrap().contains("pq"));
+        state.pq.insert("device".into(), "hash".into());
+        let blob = serde_json::to_vec(&state).unwrap();
+        let older: Older = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(older.settings["theme"], json!("night"));
+        // The older app pushes a newer version without the field: the pins survive.
+        let pushed: State = serde_json::from_slice(&serde_json::to_vec(&older).unwrap()).unwrap();
+        assert!(pushed.pq.is_empty());
+        let mut local = Snapshot { version: 1, state };
+        merge(
+            dir.path(),
+            &mut local,
+            Snapshot {
+                version: 2,
+                state: pushed,
+            },
+        )
+        .unwrap();
+        assert_eq!(local.version, 2);
+        assert_eq!(local.state.pq, [("device".into(), "hash".into())].into());
     }
 
     #[test]

@@ -406,6 +406,9 @@ impl DeviceSync {
             }
             keep_deletes(&mut saved.snapshot.state, &deletes);
             saved.snapshot.state.revocations = verified;
+            if let Err(error) = records.sync_pq(identity, &mut saved.snapshot.state.pq) {
+                tracing::warn!(error = %format_args!("{error:#}"), "syncing PQ pins failed");
+            }
             let first_matches_local = first_meta.is_some_and(|(version, state)| {
                 version == saved.snapshot.version && state == saved.snapshot.state
             });

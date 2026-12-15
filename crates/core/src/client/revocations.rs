@@ -1,6 +1,6 @@
 //! Root-signed, permanent device revocations shared by all connections in a profile.
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fmt::Write,
     fs, io,
@@ -11,14 +11,20 @@ use std::{
 
 use super::sync::{Failures, Peer, Snapshot};
 use crate::{
-    auth::{decode_bytes, encode},
-    identity::{DeviceCertificate, PersonId, REVOCATIONS_PER_PERSON, Revocation},
+    auth::{decode, decode_bytes, encode},
+    identity::{
+        DeviceCertificate, DeviceIdentity, PUBLIC_CERT_LEN, PersonId, REVOCATIONS_PER_PERSON,
+        Revocation,
+    },
 };
 use anyhow::{Result, ensure};
 
 // A server can also invent whole members with valid certificates, and change them between replies.
 const MAX_PEOPLE: usize = 1024;
 pub(super) const MAX_PER_REPLY: usize = 4096;
+/// Most devices pinned to a PQ tail. A server can list made-up members, so the pins stop
+/// growing here instead of filling the disk.
+const MAX_PQ_PINS: usize = 16384;
 
 type Changes = tokio::sync::watch::Sender<()>;
 static PROFILES: LazyLock<Mutex<HashMap<PathBuf, Weak<Changes>>>> = LazyLock::new(Default::default);
@@ -239,6 +245,118 @@ impl Revocations {
         Ok((verified, failures))
     }
 
+    /// PQ pins (#803) live next to the revocations, so every server in the profile shares
+    /// them: `pq/<device>` holds SHA-256 of the device's PQ tail as first seen on any server
+    /// or in device sync, and `pq/servers/<server>` marks a server that offered hybrid wraps.
+    fn pq_dir(&self) -> PathBuf {
+        self.0.join("pq")
+    }
+
+    /// The pinned hash of `device`'s PQ tail. A damaged pin still pins the device, to a
+    /// hash no tail has, so it fails closed.
+    pub fn pq_pin(&self, device: &[u8; 32]) -> Result<Option<[u8; 32]>> {
+        let text = match fs::read_to_string(self.pq_dir().join(filename(device))) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let hash = serde_json::from_str::<String>(&text).ok();
+        Ok(Some(
+            hash.and_then(|hash| decode::<32>(&hash).ok())
+                .unwrap_or_default(),
+        ))
+    }
+
+    /// Pin each device to its tail's hash unless it already is. Pins never change or
+    /// expire: a device's tail is derived from its key, so a different one is never
+    /// legitimate. Returns the devices already pinned to a different hash.
+    pub fn pin_pq(&self, pins: &[([u8; 32], [u8; 32])]) -> Result<HashSet<[u8; 32]>> {
+        let mut differ = HashSet::new();
+        let mut new = Vec::new();
+        for &(device, hash) in pins {
+            match self.pq_pin(&device)? {
+                Some(pinned) if pinned != hash => _ = differ.insert(device),
+                Some(_) => {}
+                None => new.push((device, hash)),
+            }
+        }
+        if new.is_empty() {
+            return Ok(differ);
+        }
+        let dir = self.pq_dir();
+        fs::create_dir_all(&dir)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.0.join("store.lock"))?;
+        lock.lock()?;
+        let mut room = MAX_PQ_PINS.saturating_sub(count_keys(&dir)?);
+        for (device, hash) in new {
+            // Another connection may have pinned it meanwhile.
+            match self.pq_pin(&device)? {
+                Some(pinned) if pinned != hash => _ = differ.insert(device),
+                Some(_) => {}
+                None if room > 0 => {
+                    super::save_json(&dir, &dir.join(filename(&device)), &encode(&hash))?;
+                    room -= 1;
+                }
+                None => tracing::warn!("PQ pin limit reached; device not pinned"),
+            }
+        }
+        Ok(differ)
+    }
+
+    /// Whether `server` ever offered hybrid wraps. One that stops is treated as stripping
+    /// every tail, not as an old server.
+    pub(super) fn hybrid_seen(&self, server: &[u8; 32]) -> bool {
+        self.pq_dir()
+            .join("servers")
+            .join(filename(server))
+            .exists()
+    }
+
+    pub(super) fn saw_hybrid(&self, server: &[u8; 32]) -> Result<()> {
+        if !self.hybrid_seen(server) {
+            let dir = self.pq_dir().join("servers");
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join(filename(server)), [])?;
+        }
+        Ok(())
+    }
+
+    /// Own devices' PQ pins travel in the encrypted sync blob, which no server can change:
+    /// add this device's, drop removed devices', and pin every listed device.
+    pub fn sync_pq(
+        &self,
+        identity: &DeviceIdentity,
+        listed: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let tail = identity.pq_certificate()?;
+        let own = identity.certificate.signing_key().to_bytes();
+        listed.insert(
+            encode(&own),
+            encode(&Sha256::digest(&tail[PUBLIC_CERT_LEN..])),
+        );
+        let person = identity.certificate.person_id();
+        let mut pins = Vec::new();
+        listed.retain(|device, hash| {
+            let (Ok(device), Ok(hash)) = (decode::<32>(device), decode::<32>(hash)) else {
+                return false;
+            };
+            let kept = self.check(person, &device).is_ok();
+            if kept {
+                pins.push((device, hash));
+            }
+            kept
+        });
+        ensure!(listed.len() <= MAX_PER_REPLY, "oversized sync PQ pin list");
+        for _ in self.pin_pq(&pins)? {
+            tracing::warn!("a synced PQ pin differs from this device's; kept this device's");
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "voice")]
     pub(super) fn voice_identities(
         &self,
@@ -371,6 +489,48 @@ mod tests {
         assert_eq!(verified, [encode(&record.to_bytes())].into());
         assert_eq!(failures.len(), 1);
         assert!(std::ptr::eq(failures[0].0, &server));
+    }
+
+    #[test]
+    fn own_devices_pin_each_other_through_the_sync_blob() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let (words, me) = DeviceIdentity::create("me").unwrap();
+        let sibling = DeviceIdentity::add_device(&words, "sibling").unwrap();
+        let removed = DeviceIdentity::add_device(&words, "removed").unwrap();
+        let person = me.certificate.person_id();
+        let hash = |device: &DeviceIdentity| -> [u8; 32] {
+            Sha256::digest(&device.pq_certificate().unwrap()[PUBLIC_CERT_LEN..]).into()
+        };
+        let key = |device: &DeviceIdentity| device.certificate.signing_key().to_bytes();
+        let records = Revocations::in_profile(dir.path());
+        records
+            .remember(&crate::identity::revoke_device(&words, person, key(&removed)).unwrap())
+            .unwrap();
+        // The sibling's blob lists itself and the removed device.
+        let mut listed: BTreeMap<_, _> = [&sibling, &removed]
+            .map(|device| (encode(&key(device)), encode(&hash(device))))
+            .into();
+        records.sync_pq(&me, &mut listed).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[&encode(&key(&me))], encode(&hash(&me)));
+        assert_eq!(
+            records.pq_pin(&key(&sibling)).unwrap(),
+            Some(hash(&sibling))
+        );
+        assert_eq!(records.pq_pin(&key(&me)).unwrap(), Some(hash(&me)));
+        assert_eq!(records.pq_pin(&key(&removed)).unwrap(), None);
+        // A pin never changes, also not through the blob.
+        listed.insert(encode(&key(&sibling)), encode(&[7; 32]));
+        records.sync_pq(&me, &mut listed).unwrap();
+        assert_eq!(
+            records.pq_pin(&key(&sibling)).unwrap(),
+            Some(hash(&sibling))
+        );
+        assert_eq!(
+            records.pin_pq(&[(key(&sibling), [7; 32])]).unwrap().len(),
+            1
+        );
     }
 
     #[test]

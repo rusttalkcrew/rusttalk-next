@@ -8,11 +8,11 @@ use rusttalk_core::{
     identity::{DeviceCertificate, PQ_CERT_LEN, PUBLIC_CERT_LEN, PersonId, PqCertificate},
     keys::{
         CLASSIC_ENVELOPE_LEN, EnvelopeContext, Event, Excluded, HYBRID_ENVELOPE_LEN, KeyNeed,
-        KeyState, Kind, MAX_INLINE_EVENT_BYTES, MemberDevice, MemberProfile, Scope, ScopeState,
-        WrappedKey,
+        KeyState, Kind, MAX_INLINE_EVENT_BYTES, MemberDevice, MemberProfile, PQ_BATCH, PqRequest,
+        PqTail, Scope, ScopeState, WrappedKey,
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sqlx::{FromRow, SqliteConnection, query, query_as, query_scalar};
 
 use crate::{
@@ -25,8 +25,6 @@ use crate::{
 /// Body limit for routes that carry a key envelope: a new channel can hold two encrypted
 /// names and a 1,233-byte hybrid envelope.
 pub const ENVELOPE_BODY_LIMIT: usize = 8192;
-/// Devices one `POST /v1/member-devices/pq` may ask for.
-const PQ_BATCH: usize = 64;
 
 pub fn space(app: &App) -> Scope {
     Scope {
@@ -58,17 +56,6 @@ pub async fn devices(
             })
             .collect(),
     ))
-}
-
-#[derive(Deserialize)]
-pub struct PqRequest {
-    devices: Vec<String>,
-}
-
-#[derive(Serialize)]
-pub struct PqTail {
-    device: String,
-    pq: String,
 }
 
 /// The PQ tails of up to 64 devices. Devices without one, or unknown here, are left out.
