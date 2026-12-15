@@ -11,6 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Quiet channels and DMs get a new post-quantum key once everyone in them has an app that supports it.
 - Keys to your channels and DMs are now locked with post-quantum encryption for every device that supports it, on servers that support it.
 
 ## v0.17.0 - 2026-12-15

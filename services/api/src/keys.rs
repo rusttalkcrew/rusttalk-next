@@ -209,6 +209,33 @@ pub async fn mark(db: &mut SqliteConnection, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// How long before the server asks a scope again to rotate for post-quantum wraps.
+const PQ_ROTATION_RETRY: i64 = 7 * 24 * 60 * 60;
+
+/// Ask for a new key in scopes where every reader device has a PQ tail but the current epoch
+/// still holds a classic (144-byte) envelope, so quiet channels drop their classic wraps too.
+/// An older app may take the turn and wrap classic again, so a scope is asked at most once a
+/// week. Returns how many scopes were asked.
+pub async fn request_pq_rotations(db: &mut SqliteConnection, now: i64) -> ApiResult<u64> {
+    Ok(query(
+        "UPDATE key_scopes SET rotate = TRUE, pq_rotated_at = ?1
+         WHERE NOT rotate AND (pq_rotated_at IS NULL OR pq_rotated_at <= ?1 - ?2)
+           AND EXISTS (SELECT 1 FROM key_envelopes e
+               WHERE e.scope_id = key_scopes.id AND length(e.envelope) = ?3
+                 AND e.epoch = (SELECT MAX(epoch) FROM key_epochs WHERE scope_id = key_scopes.id))
+           AND EXISTS (SELECT 1 FROM scope_readers r JOIN member_devices d ON d.person_id = r.person_id
+               WHERE r.scope_id = key_scopes.id)
+           AND NOT EXISTS (SELECT 1 FROM scope_readers r JOIN member_devices d ON d.person_id = r.person_id
+               WHERE r.scope_id = key_scopes.id AND d.pq IS NULL)",
+    )
+    .bind(now)
+    .bind(PQ_ROTATION_RETRY)
+    .bind(CLASSIC_ENVELOPE_LEN as i64)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
 #[derive(FromRow)]
 struct EpochRow {
     excluded: String,
@@ -1000,6 +1027,106 @@ mod tests {
         assert!(check_rotation(&mut tx, scope, 0, &request).await.is_err());
         request.revocations[0].0 = encode(stranger.certificate.person_id());
         assert!(check_rotation(&mut tx, scope, 0, &request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_scope_rotates_for_pq_once_all_devices_have_a_tail() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::store::open(dir.path()).await?;
+        let mut tx = crate::store::write(&db).await?;
+        let (alice, bob) = ([1u8; 32], [2u8; 32]);
+        for person in [alice, bob] {
+            query("INSERT INTO members (person_id, joined_at) VALUES (?, 0)")
+                .bind(person.as_slice())
+                .execute(&mut *tx)
+                .await?;
+            query("INSERT INTO member_devices (device_id, person_id, certificate) VALUES (?, ?, x'00')")
+                .bind(person.as_slice())
+                .bind(person.as_slice())
+                .execute(&mut *tx)
+                .await?;
+        }
+        init_space(&mut tx, &[7; 32]).await?;
+        let dm = encode(&[9; 32]);
+        query("INSERT INTO channels (id, kind, position, dm_first, dm_second) VALUES (?, 'dm', 0, ?, ?)")
+            .bind(&dm).bind(alice.as_slice()).bind(bob.as_slice()).execute(&mut *tx).await?;
+        query("INSERT INTO key_scopes (id, kind, channel_id) VALUES (?, 'channel', ?)")
+            .bind(&dm)
+            .bind(&dm)
+            .execute(&mut *tx)
+            .await?;
+        let scopes = [encode(&[7; 32]), dm];
+        // A new epoch in both scopes, wrapped for Alice and Bob with these envelope sizes.
+        async fn rotated(
+            tx: &mut SqliteConnection,
+            scopes: &[String],
+            epoch: i64,
+            sizes: [usize; 2],
+        ) -> anyhow::Result<()> {
+            for scope in scopes {
+                query("INSERT INTO key_epochs (scope_id, epoch, commitment) VALUES (?, ?, zeroblob(32))")
+                    .bind(scope).bind(epoch).execute(&mut *tx).await?;
+                for (device, size) in [[1u8; 32], [2; 32]].iter().zip(sizes) {
+                    query("INSERT INTO key_envelopes (scope_id, epoch, recipient_device, sender_device, envelope) VALUES (?, ?, ?, ?, zeroblob(?))")
+                        .bind(scope).bind(epoch).bind(device.as_slice()).bind(device.as_slice()).bind(size as i64)
+                        .execute(&mut *tx).await?;
+                }
+                query("UPDATE key_scopes SET rotate = FALSE WHERE id = ?")
+                    .bind(scope)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Ok(())
+        }
+        let tail = |device: [u8; 32]| {
+            query("UPDATE member_devices SET pq = x'01' WHERE device_id = ?").bind(device.to_vec())
+        };
+        async fn flagged(tx: &mut SqliteConnection) -> sqlx::Result<i64> {
+            query_scalar("SELECT COUNT(*) FROM key_scopes WHERE rotate")
+                .fetch_one(tx)
+                .await
+        }
+        let (classic, hybrid) = (CLASSIC_ENVELOPE_LEN, HYBRID_ENVELOPE_LEN);
+        let week = PQ_ROTATION_RETRY;
+
+        // Alice has a tail and got a hybrid wrap, Bob has neither: not yet.
+        tail(alice).execute(&mut *tx).await?;
+        rotated(&mut tx, &scopes, 1, [hybrid, classic]).await?;
+        assert_eq!(request_pq_rotations(&mut tx, 0).await?, 0);
+
+        // Bob's tail arrives: both the space and the DM rotate, once.
+        tail(bob).execute(&mut *tx).await?;
+        assert_eq!(request_pq_rotations(&mut tx, 0).await?, 2);
+        assert_eq!(flagged(&mut tx).await?, 2);
+        assert_eq!(request_pq_rotations(&mut tx, 1).await?, 0);
+
+        // An older app takes the turn and wraps classic again: no new request that week.
+        rotated(&mut tx, &scopes, 2, [classic, classic]).await?;
+        assert_eq!(request_pq_rotations(&mut tx, 1).await?, 0);
+        assert_eq!(request_pq_rotations(&mut tx, week - 1).await?, 0);
+        assert_eq!(flagged(&mut tx).await?, 0);
+        // A week later the server asks once more.
+        assert_eq!(request_pq_rotations(&mut tx, week).await?, 2);
+
+        // A newer app rotates with hybrid wraps only: nothing left to ask for.
+        rotated(&mut tx, &scopes, 3, [hybrid, hybrid]).await?;
+        assert_eq!(request_pq_rotations(&mut tx, 3 * week).await?, 0);
+
+        // A device without a tail joins later and gets a classic wrap: wait for its tail.
+        query(
+            "INSERT INTO member_devices (device_id, person_id, certificate) VALUES (?, ?, x'00')",
+        )
+        .bind([3u8; 32].as_slice())
+        .bind(bob.as_slice())
+        .execute(&mut *tx)
+        .await?;
+        query("INSERT INTO key_envelopes (scope_id, epoch, recipient_device, sender_device, envelope) VALUES (?, 3, ?, ?, zeroblob(?))")
+            .bind(&scopes[0]).bind([3u8; 32].as_slice()).bind([1u8; 32].as_slice()).bind(classic as i64)
+            .execute(&mut *tx).await?;
+        assert_eq!(request_pq_rotations(&mut tx, 4 * week).await?, 0);
+        tail([3; 32]).execute(&mut *tx).await?;
+        assert_eq!(request_pq_rotations(&mut tx, 4 * week).await?, 1);
+        Ok(())
     }
 
     #[tokio::test]

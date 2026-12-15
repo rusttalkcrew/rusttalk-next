@@ -334,6 +334,14 @@ other devices get classic wraps. Tails are cached per connection and fetched
 again only when a device's `pq_id` changes. This covers key uploads, new epochs
 and rotations, new channels and DMs; report keys stay classic (#806).
 
+**Rotation once a scope is post-quantum (#804).** An epoch key is only as safe
+as its weakest wrap, and quiet scopes never rotate on their own. So once every
+reader device of a space, channel or DM has a tail and the current epoch still
+holds a 144-byte envelope, the server sets the scope's `rotate` flag. It sees
+only envelope sizes, which it already stores. Each scope is asked at most once
+a week, because the app that takes the turn may be an older one that still
+wraps classic. History keeps its classic wraps.
+
 **Downgrade pins.** The first verified tail of each device is pinned, as
 SHA-256 of the tail, for the whole profile (`revocations/pq/<device>`, shared
 by every server). The app also remembers each server that advertised

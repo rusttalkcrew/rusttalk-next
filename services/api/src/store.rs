@@ -289,6 +289,24 @@ pub fn log_closed(sessions: Vec<i64>, at: i64, reason: &'static str) {
     }
 }
 
+/// Hourly is soon enough: this only matters for keys that are otherwise left alone.
+async fn pq_rotations(app: &crate::App) {
+    let result = async {
+        let mut tx = write(&app.db).await?;
+        let asked = crate::keys::request_pq_rotations(&mut tx, now()?).await?;
+        tx.commit().await?;
+        if asked != 0 {
+            tracing::info!(scopes = asked, "asked for post-quantum key rotations");
+            app.signal(crate::Change::Keys);
+        }
+        Ok::<_, ApiError>(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::error!(reason = error.code, "post-quantum rotation check failed");
+    }
+}
+
 pub async fn expire_records(app: crate::App) {
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     let mut ticks = 0u32;
@@ -298,6 +316,7 @@ pub async fn expire_records(app: crate::App) {
         ticks = (ticks + 1) % 120;
         if ticks == 0 {
             optimize(&app.db, "PRAGMA optimize").await;
+            pq_rotations(&app).await;
         }
         let result = async {
             let mut tx = write(&app.db).await?;
