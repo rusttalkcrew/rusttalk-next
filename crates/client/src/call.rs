@@ -62,6 +62,9 @@ pub use panel::{Link, call_bar, device_choices, phone_controls};
 pub use share_picker::screen_dialog;
 pub use stage::{Stage, full_view, keep_clear, phone_self_view, stage, view_menu, whole_controls};
 
+/// Seconds a call may reconnect before that makes a sound.
+const RECONNECT_QUIET: f64 = 1.5;
+
 pub struct Voice {
     pub external_phones: Vec<(
         rusttalk_core::client::voice::phone::Call,
@@ -75,6 +78,9 @@ pub struct Voice {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pending_join: Option<(url::Url, Id, bool)>,
     pub sounds: sounds::Detector,
+    /// Since when the call reconnects, in the window's clock, and whether that was
+    /// announced: a blip shorter than `RECONNECT_QUIET` makes no sound.
+    pub reconnecting: Option<(f64, bool)>,
     /// Whether a moderator had muted this person, as last seen in the connected call;
     /// `None` until then, so joining while muted plays nothing.
     pub server_muted: Option<bool>,
@@ -274,6 +280,7 @@ impl Voice {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             pending_join: None,
             sounds: sounds::Detector::default(),
+            reconnecting: None,
             server_muted: None,
             link: Link::default(),
             shares: Vec::new(),
@@ -318,11 +325,26 @@ impl Voice {
 
     /// The call ended or was left: stop sending audio and forget its shares and video.
     pub fn end_call(&mut self) {
+        self.end_call_with(true);
+    }
+
+    /// `end_call` once the call notification's Hang up already stopped the audio and
+    /// played the leave sound, which ending the audio again would cut off.
+    #[cfg(any(target_os = "android", test))]
+    pub fn end_call_hung_up(&mut self) {
+        self.end_call_with(false);
+    }
+
+    fn end_call_with(&mut self, audio: bool) {
         #[cfg(target_os = "android")]
         crate::android::communication_mode(false);
         self.call = None;
         self.server_muted = None;
-        self.audio.end_voice(self.sounds.end());
+        self.reconnecting = None;
+        let cue = self.sounds.end();
+        if audio {
+            self.audio.end_voice(cue);
+        }
         self.external_phones.clear();
         self.link = Link::default();
         self.shares.clear();
@@ -432,11 +454,13 @@ pub fn join(home: &mut Home, index: usize, channel: Id) {
         && let Some(view) = &home.servers[index].view_as
     {
         view.refuse();
+        home.voice.sounds.cancel_switch();
         return;
     }
     if !home.voice.in_call(&home.servers[index], &channel)
         && crate::home::focus::ask_first(home, index, channel)
     {
+        home.voice.sounds.cancel_switch();
         return;
     }
     join_now(home, index, channel);
@@ -449,6 +473,7 @@ pub fn join_now(home: &mut Home, index: usize, channel: Id) {
         && let Some(view) = &home.servers[index].view_as
     {
         view.refuse();
+        home.voice.sounds.cancel_switch();
         return;
     }
     cancel_invitation_join(home);
@@ -504,6 +529,9 @@ pub(crate) fn join_ready(home: &mut Home, index: usize, channel: Id, _now: f64) 
     if let Err(error) = home.voice.audio.prepare_ios_voice() {
         tracing::warn!(%error, "iOS voice session failed");
         home.toast = Some((t!("voice.unavailable").into(), _now + 6.0));
+        // The old call ended quietly for the switch, and no new one starts.
+        home.voice.sounds.cancel_switch();
+        home.voice.audio.play_cue(crate::sounds::Cue::Dropped);
         return false;
     }
     show_room(home, index, channel);
@@ -576,6 +604,16 @@ fn tick(
 
 /// Once per frame: push-to-talk, the settings meter, and repaints for live indicators.
 pub fn frame(ctx: &egui::Context, home: &mut Home) {
+    // A reconnect that lasts announces itself; a short blip stays quiet.
+    if let Some((since, announced @ false)) = &mut home.voice.reconnecting {
+        let wait = *since + RECONNECT_QUIET - ctx.input(|i| i.time);
+        if wait <= 0.0 {
+            *announced = true;
+            home.voice.audio.play_cue(sounds::Cue::Reconnecting);
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64(wait));
+        }
+    }
     #[cfg(target_os = "android")]
     if let Some(shown) = notice::frame(home) {
         crate::android::call_notice(&shown);
@@ -584,6 +622,7 @@ pub fn frame(ctx: &egui::Context, home: &mut Home) {
     crate::ios::callkit::frame(ctx, home);
     #[cfg(target_os = "ios")]
     if home.voice.call.is_some() && crate::ios::voice::needs_rejoin() {
+        home.voice.sounds.dropped();
         leave(home);
         home.toast = Some((t!("voice.audio_reset").into(), ctx.input(|i| i.time) + 6.0));
     }
@@ -628,6 +667,7 @@ pub fn frame(ctx: &egui::Context, home: &mut Home) {
                 } else {
                     t!("voice.unavailable")
                 };
+                home.voice.sounds.cancel_switch();
                 home.toast = Some((message.into(), ctx.input(|i| i.time) + 6.0));
             }
         }

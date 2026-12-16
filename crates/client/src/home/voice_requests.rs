@@ -185,7 +185,9 @@ impl Home {
     pub(super) fn call_rang(&self, server: &url::Url, channel: Id, person: Id) {
         let here = (self.voice.call.as_ref())
             .is_some_and(|call| call.server == *server && call.channel == channel);
+        // Asking from another of this person's devices rings the others, not this one.
         if here
+            && person != *self.identity.certificate.person_id()
             && self.friends.relation(&person) != Relation::Blocked
             && !self.requests.muted(&person, notify::unix_now())
         {

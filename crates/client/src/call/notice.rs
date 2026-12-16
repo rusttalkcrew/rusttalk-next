@@ -119,8 +119,7 @@ pub fn frame(home: &mut Home) -> Option<Shown> {
     let mut state = state();
     if std::mem::take(&mut state.hung_up) && home.voice.call.take().is_some() {
         // The button already left on the server and played the leave sound.
-        home.voice.sounds.end();
-        home.voice.end_call();
+        home.voice.end_call_hung_up();
     }
     let call = home
         .voice
