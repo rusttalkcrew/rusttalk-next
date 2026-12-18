@@ -15,6 +15,7 @@ Unreleased under the new version and date.
 - Calls and "join my voice channel" requests ring with a new, calmer ringtone, a short electric piano tune. In Settings → Notifications you can pick it or the classic ring, and test it.
 - Call sounds fit what happens: new sounds when a DM call rings out, is declined or is ended by the other person, a sound when a join fails or you're kicked, no more double or stuck sounds, incoming calls still ring after you left a call deafened, and voice announcements play the ringtone instead of saying "Voice request".
 - Closing RustTalk while it asks how to connect no longer makes it connect directly next time: it asks again until you choose.
+- A poke from someone who isn't your friend now waits quietly in their message request, and shows on the Pokes page once you accept it. Poking someone first no longer puts your chat with them under Message requests.
 - A new Sound panel beside Members shows every voice and shared sound in the call, with its own volume and a live level, and a dot when someone starts sharing sound.
 - Channel headers are tidier: Chat, Files and Gallery are tabs, and a voice channel's view options are in one View menu.
 - Quiet channels and DMs get a new post-quantum key once everyone in them has an app that supports it.
