@@ -4837,7 +4837,13 @@ fn join(ui: &mut Ui, home: &mut Home) {
                     )
                     .labelled_by(label.id);
                 error_text(ui, error.as_deref());
-                if ui::primary_large(ui, t!("home.continue")).clicked() || submitted(ui, &field) {
+                // Nothing typed yet is no mistake to point out.
+                let typed = !home.invite.trim().is_empty();
+                let go = ui
+                    .add_enabled_ui(typed, |ui| ui::primary_large(ui, t!("home.continue")))
+                    .inner
+                    .clicked();
+                if typed && (go || submitted(ui, &field)) {
                     let text = home.invite.trim();
                     // Already joined here: no membership check, which would replace the live session.
                     if let Ok(link) = InviteLink::parse(text) {
@@ -9519,7 +9525,9 @@ fn dialogs(ctx: &egui::Context, home: &mut Home) {
                 Some((id, link)) => {
                     ui.label(t!("home.send_link"));
                     let mut shown = link.as_str();
-                    ui.add(ui::field(&mut shown).desired_width(f32::INFINITY));
+                    // Wrapped, so the whole link shows instead of ending at the edge.
+                    let area = ui::text_area(&mut shown).desired_rows(2);
+                    ui.add(area.desired_width(f32::INFINITY));
                     ui::footer(ui, |ui| {
                         if ui::primary(ui, t!("home.copy_link")).clicked() {
                             ui.ctx().copy_text(link.clone());

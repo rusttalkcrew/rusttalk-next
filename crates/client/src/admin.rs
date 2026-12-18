@@ -618,7 +618,8 @@ pub fn kick_dialog(ctx: &egui::Context, home: &mut Home) {
         &t!("admin.kick_title", name = kick.name),
         |ui| {
             ui.label(t!("admin.kick_help"));
-            ui.horizontal(|ui| {
+            // The same order as every other dialog: Cancel left, the action right.
+            ui::footer(ui, |ui| {
                 confirm = ui
                     .add_enabled_ui(ready, |ui| danger(ui, t!("admin.kick")))
                     .inner

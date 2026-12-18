@@ -101,7 +101,7 @@ settings.dark_help = 常にダーク
 settings.light = ライト
 settings.light_help = 常にライト
 settings.system = システム
-settings.system_help = コンピューターに合わせる
+settings.system_help = 端末に合わせる
 settings.dark_theme = ダークテーマ
 settings.light_theme = ライトテーマ
 settings.accent = アクセントカラー
@@ -1518,8 +1518,8 @@ completion.mentions = メンションの候補
 completion.emoji = 絵文字の候補
 
 # crates/client/src/audio.rs
-audio.mic_failed = マイクを使えません。設定で別のマイクを選んでください。
-audio.speakers_failed = スピーカーを使えません。設定で別のスピーカーを選んでください。
+audio.mic_failed = マイクを使えません。上で別のマイクを選んでください。
+audio.speakers_failed = スピーカーを使えません。上で別のスピーカーを選んでください。
 
 # crates/client/src/home/mentions.rs
 mentions.role = ロール

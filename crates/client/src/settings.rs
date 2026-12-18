@@ -1466,6 +1466,13 @@ fn appearance_page(ui: &mut Ui, home: &mut Home) {
         t!("settings.compact_messages"),
         t!("settings.compact_messages_help"),
     );
+    let show_you = settings.show_you;
+    ui::toggle_row(
+        ui,
+        &mut settings.show_you,
+        t!("settings.show_you"),
+        t!("settings.show_you_help"),
+    );
     ui::page_section(ui, t!("settings.motion"));
     ui::setting_row(
         ui,
@@ -1488,13 +1495,6 @@ fn appearance_page(ui: &mut Ui, home: &mut Home) {
                 egui::WidgetInfo::labeled(Role::ComboBox, true, t!("settings.animated_emoji"))
             });
         },
-    );
-    let show_you = settings.show_you;
-    ui::toggle_row(
-        ui,
-        &mut settings.show_you,
-        t!("settings.show_you"),
-        t!("settings.show_you_help"),
     );
     if look != before
         || settings.language != language
