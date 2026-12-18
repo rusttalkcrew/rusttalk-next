@@ -31,6 +31,8 @@ Name: "{group}\RustTalk"; Filename: "{app}\rusttalk-client.exe"
 
 [Registry]
 Root: HKCU; Subkey: "Software\RustTalk\Installer"; ValueType: string; ValueName: "Version"; ValueData: "{#Version}.0"; Flags: uninsdeletekey
+; The app writes the name and icon of its notifications here (crates/client/src/notify/windows.rs).
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\RustTalk.Client"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\rusttalk-client.exe"; Flags: nowait; Check: IsUpdate
