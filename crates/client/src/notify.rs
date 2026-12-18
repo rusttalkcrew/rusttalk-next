@@ -358,6 +358,8 @@ impl Pending {
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+pub mod windows;
 
 fn read_key(server: &Url, channel: &Id) -> String {
     format!("{server} {}", encode(channel))
@@ -837,11 +839,7 @@ impl Notify {
         let spawned = std::thread::Builder::new()
             .name("notification".into())
             .spawn(move || match popup(&title, &body, sound) {
-                Ok(handle) => handle.wait_for_action(|action| {
-                    if action != "__closed" {
-                        deliver_click(&clicks, &ctx, target);
-                    }
-                }),
+                Ok(handle) => wait_for_click(handle, || deliver_click(&clicks, &ctx, target)),
                 Err(error) if !failed => {
                     tracing::warn!(%error, "showing a desktop notification failed");
                 }
@@ -892,10 +890,39 @@ fn popup(
 ) -> notify_rust::error::Result<notify_rust::NotificationHandle> {
     let mut note = notify_rust::Notification::new();
     note.appname("RustTalk").summary(title).body(body);
+    #[cfg(windows)]
+    if let Some(app_id) = windows::app_id() {
+        note.app_id(app_id);
+    }
     if sound {
         note.sound_name("Default");
     }
     note.show()
+}
+
+#[cfg(not(windows))]
+fn wait_for_click(handle: notify_rust::NotificationHandle, clicked: impl FnOnce()) {
+    handle.wait_for_action(|action| {
+        if action != "__closed" {
+            clicked();
+        }
+    });
+}
+
+/// A click on the toast's body comes as the default response, which `wait_for_action`
+/// reports as closed on Windows.
+#[cfg(windows)]
+fn wait_for_click(handle: notify_rust::NotificationHandle, clicked: impl FnOnce()) {
+    use notify_rust::NotificationResponse;
+    // An error only means the toast went away unanswered.
+    let _ = handle.wait_for_response(|response: &NotificationResponse| {
+        if matches!(
+            response,
+            NotificationResponse::Default | NotificationResponse::Action(_)
+        ) {
+            clicked();
+        }
+    });
 }
 
 #[cfg(test)]
