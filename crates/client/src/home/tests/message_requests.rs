@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 use crate::friends::{AllowDms, Sort};
 use egui_kittest::{Harness, kittest::Queryable};
@@ -105,6 +107,76 @@ fn message_requests_accept_delete_and_block() {
             assert_eq!(h.state().dm_sort(&ANN), Sort::Hidden);
         }
     }
+}
+
+/// A stranger's poke waits in her request without a pop-up; once accepted it lists
+/// on the Pokes page, unread, like any other (#876).
+#[test]
+fn a_strangers_poke_waits_in_her_request() {
+    for dark in [true, false] {
+        for size in [Vec2::new(390., 844.), Vec2::new(1100., 700.)] {
+            let mut h = request(dark, size);
+            let server = h.state().servers[0].address.clone();
+            let poke = Msg {
+                id: [5; 32],
+                at: 1_700_000_100,
+                body: Body::Poke("Hey, have a look!".into()),
+                ..h.state().threads[&ANN].chat.messages[0].clone()
+            };
+            let ctx = h.ctx.clone();
+            h.state_mut()
+                .apply(&ctx, Update::Arrived(server, ANN_DM, poke), 0.0);
+            h.run_steps(3);
+            let home = h.state();
+            assert!(home.popup.is_none());
+            let waiting = home.waiting_pokes();
+            assert_eq!(waiting, HashSet::from([ANN]));
+            assert_eq!(home.pokes.list(&waiting).count(), 0);
+            assert_eq!(home.pokes.unread(&waiting), 0);
+            assert!(h.query_by_label("Hey, have a look!").is_some());
+            save(&mut h, "poke-request", dark, size);
+
+            h.get_by_label(t!("friends.accept")).click();
+            h.run_steps(3);
+            let home = h.state();
+            let waiting = home.waiting_pokes();
+            assert!(waiting.is_empty());
+            assert_eq!(home.pokes.list(&waiting).count(), 1);
+            assert_eq!(home.pokes.unread(&waiting), 1);
+        }
+    }
+}
+
+/// Poking a stranger first is reaching out: my chat with them isn't a request.
+#[test]
+fn my_poke_to_a_stranger_starts_a_normal_dm() {
+    let (mut fixture, _sent) = files_harness(true);
+    let mut home = fixture.state_mut().take().unwrap();
+    home.servers[0].dir.dms.push(crate::server::Dm {
+        channel: ANN_DM,
+        peer: ANN,
+    });
+    assert_eq!(home.dm_sort(&ANN), Sort::Request);
+    let me = *home.identity.certificate.person_id();
+    let server = home.servers[0].address.clone();
+    let poke = Msg {
+        id: [5; 32],
+        person: me,
+        at: 1_700_000_100,
+        body: Body::Poke(String::new()),
+        backfilled: false,
+        reply_to: None,
+        quoted_author: None,
+        edit_of: None,
+        files: vec![],
+        live: None,
+        sticker: None,
+        replicas: vec![],
+        copy_files: vec![],
+    };
+    let ctx = egui::Context::default();
+    home.apply(&ctx, Update::Arrived(server, ANN_DM, poke), 0.0);
+    assert_eq!(home.dm_sort(&ANN), Sort::Shown);
 }
 
 /// "Friends only" hides her DM altogether; "Everyone" lets it straight in.

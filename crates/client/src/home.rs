@@ -6645,6 +6645,13 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
         ),
         At::Channel(..) => (Relation::None, false),
     };
+    // A stranger's pokes wait in their request (#876); the newest few show on its card.
+    let pokes: Vec<(String, i64)> = match at {
+        At::Dm(peer) if request => (home.pokes.from(&peer).take(3))
+            .map(|poke| (poke.text.clone(), poke.at))
+            .collect(),
+        _ => Vec::new(),
+    };
     let in_server = matches!(home.view, View::Server(_));
     // Without a server for the DM, names come from what the servers remember.
     let me = *home.identity.certificate.person_id();
@@ -6726,7 +6733,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
             nsfw::header_badge(ui, nsfw);
         });
     }
-    let act = friends::dm_card(ui, relation, request, &name);
+    let act = friends::dm_card(ui, relation, request, &name, &pokes);
     let (hovered, dropped) = ui.input(|input| {
         let dropped: Vec<_> = (input.raw.dropped_files.iter())
             .map(|file| file.path().to_owned())
