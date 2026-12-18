@@ -1794,6 +1794,14 @@ impl Home {
                 {
                     self.kick = None;
                 }
+                // Kicked, banned, this device revoked or the server changed: the server
+                // ended the call, which sounds like a drop, not like leaving.
+                if matches!(status, Status::Stopped(_))
+                    && (self.voice.call.as_ref()).is_some_and(|c| c.server == address)
+                {
+                    self.voice.sounds.dropped();
+                    call::leave(self);
+                }
                 let joining = matches!(&self.join, Join::Joining(url) if *url == address);
                 match (&status, joining) {
                     (Status::Online, true) => {
@@ -1813,15 +1821,6 @@ impl Home {
                         return;
                     }
                     _ => {}
-                }
-                if matches!(status, Status::Stopped(_))
-                    && self
-                        .voice
-                        .call
-                        .as_ref()
-                        .is_some_and(|c| c.server == address)
-                {
-                    call::leave(self);
                 }
                 let server = &mut self.servers[index];
                 if status == Status::Online {
@@ -2223,15 +2222,17 @@ impl Home {
                         let was_reconnecting = call.state == crate::server::CallState::Reconnecting;
                         call.state = state;
                         if state == crate::server::CallState::Reconnecting {
-                            if !was_reconnecting {
-                                self.voice.audio.play_cue(Cue::Reconnecting);
-                            }
+                            // `call::frame` announces it once it lasts.
+                            self.voice.reconnecting.get_or_insert((now, false));
                             self.voice.sounds.reconnecting();
                             if let Some(watching) = &mut self.voice.watching {
                                 watching.grace_until = None;
                             }
                         } else if was_reconnecting && state == crate::server::CallState::Connected {
-                            self.voice.audio.play_cue(Cue::Reconnected);
+                            // Back: said only after the reconnect was.
+                            if let Some((_, true)) = self.voice.reconnecting.take() {
+                                self.voice.audio.play_cue(Cue::Reconnected);
+                            }
                         }
                         if was_reconnecting
                             && state == crate::server::CallState::Connected
@@ -2265,9 +2266,16 @@ impl Home {
                     && call.server == address
                     && call.channel == channel
                 {
-                    call.can_talk = can_talk;
+                    let changed = std::mem::replace(&mut call.can_talk, can_talk) != can_talk;
                     if !can_talk {
                         self.voice.sounds.listen_only();
+                    }
+                    // Mid-call it sounds like a moderator's mute: someone else decided it.
+                    if changed && self.voice.sounds.joined() {
+                        self.voice.audio.play_cue(match can_talk {
+                            true => Cue::ServerUnmuted,
+                            false => Cue::ServerMuted,
+                        });
                     }
                 }
             }
@@ -2365,7 +2373,9 @@ impl Home {
                     let friends = &self.friends;
                     let friend = |id: &Id| friends.relation(id) == Relation::Friend;
                     for cue in self.voice.sounds.update(snapshot, friend) {
-                        self.voice.audio.play_cue(cue);
+                        if self.dm_cue(cue) {
+                            self.voice.audio.play_cue(cue);
+                        }
                     }
                 }
                 if let Some(index) = self.index(&address) {

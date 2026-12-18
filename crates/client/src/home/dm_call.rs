@@ -10,6 +10,7 @@ use crate::{
     friends::{AllowCalls, Relation},
     notify,
     server::{CallState, Id, Status},
+    sounds::Cue,
     ui,
     voice_requests::State,
 };
@@ -18,6 +19,8 @@ use crate::{
 const GONE: f64 = 3.0;
 /// How long a DM's room may stay empty of the other person when they were never in it.
 const ALONE: f64 = 15.0;
+/// What the caller hears while the other side rings, in seconds.
+const RINGBACK_EVERY: f64 = 4.0;
 /// The part of the DM the call takes above its chat, and its bounds.
 const STAGE_SHARE: f32 = 0.45;
 const STAGE_MIN: f32 = 160.0;
@@ -126,7 +129,8 @@ impl Home {
             (servers.iter().position(|s| s.address == *server))
                 .is_some_and(|index| call::joining(voice, servers, index, channel))
         };
-        let (mut hang_up, mut ringing, mut waiting) = (false, false, false);
+        // Why the call hangs up, which is what its sound says.
+        let (mut hang_up, mut ringing, mut waiting) = (None, false, false);
         let (mut met, mut dial) = (Vec::new(), None);
         self.requests.outgoing.retain_mut(|sent| {
             let Some(room) = &sent.call else {
@@ -152,7 +156,9 @@ impl Home {
                 State::Answered(VoiceAnswer::Joining) => true,
                 // Hangs up once: a call back in the meantime stays.
                 _ => {
-                    hang_up |= here && !others;
+                    if here && !others {
+                        hang_up = Some(Cue::CallDeclined);
+                    }
                     sent.call = None;
                     true
                 }
@@ -169,7 +175,7 @@ impl Home {
         {
             self.send_request(index, peer, id, VoiceRequest::Ask(channel, now));
             self.requests.dialed(&id, now);
-            self.voice.audio.ring();
+            self.voice.audio.ringback();
             self.requests.rang = time;
         }
 
@@ -189,21 +195,38 @@ impl Home {
                         *alone = None;
                     } else {
                         let since = *alone.get_or_insert(time);
-                        let grace = if *seen { GONE } else { ALONE };
-                        hang_up |= time - since >= grace;
+                        // They hung up, or never came.
+                        let (grace, why) = match *seen {
+                            true => (GONE, Cue::CallEnded),
+                            false => (ALONE, Cue::CallDeclined),
+                        };
+                        if time - since >= grace {
+                            hang_up.get_or_insert(why);
+                        }
                     }
                 }
             }
         }
-        if hang_up {
+        if let Some(why) = hang_up {
             self.requests.with = None;
+            // Not this person's leave: the other side ended it, or never answered.
+            if self.voice.call.is_some() {
+                self.voice.sounds.ending(why);
+            }
             call::leave(self);
             return;
         }
 
-        let incoming = (self.requests.incoming.first())
-            .is_some_and(|request| request.call && self.requests.hushed != Some(request.id));
-        if (ringing || (incoming && !self.dnd()))
+        // Every call that rings, not only the request on top; one accepted waits only
+        // for its check, and one a phone accepted for its microphone.
+        let incoming = self.requests.call_ringing() && !self.accepted_on_phone();
+        if ringing {
+            if time - self.requests.rang >= RINGBACK_EVERY {
+                self.requests.rang = time;
+                self.voice.audio.ringback();
+            }
+        } else if incoming
+            && !self.dnd()
             && time - self.requests.rang >= self.voice.audio.settings().call_sounds.ringtone.every()
         {
             self.requests.rang = time;
@@ -216,6 +239,38 @@ impl Home {
             self.voice.audio.stop_ring();
         }
         self.requests.ringing = rings;
+    }
+
+    /// A phone accepted a call and waits for its microphone: it rings no more.
+    fn accepted_on_phone(&self) -> bool {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        return self.voice.pending_invitation.is_some();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        false
+    }
+
+    /// Whether `cue` from the call's roster fits a DM call: the caller hears no join
+    /// sound while it still rings the other person, and their leaving is the call
+    /// ending, which plays its own sound.
+    pub(super) fn dm_cue(&self, cue: Cue) -> bool {
+        let Some(call) = &self.voice.call else {
+            return true;
+        };
+        let dm = (self.index(&call.server)).is_some_and(|index| {
+            self.servers[index].is_room(&call.channel)
+                && !self.servers[index].is_voice(&call.channel)
+        });
+        if !dm {
+            return true;
+        }
+        let room = (call.server.clone(), call.channel);
+        let calling = (self.requests.outgoing.iter())
+            .any(|sent| sent.call.as_ref() == Some(&room) && sent.state == State::Waiting);
+        match cue {
+            Cue::YouJoined | Cue::ChannelChanged => !calling,
+            Cue::PeerLeft => false,
+            _ => true,
+        }
     }
 }
 
@@ -248,7 +303,7 @@ impl Button {
             Self::Call(enabled) => {
                 let tip = t!("dm_call.call_name", name = name);
                 ui.add_enabled_ui(enabled, |ui| {
-                    ui::icon_button(ui, "📞", &tip, ui::Look::Plain, size)
+                    ui::icon_button(ui, "ðŸ“ž", &tip, ui::Look::Plain, size)
                 })
                 .inner
                 .clicked()

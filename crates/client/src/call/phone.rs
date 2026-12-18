@@ -470,13 +470,21 @@ fn confirm(ctx: &egui::Context, home: &mut Home) {
             match then {
                 Leave::Leave => leave(home),
                 Leave::Join(index, channel) => {
+                    // A switch, like any other: one channel-change sound.
+                    home.voice.sounds.switching();
                     leave(home);
                     connect(home, index, channel);
                 }
             }
         }
-        Some(false) => home.voice.phone.confirm = None,
-        None if dismissed => home.voice.phone.confirm = None,
+        Some(false) => {
+            home.voice.phone.confirm = None;
+            home.voice.sounds.cancel_switch();
+        }
+        None if dismissed => {
+            home.voice.phone.confirm = None;
+            home.voice.sounds.cancel_switch();
+        }
         None => {}
     }
 }
