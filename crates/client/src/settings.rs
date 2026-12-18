@@ -1055,7 +1055,8 @@ fn notifications_page(ui: &mut Ui, home: &mut Home) {
     let mut prefs = home.notify.prefs().clone();
     desktop_notifications(ui, &mut prefs, PHONE);
     let mut audio = home.voice.audio.settings();
-    call_sounds(ui, &mut audio.call_sounds);
+    call_sounds(ui, &mut audio.call_sounds, &home.voice.audio);
+    call_window(ui, &mut audio.call_window_corner, PHONE);
     home.voice.audio.set_settings(audio);
     ui::page_section(ui, t!("settings.servers_and_channels"));
     ui.weak(t!("settings.servers_and_channels_help"));
@@ -1091,7 +1092,67 @@ fn desktop_notifications(ui: &mut Ui, prefs: &mut crate::notify::Prefs, phone: b
     });
 }
 
-fn call_sounds(ui: &mut Ui, prefs: &mut crate::sounds::Preferences) {
+/// The corner the call window opens in. Phones have no call window: calls show in the app.
+fn call_window(ui: &mut Ui, corner: &mut crate::audio::Corner, phone: bool) {
+    use crate::audio::Corner;
+    if phone {
+        return;
+    }
+    ui::page_section(ui, t!("call_window.section"));
+    ui::caption_label(ui, t!("call_window.corner"));
+    ui.add_space(ui::SPACE_XS);
+    let help = t!("call_window.corner_help");
+    ui::segmented(
+        ui,
+        corner,
+        &[
+            (Corner::TopLeft, t!("call_window.top_left"), help),
+            (Corner::TopRight, t!("call_window.top_right"), help),
+            (Corner::BottomLeft, t!("call_window.bottom_left"), help),
+            (Corner::BottomRight, t!("call_window.bottom_right"), help),
+        ],
+    );
+}
+
+/// The ringtone to pick, and a button that plays it once (or stops it).
+fn ringtone(ui: &mut Ui, prefs: &mut crate::sounds::Preferences, audio: &crate::audio::Audio) {
+    let label = t!("sounds.ringtone");
+    ui::setting_row(ui, label, t!("sounds.ringtone_help"), |ui| {
+        let playing = audio.ringing();
+        let text = if playing {
+            t!("sounds.ringtone_stop")
+        } else {
+            t!("sounds.ringtone_test")
+        };
+        if ui::secondary(ui, text).clicked() {
+            if playing {
+                audio.stop_ring();
+            } else {
+                // The pick of this frame isn't saved yet: play what the person sees.
+                let mut settings = audio.settings();
+                settings.call_sounds.ringtone = prefs.ringtone;
+                audio.set_settings(settings);
+                audio.ring();
+            }
+        }
+        if playing {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let combo = ComboBox::from_id_salt("ringtone")
+            .selected_text(prefs.ringtone.label())
+            .show_ui(ui, |ui| {
+                for tone in crate::sounds::Ringtone::ALL {
+                    ui.selectable_value(&mut prefs.ringtone, tone, tone.label());
+                }
+            });
+        combo
+            .response
+            .widget_info(|| egui::WidgetInfo::labeled(Role::ComboBox, ui.is_enabled(), label));
+    });
+}
+
+fn call_sounds(ui: &mut Ui, prefs: &mut crate::sounds::Preferences, audio: &crate::audio::Audio) {
     ui::page_section(ui, t!("sounds.section"));
     ui::toggle_row(ui, &mut prefs.enabled, t!("sounds.enabled"), "");
     ui.add_enabled_ui(prefs.enabled, |ui| {
@@ -1119,6 +1180,7 @@ fn call_sounds(ui: &mut Ui, prefs: &mut crate::sounds::Preferences) {
                 .response
                 .widget_info(|| egui::WidgetInfo::labeled(Role::ComboBox, ui.is_enabled(), label));
         });
+        ringtone(ui, prefs, audio);
         for cue in crate::sounds::Cue::ALL {
             let mut enabled = !prefs.disabled.contains(&cue);
             if ui::toggle_row(ui, &mut enabled, cue.label(), "").changed() {
@@ -1487,6 +1549,56 @@ mod tests {
                 .next()
                 .is_some();
             assert_eq!(shown, !phone, "phone: {phone}");
+        }
+    }
+
+    /// The call window corner and the ringtone picker, for the pull request. Saved when
+    /// `RUSTTALK_TEST_SCREENSHOTS` names a folder.
+    #[test]
+    fn call_window_and_ringtone_screenshots() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let data = tempfile::tempdir().unwrap();
+        let audio = crate::audio::Audio::new(data.path()).unwrap();
+        for dark in [true, false] {
+            for (size, width) in [("desktop", 700.0), ("phone", 390.0)] {
+                let audio = audio.clone();
+                let mut corner = crate::audio::Corner::default();
+                let mut prefs = crate::sounds::Preferences::default();
+                let mut harness = Harness::builder()
+                    .with_size(egui::Vec2::new(width, 600.0))
+                    .build_ui(move |ui| {
+                        crate::ui::install(ui.ctx());
+                        egui::Frame::new()
+                            .fill(crate::ui::colors(ui).main)
+                            .inner_margin(egui::Margin::same(crate::ui::SPACE_L as i8))
+                            .show(ui, |ui| {
+                                ringtone(ui, &mut prefs, &audio);
+                                call_window(ui, &mut corner, false);
+                            });
+                    });
+                harness.ctx.set_theme(if dark {
+                    egui::Theme::Dark
+                } else {
+                    egui::Theme::Light
+                });
+                harness.run_steps(3);
+                assert!(
+                    harness
+                        .query_by_label(t!("call_window.bottom_right"))
+                        .is_some()
+                );
+                assert!(harness.query_by_label(t!("sounds.ringtone_test")).is_some());
+                harness.fit_contents();
+                if let Ok(dir) = std::env::var("RUSTTALK_TEST_SCREENSHOTS") {
+                    let theme = if dark { "dark" } else { "light" };
+                    let image = harness.render().unwrap();
+                    image
+                        .save(format!(
+                            "{dir}/settings-call-window-ringtone-{size}-{theme}.png"
+                        ))
+                        .unwrap();
+                }
+            }
         }
     }
 }

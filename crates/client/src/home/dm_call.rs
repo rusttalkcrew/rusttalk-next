@@ -14,8 +14,6 @@ use crate::{
     voice_requests::State,
 };
 
-/// Seconds between rings while a call rings.
-const RING_EVERY: f64 = 4.0;
 /// How long the other person may drop out of the room before the call ends, in seconds.
 const GONE: f64 = 3.0;
 /// How long a DM's room may stay empty of the other person when they were never in it.
@@ -203,11 +201,21 @@ impl Home {
             return;
         }
 
-        let incoming = (self.requests.incoming.first()).is_some_and(|request| request.call);
-        if (ringing || (incoming && !self.dnd())) && time - self.requests.rang >= RING_EVERY {
+        let incoming = (self.requests.incoming.first())
+            .is_some_and(|request| request.call && self.requests.hushed != Some(request.id));
+        if (ringing || (incoming && !self.dnd()))
+            && time - self.requests.rang >= self.voice.audio.settings().call_sounds.ringtone.every()
+        {
             self.requests.rang = time;
             self.voice.audio.ring();
         }
+        // The ringtone is long: it stops as soon as nothing rings any more.
+        let rings =
+            ringing || incoming || self.requests.incoming.iter().any(|request| !request.call);
+        if self.requests.ringing && !rings {
+            self.voice.audio.stop_ring();
+        }
+        self.requests.ringing = rings;
     }
 }
 
