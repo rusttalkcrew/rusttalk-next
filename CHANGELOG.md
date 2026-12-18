@@ -11,6 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- Settings → Updates explains in your language how a copy of RustTalk that can't update itself gets new versions, instead of showing an English error.
 - A new Sound panel beside Members shows every voice and shared sound in the call, with its own volume and a live level, and a dot when someone starts sharing sound.
 - Channel headers are tidier: Chat, Files and Gallery are tabs, and a voice channel's view options are in one View menu.
 - Quiet channels and DMs get a new post-quantum key once everyone in them has an app that supports it.

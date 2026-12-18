@@ -1139,6 +1139,9 @@ update.up_to_date = RustTalk is bijgewerkt.
 update.installed = RustTalk {version} geïnstalleerd. Herstarten.
 update.installer = Installatieprogramma van RustTalk {version} starten.
 update.package_manual = De update kon hier niet worden geïnstalleerd. Download het nieuwe pakket van de releasepagina en installeer het met je pakketbeheerder.
+update.unsupported_linux = Deze kopie van RustTalk kan zichzelf niet bijwerken. Installeer voor updates in de app de AppImage of een Linux-pakket van de downloadpagina.
+update.unsupported_macos = Deze kopie van RustTalk kan zichzelf niet bijwerken. Installeer voor updates in de app RustTalk.app van de downloadpagina.
+update.unsupported_move = Zet RustTalk in de map Programma's om updates in de app te krijgen.
 
 # crates/client/src/app.rs
 app.words_mismatch = Die woorden komen niet overeen met je lijst. Controleer ze en probeer het opnieuw.

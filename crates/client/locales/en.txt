@@ -1152,6 +1152,9 @@ update.up_to_date = RustTalk is up to date.
 update.installed = RustTalk {version} installed. Restarting.
 update.installer = Starting RustTalk {version} installer.
 update.package_manual = Couldn't install the update here. Download the new package from the release page and install it with your package manager.
+update.unsupported_linux = This copy of RustTalk can't update itself. For updates in the app, install the AppImage or a Linux package from the download page.
+update.unsupported_macos = This copy of RustTalk can't update itself. For updates in the app, install RustTalk.app from the download page.
+update.unsupported_move = Move RustTalk to the Applications folder to get updates in the app.
 
 # crates/client/src/app.rs
 app.words_mismatch = Those words don't match your list. Check them and try again.
