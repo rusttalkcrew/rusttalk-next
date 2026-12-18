@@ -1515,8 +1515,8 @@ completion.mentions = Voorstellen voor vermeldingen
 completion.emoji = Emojivoorstellen
 
 # crates/client/src/audio.rs
-audio.mic_failed = Kan je microfoon niet gebruiken. Kies een andere in Instellingen.
-audio.speakers_failed = Kan je luidsprekers niet gebruiken. Kies andere in Instellingen.
+audio.mic_failed = Kan je microfoon niet gebruiken. Kies hierboven een andere.
+audio.speakers_failed = Kan je luidsprekers niet gebruiken. Kies hierboven andere.
 
 # crates/client/src/home/mentions.rs
 mentions.role = Rol

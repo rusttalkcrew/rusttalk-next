@@ -408,16 +408,16 @@ pub(super) fn options(phone: bool) -> Vec<(Tab, &'static str, &'static str)> {
             t!("settings.compact_messages"),
             t!("settings.compact_messages_help"),
         ),
+        (
+            Tab::Appearance,
+            t!("settings.show_you"),
+            t!("settings.show_you_help"),
+        ),
         (Tab::Appearance, t!("settings.motion"), ""),
         (
             Tab::Appearance,
             t!("settings.animated_emoji"),
             t!("settings.animated_emoji_help"),
-        ),
-        (
-            Tab::Appearance,
-            t!("settings.show_you"),
-            t!("settings.show_you_help"),
         ),
         (Tab::Voice, t!("call.devices"), ""),
         (Tab::Voice, t!("call.microphone"), ""),

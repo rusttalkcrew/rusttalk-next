@@ -201,8 +201,9 @@ pub fn dialog(ui: &mut Ui, note: &mut String, close: &mut bool) -> Option<String
             .char_limit(MAX_POKE_CHARS)
             .desired_width(f32::INFINITY),
     );
+    // Before focusing again, which would hide the Enter that just ended the focus.
+    let mut send = crate::app::submitted(ui, &field);
     ui::focus_when_none(ui, &field);
-    let mut send = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     ui::footer(ui, |ui| {
         send |= ui::primary(ui, t!("pokes.poke")).clicked();
         *close |= ui::secondary(ui, t!("common.cancel")).clicked();
@@ -302,5 +303,39 @@ pub fn nav_row(ui: &mut Ui, home: &mut Home) {
     if row.clicked() {
         home.view = View::Pokes;
         home.layout.list = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Key, Vec2};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn enter_in_the_note_sends_the_poke() {
+        type State = (bool, String, Option<String>);
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(400.0, 200.0))
+            .build_ui_state(
+                |ui, (fonts, note, sent): &mut State| {
+                    // Fonts before the first text is laid out.
+                    if !std::mem::replace(fonts, true) {
+                        crate::ui::install(ui.ctx());
+                        return;
+                    }
+                    let mut close = false;
+                    if let Some(text) = super::dialog(ui, note, &mut close) {
+                        *sent = Some(text);
+                    }
+                },
+                (false, String::new(), None),
+            );
+        harness.run_steps(3);
+        harness
+            .get_by(|node| node.placeholder() == Some(t!("pokes.note_hint")))
+            .type_text("hi there");
+        harness.key_press(Key::Enter);
+        harness.run_steps(2);
+        assert_eq!(harness.state().2.as_deref(), Some("hi there"));
     }
 }

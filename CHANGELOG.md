@@ -15,6 +15,9 @@ Unreleased under the new version and date.
 - Channel headers are tidier: Chat, Files and Gallery are tabs, and a voice channel's view options are in one View menu.
 - Quiet channels and DMs get a new post-quantum key once everyone in them has an app that supports it.
 - Keys to your channels and DMs are now locked with post-quantum encryption for every device that supports it, on servers that support it.
+- Before your first server, the bottom bar shows your name instead of "You". Continue waits until you've pasted an invite, a new invite link shows in full, and Enter sends a poke.
+- Small fixes in Settings: "Show (you) after your name" moved to Layout, a broken microphone points to the picker right above it, and German and Japanese labels no longer get cut off.
+- The Kick question puts Cancel on the left and Kick on the right, like every other dialog.
 
 ## v0.17.0 - 2026-12-15
 

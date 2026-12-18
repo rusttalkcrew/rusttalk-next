@@ -1133,9 +1133,9 @@ update.automatic_help = Sucht beim Start von RustTalk und regelmäßig nach eine
 update.interval = Wie oft prüfen
 update.interval_help = Wie oft RustTalk nach einer neuen Version sucht.
 update.every_15m = 15 Min.
-update.every_1h = 1 Stunde
-update.every_6h = 6 Stunden
-update.every_24h = 24 Stunden
+update.every_1h = 1 Std.
+update.every_6h = 6 Std.
+update.every_24h = 24 Std.
 update.banner = RustTalk v{version} ist bereit
 update.banner_action = Aktualisieren und neu starten
 update.banner_after_call = Nach dem Gespräch aktualisieren
@@ -1525,8 +1525,8 @@ completion.mentions = Vorschläge für Erwähnungen
 completion.emoji = Emoji-Vorschläge
 
 # crates/client/src/audio.rs
-audio.mic_failed = Dein Mikrofon lässt sich nicht nutzen. Wähle in den Einstellungen ein anderes.
-audio.speakers_failed = Deine Lautsprecher lassen sich nicht nutzen. Wähle in den Einstellungen andere.
+audio.mic_failed = Dein Mikrofon lässt sich nicht nutzen. Wähle oben ein anderes.
+audio.speakers_failed = Deine Lautsprecher lassen sich nicht nutzen. Wähle oben andere.
 
 # crates/client/src/home/mentions.rs
 mentions.role = Rolle
@@ -1573,9 +1573,9 @@ friends.cancel_request = Anfrage zurückziehen
 friends.unblock = Blockierung aufheben
 friends.card_request = {name} hat dir eine Freundschaftsanfrage geschickt.
 friends.card_stranger = {name} ist nicht in deiner Freundesliste. Nimm an, um diesen Chat zu deinen Direktnachrichten zu verschieben; bis dahin bleibt er still.
-friends.add = Als Freund hinzufügen
-friends.accept_request = Freundschaftsanfrage annehmen
-friends.cancel_friend_request = Freundschaftsanfrage zurückziehen
+friends.add = Freund hinzufügen
+friends.accept_request = Anfrage annehmen
+friends.cancel_friend_request = Anfrage zurückziehen
 friends.line_request = {name} hat eine Freundschaftsanfrage geschickt
 friends.line_accept = {name} hat die Freundschaftsanfrage angenommen
 friends.message_requests = Nachrichtenanfragen ({number})
