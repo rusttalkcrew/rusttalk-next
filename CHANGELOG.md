@@ -27,6 +27,7 @@ Unreleased under the new version and date.
 - Small fixes in Settings: "Show (you) after your name" moved to Layout, a broken microphone points to the picker right above it, and German and Japanese labels no longer get cut off.
 - The Kick question puts Cancel on the left and Kick on the right, like every other dialog.
 - Windows notifications now show RustTalk's name and icon instead of "Windows PowerShell", and clicking one opens its chat.
+- Calls now ring even when the caller's clock runs a little ahead of yours.
 
 ## v0.17.0 - 2026-12-15
 

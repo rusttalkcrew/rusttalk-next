@@ -13,6 +13,8 @@ use crate::server::Id;
 pub const SHOWN: i64 = 30;
 /// Time for an answer given in the last second to arrive.
 const GRACE: i64 = 5;
+/// How far ahead of this device a sender's clock may run: device clocks are rarely exact.
+const SKEW: i64 = 30;
 /// How long the asker sees the outcome.
 const NOTICE: i64 = 6;
 pub const MUTE: i64 = 15 * 60;
@@ -94,10 +96,12 @@ impl Requests {
     pub fn take(&mut self, mut request: Incoming, at: i64, now: i64) -> bool {
         let person = request.person;
         let age = now.saturating_sub(at);
-        if !(0..SHOWN).contains(&age) {
+        if !(-SKEW..SHOWN).contains(&age) {
             tracing::info!(age, "voice request dropped: too old to ring");
             return false;
         }
+        // A sender whose clock runs ahead rings no longer than anyone else.
+        let at = at.min(now);
         self.seen.retain(|_, until| *until > now);
         if self.muted(&person, now) || self.seen.contains_key(&(person, request.id)) {
             return false;
@@ -246,6 +250,11 @@ mod tests {
         assert!(!requests.take(request(1, ANN), 100, 100 + SHOWN));
         assert!(requests.take(request(1, ANN), 100, 100 + SHOWN - 1));
         assert_eq!(requests.incoming[0].until, 100 + SHOWN);
+        // A sender's clock running a little ahead still rings, for the usual time.
+        let mut ahead = Requests::default();
+        assert!(!ahead.take(request(1, BEN), 100 + SKEW + 1, 100));
+        assert!(ahead.take(request(1, BEN), 101, 100));
+        assert_eq!(ahead.incoming[0].until, 100 + SHOWN);
         assert!(!requests.take(request(1, ANN), 130, 130));
         assert!(requests.take(request(2, ANN), 131, 131));
         assert!(requests.take(request(3, ANN), 132, 132));
