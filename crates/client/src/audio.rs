@@ -81,6 +81,17 @@ const SPEAKING_MS: u64 = 300;
 /// Mic thread backlog in messages of up to 10 ms each; audio callbacks drop what doesn't fit.
 const MIC_QUEUE: usize = 64;
 
+/// A corner of the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -153,6 +164,13 @@ pub struct Settings {
     /// The overlays on screen tiles, for all of them; this device only.
     pub call_show_fps: bool,
     pub call_nerd_stats: bool,
+    /// The screen corner the call window opens in, on the main screen; this device only.
+    pub call_window_corner: Corner,
+    /// Where the person last dragged the call window, in points; `None` opens it in
+    /// `call_window_corner`. This device only.
+    pub call_window_place: Option<[f32; 2]>,
+    /// The bar with mute and hang up over other apps while in a call; this device only.
+    pub call_bar: bool,
     /// The last "Share your screen" choices, kept on this device only: the height
     /// cap (`None` shares at the screen's own size), frame rate and cursor.
     pub screen_height: Option<u32>,
@@ -296,6 +314,9 @@ impl Default for Settings {
             call_video_only: false,
             call_show_fps: false,
             call_nerd_stats: false,
+            call_window_corner: Corner::default(),
+            call_window_place: None,
+            call_bar: true,
             screen_height: Some(1080),
             screen_fps: 30,
             screen_cursor: true,
@@ -531,6 +552,8 @@ struct Mixer {
     serial: u64,
     cues: VecDeque<i16>,
     cue_until: Option<Instant>,
+    /// Whether `cues` holds the ringtone, which any other sound cuts short.
+    ringing: bool,
 }
 
 struct Track {
@@ -959,11 +982,16 @@ impl Audio {
         if mixer.cue_until.is_some_and(|until| until <= now) {
             mixer.cues.clear();
         }
+        // The ringtone runs for seconds: a join or message chime goes first.
+        if mixer.ringing && cue != Cue::Ring {
+            mixer.cues.clear();
+        }
         // Keep cues timely if several people join at once or the output stalls.
         if mixer.cues.len() >= RATE as usize / 2 {
             return false;
         }
         mixer.cues.extend(sound);
+        mixer.ringing = cue == Cue::Ring;
         // A ring is longer, and these two may first have to open the speakers.
         let secs = if matches!(cue, Cue::Ring | Cue::Message | Cue::Poked) {
             2.0
@@ -980,6 +1008,21 @@ impl Audio {
     pub fn ring(&self) {
         self.play_cue(Cue::Ring);
         self.refresh();
+    }
+
+    /// Whether the ringtone is playing, for the settings' Test button.
+    pub fn ringing(&self) -> bool {
+        let mixer = lock(&self.shared().mixer);
+        mixer.ringing && !mixer.cues.is_empty()
+    }
+
+    /// Stop the ringtone, once nothing rings any more.
+    pub fn stop_ring(&self) {
+        let mut mixer = lock(&self.shared().mixer);
+        if mixer.ringing {
+            mixer.cues.clear();
+            mixer.ringing = false;
+        }
     }
 
     /// Chime for a new message, also outside a call. False when the sound settings keep it quiet.

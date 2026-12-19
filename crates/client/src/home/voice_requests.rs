@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// How long a pop-up that just appeared ignores clicks, in seconds.
-const ARM: f64 = 0.5;
+pub(super) const ARM: f64 = 0.5;
 
 /// What was clicked on a request.
 enum Choice {
@@ -173,7 +173,11 @@ impl Home {
             ctx.request_repaint();
             return;
         }
-        if notify::should_notify(prefs, rule, arrival, self.focused, false) {
+        // A computer shows it in the call window, over other apps, with its buttons; a
+        // system notification would only cover that window and repeat it. Phones have
+        // no call window: the notification is how a ring is seen there.
+        let call_window = !ctx.embed_viewports();
+        if !call_window && notify::should_notify(prefs, rule, arrival, self.focused, false) {
             self.notify.show_silent(ctx, &title, &body, target);
         }
         self.voice.audio.ring();
@@ -193,7 +197,7 @@ impl Home {
         }
     }
 
-    fn answer(&mut self, request: &Incoming, answer: VoiceAnswer, now: f64) {
+    pub(super) fn answer(&mut self, request: &Incoming, answer: VoiceAnswer, now: f64) {
         let index = (self.index(&request.server))
             .filter(|index| self.servers[*index].status == Status::Online);
         let (Some(index), Ok(id)) = (index, rusttalk_core::keys::random_key()) else {
@@ -295,6 +299,12 @@ impl Home {
 /// Returns whether it shows, as it takes the poke pop-up's place.
 pub fn popup(ctx: &egui::Context, home: &mut Home) -> bool {
     let (now, time) = (notify::unix_now(), ctx.input(|input| input.time));
+    // On a computer, the call window shows what rings; the card keeps the rest.
+    // It shows every frame, or it would close and open again.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let separate = super::call_window::show(ctx, home);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let separate: Option<Id> = None;
     let request = home.requests.incoming.first().cloned();
     if let Some(request) = &request
         && let Some(index) = home.index(&request.server)
@@ -304,20 +314,24 @@ pub fn popup(ctx: &egui::Context, home: &mut Home) -> bool {
         home.answer(request, VoiceAnswer::Joining, time);
         return true;
     }
-    if request.is_none() && home.requests.outgoing.is_empty() {
-        return false;
+    if request.is_some() || !home.requests.outgoing.is_empty() {
+        // Both run out by the clock.
+        ctx.request_repaint_after(Duration::from_millis(500));
     }
-    // Both run out by the clock.
-    ctx.request_repaint_after(Duration::from_millis(500));
     let armed = (request.as_ref())
         .is_some_and(|request| time - home.requests.on_top_since(request.id, time) >= ARM);
+    let request = request.filter(|request| separate != Some(request.id));
+    let in_card = |sent: &&crate::voice_requests::Outgoing| separate != Some(sent.id);
+    if request.is_none() && !home.requests.outgoing.iter().any(|sent| in_card(&sent)) {
+        return false;
+    }
 
     let (mut choice, mut dismissed, mut cancelled) = (None, None, false);
     ui::toast(ctx, "voice-request", |ui| {
         if let Some(request) = &request {
             choice = card(ui, request, armed);
         }
-        for (at, sent) in home.requests.outgoing.iter().enumerate() {
+        for (at, sent) in home.requests.outgoing.iter().filter(in_card).enumerate() {
             if at > 0 || request.is_some() {
                 ui.separator();
             }
