@@ -144,6 +144,7 @@ enum Kind {
     Primary,
     Secondary,
     Danger,
+    Success,
 }
 
 fn button(ui: &mut Ui, text: &str, kind: Kind, size: Vec2, text_size: f32) -> Response {
@@ -155,6 +156,11 @@ fn button(ui: &mut Ui, text: &str, kind: Kind, size: Vec2, text_size: f32) -> Re
             c.danger,
             c.danger.gamma_multiply(0.85),
             c.danger.gamma_multiply(0.75),
+        )),
+        Kind::Success => Some((
+            c.success,
+            c.success.gamma_multiply(0.85),
+            c.success.gamma_multiply(0.75),
         )),
         Kind::Secondary => None,
     };
@@ -249,6 +255,28 @@ pub fn reaction_chip<'a>(ui: &mut Ui, mine: bool, label: impl egui::IntoAtoms<'a
 /// Something that can't be undone, like Delete, Kick or Leave.
 pub fn danger(ui: &mut Ui, text: &str) -> Response {
     button(ui, text, Kind::Danger, NORMAL, TEXT_BODY)
+}
+
+/// `danger`, at least `width` wide.
+pub fn danger_wide(ui: &mut Ui, text: &str, width: f32) -> Response {
+    button(
+        ui,
+        text,
+        Kind::Danger,
+        Vec2::new(width, CONTROL_HEIGHT),
+        TEXT_BODY,
+    )
+}
+
+/// A yes to something live, like taking a call: green, at least `width` wide.
+pub fn success_wide(ui: &mut Ui, text: &str, width: f32) -> Response {
+    button(
+        ui,
+        text,
+        Kind::Success,
+        Vec2::new(width, CONTROL_HEIGHT),
+        TEXT_BODY,
+    )
 }
 
 /// The big buttons of the sign-up screens.
