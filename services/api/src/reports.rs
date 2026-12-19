@@ -464,7 +464,7 @@ pub async fn list(
             "SELECT person_id, record FROM revocations WHERE person_id IN ({marks})
              ORDER BY person_id, device_id"
         );
-        let mut select = query_as::<_, (Vec<u8>, Vec<u8>)>(&sql);
+        let mut select = query_as::<_, (Vec<u8>, Vec<u8>)>(sqlx::AssertSqlSafe(sql));
         for person in &people {
             select = select.bind(*person);
         }
@@ -714,10 +714,10 @@ async fn close(
 ) -> ApiResult<usize> {
     const SET: &str = "UPDATE reports SET resolved_at = ?, resolved_by = ?, resolution = ?,
         body_ct = X'' WHERE resolved_at IS NULL AND ";
-    let update = |filter: &str| format!("{SET}{filter} RETURNING id");
+    let update = |filter: &str| sqlx::AssertSqlSafe(format!("{SET}{filter} RETURNING id"));
     let closed: Vec<String> = match which {
         Which::One(id) => {
-            query_scalar(&update("id = ?"))
+            query_scalar(update("id = ?"))
                 .bind(actor.at)
                 .bind(actor.person.as_slice())
                 .bind(resolution)
@@ -726,7 +726,7 @@ async fn close(
                 .await?
         }
         Which::Message(message, channel, edit) => {
-            query_scalar(&update(
+            query_scalar(update(
                 "message_id = ? AND channel_id = ?
                  AND (? OR edit_id IS NULL OR edit_id IS ?)",
             ))
@@ -741,7 +741,7 @@ async fn close(
             .await?
         }
         Which::Reporter(reporter, dm, own) => {
-            query_scalar(&update(
+            query_scalar(update(
                 "dm = ? AND reporter_id = ? AND (sender_id <> ? OR ?)",
             ))
             .bind(actor.at)

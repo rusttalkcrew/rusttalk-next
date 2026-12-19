@@ -11,10 +11,22 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
+- On a computer, calls and "join my voice channel" requests open a small window in a corner of your main screen (bottom right, or the one you pick in Settings → Notifications) that stays on top of other apps, even when RustTalk is minimized, and a mini bar with mute and hang up shows while you're in a call elsewhere. Calls and requests no longer also pop up as a system notification on a computer, which covered that window.
+- The call bar that shows over other apps during a call can be turned off for good, from its × or in Settings → Notifications, and the call window moves from anywhere you grab it and opens where you last left it.
+- Calls and "join my voice channel" requests ring with a new, calmer ringtone, a short electric piano tune. In Settings → Notifications you can pick it or the classic ring, and test it.
 - A new Sound panel beside Members shows every voice and shared sound in the call, with its own volume and a live level, and a dot when someone starts sharing sound.
 - Channel headers are tidier: Chat, Files and Gallery are tabs, and a voice channel's view options are in one View menu.
 - Quiet channels and DMs get a new post-quantum key once everyone in them has an app that supports it.
 - Keys to your channels and DMs are now locked with post-quantum encryption for every device that supports it, on servers that support it.
+- Call sounds fit what happens: new sounds when a DM call rings out, is declined or is ended by the other person, a sound when a join fails or you're kicked, no more double or stuck sounds, incoming calls still ring after you left a call deafened, voice announcements play the ringtone instead of saying "Voice request", and asking someone into your voice channel plays the calling sound, not the ringtone.
+- Closing RustTalk while it asks how to connect no longer makes it connect directly next time: it asks again until you choose.
+- A poke from someone who isn't your friend now waits quietly in their message request, and shows on the Pokes page once you accept it. Poking someone first no longer puts your chat with them under Message requests.
+- Settings → Updates explains in your language how a copy of RustTalk that can't update itself gets new versions, instead of showing an English error.
+- In German, voice is now called "Sprachchat" (and "Stimme" for a person's voice), so it no longer looks like the app language setting "Sprache".
+- Before your first server, the bottom bar shows your name instead of "You". Continue waits until you've pasted an invite, a new invite link shows in full, and Enter sends a poke.
+- Small fixes in Settings: "Show (you) after your name" moved to Layout, a broken microphone points to the picker right above it, and German and Japanese labels no longer get cut off.
+- The Kick question puts Cancel on the left and Kick on the right, like every other dialog.
+- Windows notifications now show RustTalk's name and icon instead of "Windows PowerShell", and clicking one opens its chat.
 - Calls now ring even when the caller's clock runs a little ahead of yours.
 
 ## v0.17.0 - 2026-12-15

@@ -1152,6 +1152,9 @@ update.up_to_date = RustTalk is up to date.
 update.installed = RustTalk {version} installed. Restarting.
 update.installer = Starting RustTalk {version} installer.
 update.package_manual = Couldn't install the update here. Download the new package from the release page and install it with your package manager.
+update.unsupported_linux = This copy of RustTalk can't update itself. For updates in the app, install the AppImage or a Linux package from the download page.
+update.unsupported_macos = This copy of RustTalk can't update itself. For updates in the app, install RustTalk.app from the download page.
+update.unsupported_move = Move RustTalk to the Applications folder to get updates in the app.
 
 # crates/client/src/app.rs
 app.words_mismatch = Those words don't match your list. Check them and try again.
@@ -1529,8 +1532,8 @@ completion.mentions = Mention suggestions
 completion.emoji = Emoji suggestions
 
 # crates/client/src/audio.rs
-audio.mic_failed = Can't use your microphone. Pick another one in Settings.
-audio.speakers_failed = Can't use your speakers. Pick others in Settings.
+audio.mic_failed = Can't use your microphone. Pick another one above.
+audio.speakers_failed = Can't use your speakers. Pick others above.
 
 # crates/client/src/home/mentions.rs
 mentions.role = Role
@@ -1613,6 +1616,12 @@ sounds.voice_help = Speak what happened instead of playing a chime
 sounds.voice_off = Off
 sounds.voice_english_heart = English (Heart)
 sounds.voice_english_michael = English (Michael)
+sounds.ringtone = Ringtone
+sounds.ringtone_help = Plays when someone calls you or asks you to join their voice channel
+sounds.ringtone_test = Test
+sounds.ringtone_stop = Stop
+sounds.ringtone_evening_wave = Evening wave
+sounds.ringtone_classic = Classic
 sounds.you_joined = You join a voice channel
 sounds.you_left = You leave a voice channel
 sounds.channel_changed = You switch to another voice channel
@@ -1637,6 +1646,9 @@ sounds.unmuted = You unmute yourself
 sounds.ring = Someone asks you, or someone else, to join voice
 sounds.message = A direct message or mention arrives
 sounds.poked = Someone pokes you
+sounds.ringback = Your call is ringing
+sounds.call_ended = The other person ends the call
+sounds.call_declined = Your call is declined or not answered
 voice_request.ask = Ask to join voice
 voice_request.asks_you = {name} asks you to join
 voice_request.join = Join now
@@ -2472,4 +2484,31 @@ dm_call.allow_everyone_help = Anyone whose messages reach you can call you.
 dm_call.allow_friends_help = Only friends can call you.
 dm_call.allow_nobody = Nobody
 dm_call.allow_nobody_help = Calls never ring. You can still call others.
+
+# crates/client/src/home/call_window.rs
+call_window.header = RustTalk · Call
+call_window.on_top = Stays on top of other windows
+call_window.ringing_for = Direct message · ringing for {time}
+call_window.ringing = Ringing… {time}
+call_window.connected = Connected · {time}
+call_window.invite_place = Channel “{channel}” · {server}
+call_window.mute_ringing = Mute ringing
+call_window.mute_person = Mute {name}
+call_window.open = Open RustTalk
+call_window.hide = Hide the call bar
+call_window.bar = Show the call bar
+call_window.bar_help = While you're in a call and RustTalk is in the background, a small bar with mute and hang up stays on top of other apps.
+call_window.hide_ask = Hide the call bar?
+call_window.hide_where = You can turn it back on in Settings → Notifications.
+call_window.hide_once = Only for this call
+call_window.hide_forever = Don't show again
+call_window.moved = The window opens where you last dragged it.
+call_window.back_to_corner = Back to the corner
+call_window.section = Call window
+call_window.corner = Opens in
+call_window.corner_help = Calls and invites open in this corner of your main screen. Drag the window anywhere to move it: it opens there from then on.
+call_window.top_left = Top left
+call_window.top_right = Top right
+call_window.bottom_left = Bottom left
+call_window.bottom_right = Bottom right
 tree.servers = Servers

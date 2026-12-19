@@ -1,5 +1,7 @@
 //! Pokes (#112): sending one, the pop-up when one comes, and the Pokes page.
 
+use std::collections::HashSet;
+
 use eframe::egui::{self, Align, Label, Layout, ScrollArea, Ui, Vec2};
 use rusttalk_core::client::MAX_POKE_CHARS;
 
@@ -76,9 +78,18 @@ impl Home {
         self.pokes.add(poke, true, at);
     }
 
+    /// The people whose pokes wait with their message request, unlisted.
+    pub(super) fn waiting_pokes(&self) -> HashSet<Id> {
+        let mut senders = self.pokes.senders();
+        senders.retain(|person| self.dm_sort(person) != Sort::Shown);
+        senders
+    }
+
     /// A poke in the DM with `peer` on server `index`: keep it, and for a live one
     /// from them, pop up and notify as the DM's notification settings allow.
-    /// Blocked people's pokes, and with "friends only" strangers', are dropped.
+    /// A stranger's poke waits quietly with their message request, like their
+    /// messages (#876). Blocked people's pokes, and with "friends only" strangers',
+    /// are dropped.
     pub(super) fn poke_arrived(
         &mut self,
         ctx: &egui::Context,
@@ -98,7 +109,11 @@ impl Home {
         if !incoming && msg.person != me {
             return;
         }
-        if incoming && self.dm_sort(&peer) != Sort::Shown {
+        let sort = match incoming {
+            true => self.dm_sort(&peer),
+            false => Sort::Shown,
+        };
+        if sort == Sort::Hidden {
             return;
         }
         let server = &self.servers[index];
@@ -112,7 +127,7 @@ impl Home {
             read: msg.backfilled,
         };
         let now = notify::unix_now();
-        if !self.pokes.add(poke, live, now) || !live || !incoming {
+        if !self.pokes.add(poke, live, now) || !live || !incoming || sort != Sort::Shown {
             return;
         }
         let prefs = self.notify.prefs();
@@ -201,8 +216,9 @@ pub fn dialog(ui: &mut Ui, note: &mut String, close: &mut bool) -> Option<String
             .char_limit(MAX_POKE_CHARS)
             .desired_width(f32::INFINITY),
     );
+    // Before focusing again, which would hide the Enter that just ended the focus.
+    let mut send = crate::app::submitted(ui, &field);
     ui::focus_when_none(ui, &field);
-    let mut send = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     ui::footer(ui, |ui| {
         send |= ui::primary(ui, t!("pokes.poke")).clicked();
         *close |= ui::secondary(ui, t!("common.cancel")).clicked();
@@ -215,10 +231,11 @@ pub fn view(ui: &mut Ui, home: &mut Home) {
     let now = ui.input(|input| input.time);
     pane_title(ui, "pokes-title", t!("pokes.title"), None, None);
     super::toast_line(ui, &mut home.toast);
+    let waiting = home.waiting_pokes();
     if home.focused {
-        home.pokes.mark_read();
+        home.pokes.mark_read(&waiting);
     }
-    if home.pokes.list().next().is_none() {
+    if home.pokes.list(&waiting).next().is_none() {
         empty(ui, t!("pokes.title"), t!("pokes.empty"));
         return;
     }
@@ -227,7 +244,7 @@ pub fn view(ui: &mut Ui, home: &mut Home) {
     let mut picked = None;
     ui.add_space(ui::SPACE_S);
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        for poke in home.pokes.list() {
+        for poke in home.pokes.list(&waiting) {
             let name = home.peer_name(&poke.person);
             let dir = (home.dm_server(&poke.person)).map_or(&none, |i| &home.servers[i].dir);
             let reachable = !home.reachable(&poke.person).is_empty();
@@ -294,7 +311,7 @@ pub fn nav_row(ui: &mut Ui, home: &mut Home) {
     let label = t!("pokes.title");
     let open = home.view == View::Pokes;
     let row = ui::nav_row(ui, "👉", label, open, egui::accesskit::Role::Button, label);
-    let unread = home.pokes.unread();
+    let unread = home.pokes.unread(&home.waiting_pokes());
     if unread > 0 {
         let at = egui::pos2(row.rect.right() - 16.0, row.rect.center().y);
         ui::mention_badge(ui, at, unread as u32, ui::colors(ui).side);
@@ -302,5 +319,39 @@ pub fn nav_row(ui: &mut Ui, home: &mut Home) {
     if row.clicked() {
         home.view = View::Pokes;
         home.layout.list = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Key, Vec2};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn enter_in_the_note_sends_the_poke() {
+        type State = (bool, String, Option<String>);
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(400.0, 200.0))
+            .build_ui_state(
+                |ui, (fonts, note, sent): &mut State| {
+                    // Fonts before the first text is laid out.
+                    if !std::mem::replace(fonts, true) {
+                        crate::ui::install(ui.ctx());
+                        return;
+                    }
+                    let mut close = false;
+                    if let Some(text) = super::dialog(ui, note, &mut close) {
+                        *sent = Some(text);
+                    }
+                },
+                (false, String::new(), None),
+            );
+        harness.run_steps(3);
+        harness
+            .get_by(|node| node.placeholder() == Some(t!("pokes.note_hint")))
+            .type_text("hi there");
+        harness.key_press(Key::Enter);
+        harness.run_steps(2);
+        assert_eq!(harness.state().2.as_deref(), Some("hi there"));
     }
 }

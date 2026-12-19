@@ -145,9 +145,15 @@ fn identity(
         View::Direct(Some(peer)) => home.dm_server(&peer).and_then(|i| home.servers.get(i)),
         _ => None,
     };
-    // The name is per server; without an open one, use any server's.
-    let server = open.or_else(|| home.servers.iter().find(|s| s.member(me).is_some()));
-    let name = server.map_or_else(|| t!("common.you").to_owned(), |s| s.member_name(me));
+    // The name is per server; without an open one, use my name from onboarding,
+    // which is there before the first server, then any server's.
+    let global = home.voice.audio.snapshot().display_name.clone();
+    let name = match open {
+        Some(s) => s.member_name(me),
+        None if !global.is_empty() => global,
+        None => (home.servers.iter().find(|s| s.member(me).is_some()))
+            .map_or_else(|| t!("common.you").to_owned(), |s| s.member_name(me)),
+    };
     // The picture is the same everywhere; show it from any server that has it.
     let none = Directory::default();
     let dir = (home.servers.iter())

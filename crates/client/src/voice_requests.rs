@@ -84,6 +84,10 @@ pub struct Requests {
     pub with: Option<(Url, Id, bool, Option<f64>)>,
     /// When a call last rang, in the window's clock: it rings again every few seconds.
     pub rang: f64,
+    /// The incoming call whose ringing was muted in the call window: it still shows.
+    pub hushed: Option<Id>,
+    /// Whether something rang in the last frame, so the ringtone stops once nothing does.
+    pub ringing: bool,
 }
 
 impl Requests {
@@ -113,8 +117,19 @@ impl Requests {
         recent.push_back(now);
         request.until = at.saturating_add(SHOWN);
         self.incoming.retain(|old| old.person != person);
-        self.incoming.push(request);
+        // A call goes ahead of invitations into a channel, so it shows and rings at once.
+        let at = match request.call {
+            true => (self.incoming.iter().position(|old| !old.call)).unwrap_or(self.incoming.len()),
+            false => self.incoming.len(),
+        };
+        self.incoming.insert(at, request);
         true
+    }
+
+    /// A DM call that rings here and wasn't answered yet: an accepted one waits only for
+    /// its destination check, and must not keep ringing meanwhile.
+    pub fn call_ringing(&self) -> bool {
+        (self.incoming.iter()).any(|request| request.call && request.check == JoinCheck::Idle)
     }
 
     pub fn muted(&self, person: &Id, now: i64) -> bool {
@@ -257,6 +272,22 @@ mod tests {
         );
         assert!(!requests.take(request(7, ANN), 299 + MUTE, 299 + MUTE));
         assert!(requests.take(request(8, ANN), 300 + MUTE, 300 + MUTE));
+    }
+
+    #[test]
+    fn a_call_goes_ahead_of_channel_invitations_and_rings_until_accepted() {
+        let mut requests = Requests::default();
+        assert!(requests.take(request(1, ANN), 100, 100));
+        assert!(!requests.call_ringing());
+        let call = Incoming {
+            call: true,
+            ..request(2, BEN)
+        };
+        assert!(requests.take(call, 100, 100));
+        assert_eq!(requests.incoming[0].person, BEN);
+        assert!(requests.call_ringing());
+        requests.incoming[0].check = JoinCheck::Join;
+        assert!(!requests.call_ringing());
     }
 
     #[test]
