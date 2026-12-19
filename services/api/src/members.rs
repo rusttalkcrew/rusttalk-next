@@ -250,10 +250,10 @@ pub async fn preview(
         .bind(at + 60)
         .execute(&mut *tx)
         .await?;
-    let result: Option<(Vec<u8>, Option<Vec<u8>>)> = query_as(&format!(
+    let result: Option<(Vec<u8>, Option<Vec<u8>>)> = query_as(sqlx::AssertSqlSafe(format!(
         "SELECT space_key_ct, name_ct FROM invites WHERE code_hash = ? AND expires_at > ?
            AND space_key_ct IS NOT NULL AND {CREATOR_CAN_INVITE}"
-    ))
+    )))
     .bind(hash(&code).as_slice())
     .bind(at)
     .fetch_optional(&mut *tx)
@@ -286,11 +286,11 @@ pub async fn invites(
     let auth = roles::authority(&mut tx, &actor.person).await?;
     auth.require(Permission::Invite)?;
     let everyone = auth.require(Permission::ManageServer).is_ok();
-    let rows: Vec<(String, Option<Vec<u8>>, i64, i64)> = query_as(&format!(
+    let rows: Vec<(String, Option<Vec<u8>>, i64, i64)> = query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, created_by, remaining_uses, expires_at FROM invites
          WHERE is_owner = FALSE AND expires_at > ? AND (? OR created_by = ?)
          AND {CREATOR_CAN_INVITE} ORDER BY expires_at, id"
-    ))
+    )))
     .bind(actor.at)
     .bind(everyone)
     .bind(actor.person.as_slice())
@@ -598,11 +598,11 @@ async fn remove_recent(
     }
     // Their files from then, as a moderator's message delete removes them; the sweep unlinks
     // expired files. One the newest version of a page still shows stays.
-    let files = query(&format!(
+    let files = query(sqlx::AssertSqlSafe(format!(
         "UPDATE files SET expires_at = 0 WHERE uploader = ? AND created_at >= ? AND expires_at > 0
              AND id NOT IN ({})",
         crate::page_files::KEPT
-    ))
+    )))
     .bind(person)
     .bind(since)
     .execute(&mut *db)
@@ -757,7 +757,7 @@ pub async fn audit_log(
     roles::authority(&mut tx, &actor.person)
         .await?
         .require(Permission::ViewAuditLog)?;
-    let rows = query_as::<_, AuditRow>(&format!(
+    let rows = query_as::<_, AuditRow>(sqlx::AssertSqlSafe(format!(
         "SELECT id, actor_person_id, action, target_person_id, target_id, details, at
                                        FROM audit_log WHERE id > ? AND id < ? AND (? IS NULL OR action = ?
                                            -- The Reports filter covers DM reports too.
@@ -772,7 +772,7 @@ pub async fn audit_log(
                                            SELECT 1 FROM server_settings
                                            WHERE id = 1 AND owner_person_id = ?
                                        )) ORDER BY id {order} LIMIT ?"
-    ))
+    )))
     .bind(after)
     .bind(before.unwrap_or(i64::MAX))
     .bind(&action)

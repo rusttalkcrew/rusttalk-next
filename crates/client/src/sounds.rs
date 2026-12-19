@@ -44,10 +44,16 @@ pub enum Cue {
     Message,
     /// Someone pokes this person, also outside a call.
     Poked,
+    /// What the caller hears while their DM call rings the other person.
+    Ringback,
+    /// The other person ended a DM call.
+    CallEnded,
+    /// A DM call was declined or not answered.
+    CallDeclined,
 }
 
 impl Cue {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::YouJoined,
         Self::YouLeft,
         Self::ChannelChanged,
@@ -72,7 +78,38 @@ impl Cue {
         Self::Ring,
         Self::Message,
         Self::Poked,
+        Self::Ringback,
+        Self::CallEnded,
+        Self::CallDeclined,
     ];
+
+    /// Still plays while deafened in a call: it is about the call itself, not about
+    /// the people in it.
+    pub fn heard_deafened(self) -> bool {
+        matches!(
+            self,
+            Self::Deafened
+                | Self::Undeafened
+                | Self::Dropped
+                | Self::Reconnecting
+                | Self::Reconnected
+                | Self::CallEnded
+                | Self::CallDeclined
+        )
+    }
+
+    /// Set off by what others in the call do, so many can come at once.
+    pub fn by_others(self) -> bool {
+        matches!(
+            self,
+            Self::PeerJoined
+                | Self::PeerLeft
+                | Self::FriendJoined
+                | Self::PeerStreamStarted
+                | Self::ViewerStarted
+                | Self::ViewerStopped
+        )
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -100,6 +137,9 @@ impl Cue {
             Self::Ring => t!("sounds.ring"),
             Self::Message => t!("sounds.message"),
             Self::Poked => t!("sounds.poked"),
+            Self::Ringback => t!("sounds.ringback"),
+            Self::CallEnded => t!("sounds.call_ended"),
+            Self::CallDeclined => t!("sounds.call_declined"),
         }
     }
 
@@ -135,25 +175,160 @@ impl Cue {
             // A single note, so it is not mistaken for any two- or three-note chime.
             Self::Muted => &[369.99],
             Self::Unmuted => &[554.37],
-            // Two short trills like a small phone, with a rest (0 Hz) between.
-            Self::Ring => &[
-                783.99, 987.77, 783.99, 987.77, 0.0, 783.99, 987.77, 783.99, 987.77,
-            ],
+            // A tune of its own, see `Ringtone`.
+            Self::Ring => &[],
             // Higher than the call chimes, so a message is not mistaken for one.
             Self::Message => &[1046.5, 1318.51],
             // High, down and back up, like a tap on the shoulder.
             Self::Poked => &[1318.51, 1046.5, 1318.51],
+            // One low, long tone with a rest, like a phone ringing on the other end:
+            // calmer than the ring, so the caller never mistakes it for an incoming call.
+            Self::Ringback => &[440.0, 440.0, 440.0, 0.0, 0.0],
+            // Falling like the leave chime, from higher up: the other side ended it.
+            Self::CallEnded => &[783.99, 587.33, 392.0],
+            // Three short beeps, like a busy line.
+            Self::CallDeclined => &[480.0, 0.0, 480.0, 0.0, 480.0],
         };
         let volume = volume.clamp(0.0, 1.0);
-        notes.iter().flat_map(move |&hz| {
-            (0..rate / 12).map(move |i| {
-                let secs = i as f32 / rate as f32;
-                let gain = (secs / 0.008).min(1.0) * (1.0 - secs / 0.075).max(0.0).powi(2);
-                let phase = std::f32::consts::TAU * hz * secs;
-                ((phase.sin() + 0.15 * (2.0 * phase).sin()) * gain * volume * 6000.0) as i16
-            })
-        })
+        let ring = if self == Self::Ring {
+            Ringtone::default().samples(rate, volume)
+        } else {
+            Vec::new()
+        };
+        ring.into_iter().chain(chimes(notes, rate, volume))
     }
+}
+
+/// Sine notes of 1/12 s with a soft attack and decay; 0 Hz is a rest.
+fn chimes(notes: &'static [f32], rate: u32, volume: f32) -> impl Iterator<Item = i16> {
+    notes.iter().flat_map(move |&hz| {
+        (0..rate / 12).map(move |i| {
+            let secs = i as f32 / rate as f32;
+            let gain = (secs / 0.008).min(1.0) * (1.0 - secs / 0.075).max(0.0).powi(2);
+            let phase = std::f32::consts::TAU * hz * secs;
+            ((phase.sin() + 0.15 * (2.0 * phase).sin()) * gain * volume * 6000.0) as i16
+        })
+    })
+}
+
+/// What rings for a call or a voice request, picked in the sound settings. A new one
+/// is a variant here, its label and its samples.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ringtone {
+    Classic,
+    /// Also for a ringtone this version doesn't know, from a newer app's settings;
+    /// serde wants this one last, so new ringtones go above it.
+    #[default]
+    #[serde(other)]
+    EveningWave,
+}
+
+impl Ringtone {
+    pub const ALL: [Self; 2] = [Self::EveningWave, Self::Classic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EveningWave => t!("sounds.ringtone_evening_wave"),
+            Self::Classic => t!("sounds.ringtone_classic"),
+        }
+    }
+
+    pub fn samples(self, rate: u32, volume: f32) -> Vec<i16> {
+        match self {
+            Self::EveningWave => evening_wave(rate, volume),
+            // Two short trills like a small phone, with a rest between.
+            Self::Classic => chimes(
+                &[
+                    783.99, 987.77, 783.99, 987.77, 0.0, 783.99, 987.77, 783.99, 987.77,
+                ],
+                rate,
+                volume,
+            )
+            .collect(),
+        }
+    }
+
+    /// Seconds from one ring to the next while a call rings: a long tune needs longer.
+    pub fn every(self) -> f64 {
+        match self {
+            Self::EveningWave => 8.0,
+            Self::Classic => 4.0,
+        }
+    }
+}
+
+/// The evening wave ringtone: an electric piano playing A minor, F, C and G as broken
+/// chords, each note a (beat, MIDI note, loudness).
+const EVENING_WAVE: &[(f32, u8, f32)] = &[
+    (0.0, 45, 0.6),
+    (0.0, 69, 0.8),
+    (0.5, 72, 0.7),
+    (1.0, 76, 0.8),
+    (1.5, 72, 0.6),
+    (2.0, 41, 0.6),
+    (2.0, 69, 0.8),
+    (2.5, 72, 0.7),
+    (3.0, 77, 0.9),
+    (3.5, 76, 0.7),
+    (4.0, 48, 0.6),
+    (4.0, 67, 0.8),
+    (4.5, 72, 0.7),
+    (5.0, 76, 0.9),
+    (6.0, 43, 0.6),
+    (6.0, 71, 0.8),
+    (6.0, 74, 0.8),
+    (6.0, 79, 0.8),
+];
+
+/// `EVENING_WAVE` at 84 beats a minute, each note ringing out for 3 s over a soft echo:
+/// about 7 s.
+fn evening_wave(rate: u32, volume: f32) -> Vec<i16> {
+    use std::f32::consts::TAU;
+    const BEAT: f32 = 60.0 / 84.0;
+    const NOTE: f32 = 3.0;
+    // The piano's partials: (frequency ratio, level, decay in seconds).
+    const PARTIALS: [(f32, f32, f32); 3] = [(1.0, 1.0, 1.6), (2.0, 0.35, 0.8), (3.0, 0.12, 0.4)];
+    let rate = rate as f32;
+    let last = EVENING_WAVE
+        .iter()
+        .map(|(beat, ..)| *beat)
+        .fold(0.0, f32::max);
+    let mut out = vec![0.0f32; ((last * BEAT + NOTE) * rate) as usize];
+    for &(beat, note, loudness) in EVENING_WAVE {
+        let hz = 440.0 * 2f32.powf((f32::from(note) - 69.0) / 12.0);
+        let start = (beat * BEAT * rate) as usize;
+        let length = (NOTE * rate) as usize;
+        for (i, sample) in out[start..].iter_mut().take(length).enumerate() {
+            let secs = i as f32 / rate;
+            // A quick attack, a slow tremolo and a short fade at the end, so nothing clicks.
+            let envelope = (secs / 0.006).min(1.0)
+                * (1.0 - 0.075 * (1.0 - (TAU * 4.5 * secs).cos()))
+                * ((NOTE - secs) / 0.3).min(1.0);
+            let tone: f32 = (PARTIALS.iter())
+                .map(|&(ratio, level, decay)| {
+                    level * (-secs / decay).exp() * (TAU * hz * ratio * secs).sin()
+                })
+                .sum();
+            *sample += tone * envelope * loudness;
+        }
+    }
+    let delay = (0.36 * rate) as usize;
+    for i in delay..out.len() {
+        out[i] += out[i - delay] * 0.22;
+    }
+    // The echo carries on past the notes' own fade: fade the whole end out too.
+    let fade = (0.4 * rate) as usize;
+    let end = out.len() - fade;
+    for (i, sample) in out[end..].iter_mut().enumerate() {
+        *sample *= 1.0 - i as f32 / fade as f32;
+    }
+    let peak = out
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    // A little louder than the chimes, so it is heard across the room.
+    let gain = 9000.0 * volume / peak.max(f32::EPSILON);
+    out.iter().map(|sample| (sample * gain) as i16).collect()
 }
 
 /// The bundled lines of one pack folder in `assets/voice/`, one Ogg file per cue,
@@ -167,7 +342,7 @@ macro_rules! lines {
     };
 }
 
-/// A pack with a line for every cue.
+/// A pack with a line for every cue but the ring: a ringtone says that better than words.
 macro_rules! every_line {
     ($pack:literal) => {
         lines!($pack:
@@ -192,7 +367,6 @@ macro_rules! every_line {
             Undeafened => "undeafened",
             Muted => "muted",
             Unmuted => "unmuted",
-            Ring => "ring",
             Message => "message",
             Poked => "poked",
         )
@@ -281,6 +455,7 @@ pub struct Preferences {
     #[serde(deserialize_with = "known_cues")]
     pub disabled: Vec<Cue>,
     pub voice: VoicePack,
+    pub ringtone: Ringtone,
 }
 
 impl Default for Preferences {
@@ -290,6 +465,7 @@ impl Default for Preferences {
             volume: 0.5,
             disabled: Vec::new(),
             voice: VoicePack::Off,
+            ringtone: Ringtone::default(),
         }
     }
 }
@@ -318,6 +494,11 @@ impl Preferences {
         let volume = self.volume.clamp(0.0, 1.0);
         Some(match self.voice.line(cue) {
             Some(line) => Box::new(line.iter().map(move |&s| (f32::from(s) * volume) as i16)),
+            None if cue == Cue::Ring => Box::new(
+                self.ringtone
+                    .samples(crate::audio::RATE, volume)
+                    .into_iter(),
+            ),
             None => Box::new(cue.samples(crate::audio::RATE, volume)),
         })
     }
@@ -372,9 +553,15 @@ impl Snapshot {
                 .difference(&previous.streams)
                 .map(|_| Cue::PeerStreamStarted),
         );
+        // Viewers of a replaced share come back on its new track: not a new viewer.
+        let followed = |person: &Id| {
+            (previous.viewers.iter())
+                .any(|(id, sid)| id == person && !self.viewers.contains(&(*id, sid.clone())))
+        };
         cues.extend(
             self.viewers
                 .difference(&previous.viewers)
+                .filter(|(person, sid)| continuing(sid) || !followed(person))
                 .map(|_| Cue::ViewerStarted),
         );
         cues.extend(
@@ -398,8 +585,9 @@ pub struct Detector {
     switched: bool,
     /// The new call only lets this person listen.
     listen_only: bool,
-    /// The next `end` comes from the server or the connection, not this person.
-    dropped: bool,
+    /// What the next `end` plays in place of the leave sound, when not this person
+    /// ended the call: the server, the connection or the other side of a DM call.
+    ending: Option<Cue>,
 }
 
 impl Detector {
@@ -434,6 +622,11 @@ impl Detector {
         Some(Cue::StreamStopped)
     }
 
+    /// Whether the call was joined, as its first roster said.
+    pub fn joined(&self) -> bool {
+        self.previous.is_some()
+    }
+
     pub fn reconnecting(&mut self) {
         self.resuming = self.previous.is_some();
     }
@@ -450,7 +643,12 @@ impl Detector {
 
     /// The server or the connection is ending the call.
     pub fn dropped(&mut self) {
-        self.dropped = true;
+        self.ending(Cue::Dropped);
+    }
+
+    /// The call is ending for a reason this person didn't choose; `cue` says which.
+    pub fn ending(&mut self, cue: Cue) {
+        self.ending = Some(cue);
     }
 
     /// A moderator moved this person after the server already ended the old call:
@@ -459,15 +657,24 @@ impl Detector {
         self.switched = true;
     }
 
+    /// A switch or move stopped before its join started (a notice, a question, a
+    /// refusal): the next join is a join of its own, not a channel change.
+    pub fn cancel_switch(&mut self) {
+        self.switched = false;
+    }
+
     pub fn end(&mut self) -> Option<Cue> {
         let joined = self.previous.is_some();
-        let (switching, dropped) = (self.switching, self.dropped);
+        let (switching, ending) = (self.switching, self.ending);
         *self = Self::default();
         self.switched = switching;
-        match (joined, switching, dropped) {
-            (false, ..) | (true, true, _) => None,
-            (true, false, true) => Some(Cue::Dropped),
-            (true, false, false) => Some(Cue::YouLeft),
+        match (joined, switching, ending) {
+            (true, true, _) => None,
+            // A join the server refused or that failed: say so, also after a switch
+            // whose old call already ended quietly.
+            (_, _, Some(cue)) => Some(cue),
+            (false, _, None) => None,
+            (true, false, None) => Some(Cue::YouLeft),
         }
     }
 }
@@ -494,6 +701,46 @@ mod tests {
             for other in &sounds[index + 1..] {
                 assert_ne!(sound, other, "{:?}", Cue::ALL[index]);
             }
+        }
+    }
+
+    #[test]
+    fn the_ringtone_is_a_tune_that_fits_between_rings() {
+        let ring: Vec<i16> = Cue::Ring.samples(48_000, 1.0).collect();
+        let secs = ring.len() as f32 / 48_000.0;
+        assert!((6.0..8.0).contains(&secs), "{secs} s");
+        let peak = ring
+            .iter()
+            .map(|sample| sample.unsigned_abs())
+            .max()
+            .unwrap();
+        assert!((8_000..=9_000).contains(&peak), "{peak}");
+        // It fades out instead of stopping with a click.
+        assert!(
+            ring[ring.len() - 10..]
+                .iter()
+                .all(|sample| sample.abs() < 50)
+        );
+        assert!(Cue::Ring.samples(48_000, 0.0).all(|sample| sample == 0));
+    }
+
+    #[test]
+    fn the_picked_ringtone_rings_and_an_unknown_one_falls_back() {
+        let mut prefs = Preferences::default();
+        assert_eq!(prefs.ringtone, Ringtone::EveningWave);
+        let rings = |prefs: &Preferences| prefs.sound(Cue::Ring).unwrap().collect::<Vec<_>>();
+        let evening = rings(&prefs);
+        prefs.ringtone = Ringtone::Classic;
+        let classic = rings(&prefs);
+        assert_ne!(evening, classic);
+        assert!(classic.len() < evening.len() / 4);
+        assert!(Ringtone::Classic.every() < Ringtone::EveningWave.every());
+        let newer: Preferences =
+            serde_json::from_str(r#"{"ringtone": "from_the_future"}"#).unwrap();
+        assert_eq!(newer.ringtone, Ringtone::EveningWave);
+        for tone in Ringtone::ALL {
+            let secs = tone.samples(48_000, 1.0).len() as f64 / 48_000.0;
+            assert!(secs < tone.every(), "{tone:?} rings for {secs} s");
         }
     }
 
@@ -623,6 +870,75 @@ mod tests {
             [Cue::ChannelChanged]
         );
         assert_eq!(detector.end(), Some(Cue::YouLeft));
+    }
+
+    #[test]
+    fn a_failed_join_and_a_dm_call_ended_by_the_other_side_say_so() {
+        let mut detector = Detector::default();
+        // Not let in: no leave sound, but not silence either.
+        detector.dropped();
+        assert_eq!(detector.end(), Some(Cue::Dropped));
+        // A switch whose new channel refuses the join.
+        detector.update(Snapshot::default(), no_friends);
+        detector.switching();
+        assert_eq!(detector.end(), None);
+        detector.dropped();
+        assert_eq!(detector.end(), Some(Cue::Dropped));
+        assert_eq!(
+            detector.update(Snapshot::default(), no_friends),
+            [Cue::YouJoined]
+        );
+        detector.ending(Cue::CallEnded);
+        assert_eq!(detector.end(), Some(Cue::CallEnded));
+        // Leaving by yourself after that is a leave again.
+        detector.update(Snapshot::default(), no_friends);
+        assert_eq!(detector.end(), Some(Cue::YouLeft));
+    }
+
+    #[test]
+    fn a_move_that_never_joins_leaves_no_channel_change_behind() {
+        let mut detector = Detector::default();
+        detector.moved();
+        detector.cancel_switch();
+        assert_eq!(
+            detector.update(Snapshot::default(), no_friends),
+            [Cue::YouJoined]
+        );
+    }
+
+    #[test]
+    fn viewers_following_a_replaced_share_play_nothing() {
+        let (old, new) = (track("old"), track("new"));
+        let before = Snapshot {
+            screen: Some(old.clone()),
+            viewers: HashSet::from([([1; 32], old.clone()), ([2; 32], old)]),
+            ..Snapshot::default()
+        };
+        let after = Snapshot {
+            screen: Some(new.clone()),
+            viewers: HashSet::from([([1; 32], new.clone()), ([2; 32], new.clone())]),
+            ..Snapshot::default()
+        };
+        assert!(after.changes(Some(&before), no_friends).is_empty());
+        // Someone new watching the new share still plays.
+        let more = Snapshot {
+            screen: Some(new.clone()),
+            viewers: HashSet::from([
+                ([1; 32], new.clone()),
+                ([2; 32], new.clone()),
+                ([3; 32], new),
+            ]),
+            ..Snapshot::default()
+        };
+        assert_eq!(more.changes(Some(&after), no_friends), [Cue::ViewerStarted]);
+    }
+
+    #[test]
+    fn deafened_and_crowd_rules_keep_call_news_audible() {
+        assert!(Cue::Dropped.heard_deafened() && Cue::CallEnded.heard_deafened());
+        assert!(!Cue::PeerJoined.heard_deafened() && !Cue::Ring.heard_deafened());
+        assert!(Cue::PeerLeft.by_others() && !Cue::Ring.by_others());
+        assert!(!Cue::Ringback.by_others() && !Cue::YouJoined.by_others());
     }
 
     #[test]
