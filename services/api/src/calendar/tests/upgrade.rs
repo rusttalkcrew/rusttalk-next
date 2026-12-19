@@ -17,9 +17,9 @@ async fn before_events() -> anyhow::Result<(tempfile::TempDir, SqliteConnection)
         .filename(dir.path().join("rusttalk.sqlite3"))
         .create_if_missing(true);
     let mut old = sqlx::SqliteConnection::connect_with(&options).await?;
-    old.ensure_migrations_table().await?;
+    old.ensure_migrations_table("_sqlx_migrations").await?;
     for migration in sqlx::migrate!().iter().take_while(|m| m.version < 34) {
-        old.apply(migration).await?;
+        old.apply("_sqlx_migrations", migration).await?;
     }
     query(
         "INSERT INTO roles (id, kind, rank, permissions) VALUES
@@ -201,16 +201,21 @@ async fn upgrade_preserves_only_existing_role_operations() -> anyhow::Result<()>
 async fn preview_upgrade_recognizes_only_the_original_checksum_and_recorded_grants()
 -> anyhow::Result<()> {
     let (dir, mut old) = before_events().await?;
-    old.apply(sqlx::migrate!().iter().find(|m| m.version == 34).unwrap())
-        .await?;
+    old.apply(
+        "_sqlx_migrations",
+        sqlx::migrate!().iter().find(|m| m.version == 34).unwrap(),
+    )
+    .await?;
     let preview = Migration::new(
         35,
         "calendar delegation".into(),
         MigrationType::Simple,
-        include_str!("../../../preview/0035_calendar_delegation.sql").into(),
+        sqlx::SqlStr::from_static(include_str!(
+            "../../../preview/0035_calendar_delegation.sql"
+        )),
         false,
     );
-    old.apply(&preview).await?;
+    old.apply("_sqlx_migrations", &preview).await?;
     // A different 0035 belongs to another migration history. Leave it intact.
     query("UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = 35")
         .execute(&mut old)
@@ -259,7 +264,7 @@ async fn upgrade_from_either_feature_branch_preserves_calendar_data() -> anyhow:
             .iter()
             .filter(|m| m.version == 34 || m.version == existing)
         {
-            old.apply(migration).await?;
+            old.apply("_sqlx_migrations", migration).await?;
         }
         query("INSERT INTO channel_ids VALUES ('event')")
             .execute(&mut old)

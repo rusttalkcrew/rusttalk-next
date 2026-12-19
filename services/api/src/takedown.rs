@@ -551,9 +551,10 @@ mod tests {
             .await?;
         assert_eq!(left, [id(2)]);
         for table in ["files", "shared_files", "page_files"] {
-            let count: i64 = query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-                .fetch_one(&app.db)
-                .await?;
+            let count: i64 =
+                query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                    .fetch_one(&app.db)
+                    .await?;
             assert_eq!(count, 0, "{table}");
         }
         let counts: Vec<i64> = query_scalar("SELECT message_count FROM channels ORDER BY id")
