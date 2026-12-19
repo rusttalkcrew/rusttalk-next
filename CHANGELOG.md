@@ -20,6 +20,7 @@ Unreleased under the new version and date.
 - Keys to your channels and DMs are now locked with post-quantum encryption for every device that supports it, on servers that support it.
 - Call sounds fit what happens: new sounds when a DM call rings out, is declined or is ended by the other person, a sound when a join fails or you're kicked, no more double or stuck sounds, incoming calls still ring after you left a call deafened, voice announcements play the ringtone instead of saying "Voice request", and asking someone into your voice channel plays the calling sound, not the ringtone.
 - Closing RustTalk while it asks how to connect no longer makes it connect directly next time: it asks again until you choose.
+- A poke from someone who isn't your friend now waits quietly in their message request, and shows on the Pokes page once you accept it. Poking someone first no longer puts your chat with them under Message requests.
 
 ## v0.17.0 - 2026-12-15
 
