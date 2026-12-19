@@ -116,6 +116,8 @@ struct Embeds<'a> {
 const TOOLBAR_BUTTON: Vec2 = Vec2::new(30.0, 26.0);
 
 pub(crate) mod banner_editor;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod call_window;
 mod custom_status;
 mod dm_call;
 pub(crate) mod embed;
@@ -1605,6 +1607,28 @@ impl Home {
             .position(|server| &server.address == address)
     }
 
+    /// The main screen's free area in points, where the call window opens.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) fn main_screen(ctx: &egui::Context, screen: Option<egui::Rect>) {
+        call_window::set_screen(ctx, screen);
+    }
+
+    /// For a minimized window, which gets no `ui` pass: take in what arrived, so a call
+    /// still rings, and ask for one pass when the call window has to open.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) fn minimized(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|input| input.time);
+        while let Ok(update) = self.net.updates.try_recv() {
+            self.apply(ctx, update, now);
+        }
+        if call_window::waiting(ctx, self) {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::RequestPaintWhileHidden,
+            );
+        }
+    }
+
     /// A moderator muting or unmuting this person during a connected call.
     fn server_mute_sound(&mut self) {
         let connected = (self.voice.call.as_ref())
@@ -1770,6 +1794,14 @@ impl Home {
                 {
                     self.kick = None;
                 }
+                // Kicked, banned, this device revoked or the server changed: the server
+                // ended the call, which sounds like a drop, not like leaving.
+                if matches!(status, Status::Stopped(_))
+                    && (self.voice.call.as_ref()).is_some_and(|c| c.server == address)
+                {
+                    self.voice.sounds.dropped();
+                    call::leave(self);
+                }
                 let joining = matches!(&self.join, Join::Joining(url) if *url == address);
                 match (&status, joining) {
                     (Status::Online, true) => {
@@ -1789,15 +1821,6 @@ impl Home {
                         return;
                     }
                     _ => {}
-                }
-                if matches!(status, Status::Stopped(_))
-                    && self
-                        .voice
-                        .call
-                        .as_ref()
-                        .is_some_and(|c| c.server == address)
-                {
-                    call::leave(self);
                 }
                 let server = &mut self.servers[index];
                 if status == Status::Online {
@@ -2199,15 +2222,17 @@ impl Home {
                         let was_reconnecting = call.state == crate::server::CallState::Reconnecting;
                         call.state = state;
                         if state == crate::server::CallState::Reconnecting {
-                            if !was_reconnecting {
-                                self.voice.audio.play_cue(Cue::Reconnecting);
-                            }
+                            // `call::frame` announces it once it lasts.
+                            self.voice.reconnecting.get_or_insert((now, false));
                             self.voice.sounds.reconnecting();
                             if let Some(watching) = &mut self.voice.watching {
                                 watching.grace_until = None;
                             }
                         } else if was_reconnecting && state == crate::server::CallState::Connected {
-                            self.voice.audio.play_cue(Cue::Reconnected);
+                            // Back: said only after the reconnect was.
+                            if let Some((_, true)) = self.voice.reconnecting.take() {
+                                self.voice.audio.play_cue(Cue::Reconnected);
+                            }
                         }
                         if was_reconnecting
                             && state == crate::server::CallState::Connected
@@ -2241,9 +2266,16 @@ impl Home {
                     && call.server == address
                     && call.channel == channel
                 {
-                    call.can_talk = can_talk;
+                    let changed = std::mem::replace(&mut call.can_talk, can_talk) != can_talk;
                     if !can_talk {
                         self.voice.sounds.listen_only();
+                    }
+                    // Mid-call it sounds like a moderator's mute: someone else decided it.
+                    if changed && self.voice.sounds.joined() {
+                        self.voice.audio.play_cue(match can_talk {
+                            true => Cue::ServerUnmuted,
+                            false => Cue::ServerMuted,
+                        });
                     }
                 }
             }
@@ -2341,7 +2373,9 @@ impl Home {
                     let friends = &self.friends;
                     let friend = |id: &Id| friends.relation(id) == Relation::Friend;
                     for cue in self.voice.sounds.update(snapshot, friend) {
-                        self.voice.audio.play_cue(cue);
+                        if self.dm_cue(cue) {
+                            self.voice.audio.play_cue(cue);
+                        }
                     }
                 }
                 if let Some(index) = self.index(&address) {
@@ -2855,6 +2889,9 @@ pub fn show(
         call::screen_dialog(ui.ctx(), home);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         call::phone::windows(ui.ctx(), home);
+        // A call still rings in its own window.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        call_window::show(ui.ctx(), home);
         call::terminal::dialog(ui.ctx(), home);
         call::frame(ui.ctx(), home);
         // Settings only show outside full screen, like "Voice settings" in the mic menu.
@@ -4800,7 +4837,13 @@ fn join(ui: &mut Ui, home: &mut Home) {
                     )
                     .labelled_by(label.id);
                 error_text(ui, error.as_deref());
-                if ui::primary_large(ui, t!("home.continue")).clicked() || submitted(ui, &field) {
+                // Nothing typed yet is no mistake to point out.
+                let typed = !home.invite.trim().is_empty();
+                let go = ui
+                    .add_enabled_ui(typed, |ui| ui::primary_large(ui, t!("home.continue")))
+                    .inner
+                    .clicked();
+                if typed && (go || submitted(ui, &field)) {
                     let text = home.invite.trim();
                     // Already joined here: no membership check, which would replace the live session.
                     if let Ok(link) = InviteLink::parse(text) {
@@ -6645,6 +6688,13 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
         ),
         At::Channel(..) => (Relation::None, false),
     };
+    // A stranger's pokes wait in their request (#876); the newest few show on its card.
+    let pokes: Vec<(String, i64)> = match at {
+        At::Dm(peer) if request => (home.pokes.from(&peer).take(3))
+            .map(|poke| (poke.text.clone(), poke.at))
+            .collect(),
+        _ => Vec::new(),
+    };
     let in_server = matches!(home.view, View::Server(_));
     // Without a server for the DM, names come from what the servers remember.
     let me = *home.identity.certificate.person_id();
@@ -6726,7 +6776,7 @@ fn chat_view(ui: &mut Ui, home: &mut Home, at: At, chat: &mut Chat) -> Option<fr
             nsfw::header_badge(ui, nsfw);
         });
     }
-    let act = friends::dm_card(ui, relation, request, &name);
+    let act = friends::dm_card(ui, relation, request, &name, &pokes);
     let (hovered, dropped) = ui.input(|input| {
         let dropped: Vec<_> = (input.raw.dropped_files.iter())
             .map(|file| file.path().to_owned())
@@ -9475,7 +9525,9 @@ fn dialogs(ctx: &egui::Context, home: &mut Home) {
                 Some((id, link)) => {
                     ui.label(t!("home.send_link"));
                     let mut shown = link.as_str();
-                    ui.add(ui::field(&mut shown).desired_width(f32::INFINITY));
+                    // Wrapped, so the whole link shows instead of ending at the edge.
+                    let area = ui::text_area(&mut shown).desired_rows(2);
+                    ui.add(area.desired_width(f32::INFINITY));
                     ui::footer(ui, |ui| {
                         if ui::primary(ui, t!("home.copy_link")).clicked() {
                             ui.ctx().copy_text(link.clone());

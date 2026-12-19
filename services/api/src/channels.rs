@@ -1112,9 +1112,9 @@ mod tests {
             .create_if_missing(true)
             .foreign_keys(true);
         let mut old = sqlx::SqliteConnection::connect_with(&options).await?;
-        old.ensure_migrations_table().await?;
+        old.ensure_migrations_table("_sqlx_migrations").await?;
         for migration in sqlx::migrate!().iter().take_while(|m| m.version < 47) {
-            old.apply(migration).await?;
+            old.apply("_sqlx_migrations", migration).await?;
         }
         // A voice channel with its key scope and a role's permissions, which cascade from it.
         query("INSERT INTO categories (id, position, name_ct) VALUES ('c', 0, x'00')")

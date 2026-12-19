@@ -171,8 +171,9 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 clipboard-win = "5.4"
 # A job object, so a shared shell's processes end with the share; the time of the
-# last input, for "Away" (src/idle.rs); the notification name (src/notify/windows.rs).
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
+# last input, for "Away" (src/idle.rs); the screen without the taskbar, for the
+# call window (src/app.rs); the notification name (src/notify/windows.rs).
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # Drives the window off-screen, to click rows and buttons in tests.

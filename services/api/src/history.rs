@@ -214,10 +214,10 @@ mod tests {
             .bind(position as i64)
             .execute(&app.db)
             .await?;
-            sqlx::raw_sql(&format!(
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO key_scopes (id, kind, channel_id) VALUES ('{channel}', 'channel', '{channel}');
                  INSERT INTO key_epochs (scope_id, epoch, commitment) VALUES ('{channel}', 1, zeroblob(32));"
-            ))
+            )))
             .execute(&app.db)
             .await?;
             for i in 0..count {

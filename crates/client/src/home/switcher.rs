@@ -408,16 +408,16 @@ pub(super) fn options(phone: bool) -> Vec<(Tab, &'static str, &'static str)> {
             t!("settings.compact_messages"),
             t!("settings.compact_messages_help"),
         ),
+        (
+            Tab::Appearance,
+            t!("settings.show_you"),
+            t!("settings.show_you_help"),
+        ),
         (Tab::Appearance, t!("settings.motion"), ""),
         (
             Tab::Appearance,
             t!("settings.animated_emoji"),
             t!("settings.animated_emoji_help"),
-        ),
-        (
-            Tab::Appearance,
-            t!("settings.show_you"),
-            t!("settings.show_you_help"),
         ),
         (Tab::Voice, t!("call.devices"), ""),
         (Tab::Voice, t!("call.microphone"), ""),
@@ -470,6 +470,18 @@ pub(super) fn options(phone: bool) -> Vec<(Tab, &'static str, &'static str)> {
             t!("sounds.voice"),
             t!("sounds.voice_help"),
         ),
+        (
+            Tab::Notifications,
+            t!("sounds.ringtone"),
+            t!("sounds.ringtone_help"),
+        ),
+        (Tab::Notifications, t!("call_window.section"), ""),
+        (Tab::Notifications, t!("call_window.bar"), ""),
+        (
+            Tab::Notifications,
+            t!("call_window.corner"),
+            t!("call_window.corner_help"),
+        ),
         (Tab::Notifications, t!("settings.servers_and_channels"), ""),
         (
             Tab::Updates,
@@ -510,6 +522,9 @@ pub(super) fn options(phone: bool) -> Vec<(Tab, &'static str, &'static str)> {
     let desktop_only = [
         t!("settings.desktop_notifications"),
         t!("settings.unfocused_only"),
+        t!("call_window.section"),
+        t!("call_window.bar"),
+        t!("call_window.corner"),
     ];
     options.retain(|(_, label, _)| !(phone && desktop_only.contains(label)));
     options
