@@ -22,6 +22,7 @@ Unreleased under the new version and date.
 - Closing RustTalk while it asks how to connect no longer makes it connect directly next time: it asks again until you choose.
 - A poke from someone who isn't your friend now waits quietly in their message request, and shows on the Pokes page once you accept it. Poking someone first no longer puts your chat with them under Message requests.
 - Settings → Updates explains in your language how a copy of RustTalk that can't update itself gets new versions, instead of showing an English error.
+- In German, voice is now called "Sprachchat" (and "Stimme" for a person's voice), so it no longer looks like the app language setting "Sprache".
 
 ## v0.17.0 - 2026-12-15
 
