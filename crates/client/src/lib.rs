@@ -226,6 +226,8 @@ fn run(
     #[cfg(target_os = "ios")]
     exclude_from_backup(&config)?;
     start_logging(path)?;
+    #[cfg(windows)]
+    notify::windows::register(&config);
 
     #[cfg(target_os = "linux")]
     if check_update {

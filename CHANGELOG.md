@@ -26,6 +26,7 @@ Unreleased under the new version and date.
 - Before your first server, the bottom bar shows your name instead of "You". Continue waits until you've pasted an invite, a new invite link shows in full, and Enter sends a poke.
 - Small fixes in Settings: "Show (you) after your name" moved to Layout, a broken microphone points to the picker right above it, and German and Japanese labels no longer get cut off.
 - The Kick question puts Cancel on the left and Kick on the right, like every other dialog.
+- Windows notifications now show RustTalk's name and icon instead of "Windows PowerShell", and clicking one opens its chat.
 
 ## v0.17.0 - 2026-12-15
 
