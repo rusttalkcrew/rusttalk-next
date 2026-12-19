@@ -15,6 +15,7 @@ Unreleased under the new version and date.
 - Channel headers are tidier: Chat, Files and Gallery are tabs, and a voice channel's view options are in one View menu.
 - Quiet channels and DMs get a new post-quantum key once everyone in them has an app that supports it.
 - Keys to your channels and DMs are now locked with post-quantum encryption for every device that supports it, on servers that support it.
+- Calls now ring even when the caller's clock runs a little ahead of yours.
 
 ## v0.17.0 - 2026-12-15
 
