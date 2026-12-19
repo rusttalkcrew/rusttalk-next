@@ -174,7 +174,11 @@ impl Home {
             ctx.request_repaint();
             return;
         }
-        if notify::should_notify(prefs, rule, arrival, self.focused, false) {
+        // A computer shows it in the call window, over other apps, with its buttons; a
+        // system notification would only cover that window and repeat it. Phones have
+        // no call window: the notification is how a ring is seen there.
+        let call_window = !ctx.embed_viewports();
+        if !call_window && notify::should_notify(prefs, rule, arrival, self.focused, false) {
             self.notify.show_silent(ctx, &title, &body, target);
         }
         self.voice.audio.ring();
