@@ -252,12 +252,13 @@ impl Home {
         self.publish_friends();
     }
 
-    /// Writing to someone lets their DMs in, like accepting their request; also for
+    /// Writing to or poking someone lets their DMs in, like accepting their request,
+    /// so a chat this person started never waits as a request (#876); also for
     /// conversations from before message requests existed.
     pub(super) fn wrote_to(&mut self, peer: Id, msg: &Msg) {
         let me = *self.identity.certificate.person_id();
         if msg.person != me
-            || !matches!(msg.body, Body::Text(_) | Body::Poll(..))
+            || !matches!(msg.body, Body::Text(_) | Body::Poll(..) | Body::Poke(_))
             || !matches!(
                 self.friends.relation(&peer),
                 Relation::None | Relation::Incoming
@@ -614,9 +615,16 @@ pub enum Card {
     Request(bool),
 }
 
-/// The card above a DM with someone who asked to be friends, or a message request.
-/// Returns what the person picked.
-pub fn dm_card(ui: &mut Ui, relation: Relation, request: bool, name: &str) -> Option<Card> {
+/// The card above a DM with someone who asked to be friends, or a message request,
+/// with their pokes waiting in it (note and time, newest first; the chat doesn't
+/// draw pokes). Returns what the person picked.
+pub fn dm_card(
+    ui: &mut Ui,
+    relation: Relation,
+    request: bool,
+    name: &str,
+    pokes: &[(String, i64)],
+) -> Option<Card> {
     let (text, buttons) = match relation {
         Relation::Incoming => (
             t!("friends.card_request", name = name),
@@ -640,6 +648,15 @@ pub fn dm_card(ui: &mut Ui, relation: Relation, request: bool, name: &str) -> Op
     ui.add_space(ui::SPACE_S);
     ui::card(ui, |ui| {
         ui.add(Label::new(text).wrap());
+        for (note, at) in pokes {
+            ui.add_space(ui::SPACE_S);
+            let title = format!("👉 {}", t!("pokes.poked_you", name = name));
+            ui.add(Label::new(ui::bold(title)).wrap());
+            if !note.trim().is_empty() {
+                ui.add(Label::new(crate::emoji::text(note)).wrap());
+            }
+            ui.add(Label::new(ui::caption(super::time(*at))).wrap());
+        }
         ui.add_space(ui::SPACE_S);
         ui.horizontal_wrapped(|ui| {
             for (index, (label, card)) in buttons.into_iter().enumerate() {

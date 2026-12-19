@@ -1,5 +1,7 @@
 //! Pokes (#112): sending one, the pop-up when one comes, and the Pokes page.
 
+use std::collections::HashSet;
+
 use eframe::egui::{self, Align, Label, Layout, ScrollArea, Ui, Vec2};
 use rusttalk_core::client::MAX_POKE_CHARS;
 
@@ -76,9 +78,18 @@ impl Home {
         self.pokes.add(poke, true, at);
     }
 
+    /// The people whose pokes wait with their message request, unlisted.
+    pub(super) fn waiting_pokes(&self) -> HashSet<Id> {
+        let mut senders = self.pokes.senders();
+        senders.retain(|person| self.dm_sort(person) != Sort::Shown);
+        senders
+    }
+
     /// A poke in the DM with `peer` on server `index`: keep it, and for a live one
     /// from them, pop up and notify as the DM's notification settings allow.
-    /// Blocked people's pokes, and with "friends only" strangers', are dropped.
+    /// A stranger's poke waits quietly with their message request, like their
+    /// messages (#876). Blocked people's pokes, and with "friends only" strangers',
+    /// are dropped.
     pub(super) fn poke_arrived(
         &mut self,
         ctx: &egui::Context,
@@ -98,7 +109,11 @@ impl Home {
         if !incoming && msg.person != me {
             return;
         }
-        if incoming && self.dm_sort(&peer) != Sort::Shown {
+        let sort = match incoming {
+            true => self.dm_sort(&peer),
+            false => Sort::Shown,
+        };
+        if sort == Sort::Hidden {
             return;
         }
         let server = &self.servers[index];
@@ -112,7 +127,7 @@ impl Home {
             read: msg.backfilled,
         };
         let now = notify::unix_now();
-        if !self.pokes.add(poke, live, now) || !live || !incoming {
+        if !self.pokes.add(poke, live, now) || !live || !incoming || sort != Sort::Shown {
             return;
         }
         let prefs = self.notify.prefs();
@@ -216,10 +231,11 @@ pub fn view(ui: &mut Ui, home: &mut Home) {
     let now = ui.input(|input| input.time);
     pane_title(ui, "pokes-title", t!("pokes.title"), None, None);
     super::toast_line(ui, &mut home.toast);
+    let waiting = home.waiting_pokes();
     if home.focused {
-        home.pokes.mark_read();
+        home.pokes.mark_read(&waiting);
     }
-    if home.pokes.list().next().is_none() {
+    if home.pokes.list(&waiting).next().is_none() {
         empty(ui, t!("pokes.title"), t!("pokes.empty"));
         return;
     }
@@ -228,7 +244,7 @@ pub fn view(ui: &mut Ui, home: &mut Home) {
     let mut picked = None;
     ui.add_space(ui::SPACE_S);
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        for poke in home.pokes.list() {
+        for poke in home.pokes.list(&waiting) {
             let name = home.peer_name(&poke.person);
             let dir = (home.dm_server(&poke.person)).map_or(&none, |i| &home.servers[i].dir);
             let reachable = !home.reachable(&poke.person).is_empty();
@@ -295,7 +311,7 @@ pub fn nav_row(ui: &mut Ui, home: &mut Home) {
     let label = t!("pokes.title");
     let open = home.view == View::Pokes;
     let row = ui::nav_row(ui, "👉", label, open, egui::accesskit::Role::Button, label);
-    let unread = home.pokes.unread();
+    let unread = home.pokes.unread(&home.waiting_pokes());
     if unread > 0 {
         let at = egui::pos2(row.rect.right() - 16.0, row.rect.center().y);
         ui::mention_badge(ui, at, unread as u32, ui::colors(ui).side);

@@ -301,6 +301,43 @@ fn artifact(mut manifest: Manifest, platform: &str) -> Result<Artifact> {
     Ok(artifact)
 }
 
+/// Why this copy of RustTalk can't update itself. Not a failure: the Updates page
+/// says in the person's language how this copy gets new versions instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unsupported {
+    /// Linux: a plain executable, neither the AppImage nor a package.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Linux,
+    /// macOS: not run from inside RustTalk.app.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    NotAnApp,
+    /// macOS: opened from Downloads, so it runs from a read-only copy.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Translocated,
+    /// Phones update through their app store or download page.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+    Phone,
+}
+
+impl Unsupported {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Linux => t!("update.unsupported_linux"),
+            Self::NotAnApp => t!("update.unsupported_macos"),
+            Self::Translocated => t!("update.unsupported_move"),
+            Self::Phone => t!("update.phone_download"),
+        }
+    }
+}
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
 #[derive(Clone)]
 struct Target {
     path: PathBuf,
@@ -329,10 +366,7 @@ impl Target {
                 });
             }
             // Test builds may replace a disposable copy of the plain executable.
-            ensure!(
-                LOCAL_TEST,
-                "install the RustTalk AppImage to use in-app updates"
-            );
+            ensure!(LOCAL_TEST, Unsupported::Linux);
             Ok(Self {
                 inode: file_id(&fs::metadata(&executable)?),
                 path: executable,
@@ -349,17 +383,17 @@ impl Target {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let _ = config;
-            anyhow::bail!("this app is updated through its download page or app store")
+            Err(Unsupported::Phone.into())
         }
         #[cfg(target_os = "macos")]
         {
             let _ = config;
-            let path = bundle_of(&fs::canonicalize(env::current_exe()?)?)
-                .context("install RustTalk.app to use in-app updates")?;
+            let path =
+                bundle_of(&fs::canonicalize(env::current_exe()?)?).ok_or(Unsupported::NotAnApp)?;
             // macOS runs a quarantined app opened from Downloads from a read-only copy.
             ensure!(
                 !path.to_string_lossy().contains("/AppTranslocation/"),
-                "move RustTalk to Applications to use in-app updates"
+                Unsupported::Translocated
             );
             Ok(Self {
                 inode: file_id(&fs::symlink_metadata(&path)?),
@@ -1532,11 +1566,11 @@ impl Updater {
             }
         });
         if let Err(error) = &self.target {
-            if crate::settings::PHONE {
-                ui.weak(t!("update.phone_download"));
-            } else {
-                ui.weak(error.to_string());
-            }
+            // Looked up each frame, so the text follows a language change.
+            match error.downcast_ref::<Unsupported>() {
+                Some(reason) => ui.weak(reason.message()),
+                None => ui.weak(error.to_string()),
+            };
         }
         match &self.state {
             State::Idle => {}
@@ -1776,6 +1810,42 @@ mod tests {
         ready.next_check = None;
         ready.poll(&ctx);
         assert!(ready.next_check.is_none());
+    }
+
+    #[test]
+    fn a_copy_that_cant_update_itself_says_how_it_updates() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        for reason in [
+            Unsupported::Linux,
+            Unsupported::NotAnApp,
+            Unsupported::Translocated,
+            Unsupported::Phone,
+        ] {
+            let error = anyhow::Error::from(reason);
+            assert_eq!(error.to_string(), reason.message());
+            let mut updater = updater(State::Idle);
+            updater.target = Err(error);
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(390.0, 844.0))
+                .build_ui(|ui| {
+                    crate::ui::install(ui.ctx());
+                    updater.settings(ui);
+                });
+            harness.run();
+            assert!(
+                harness.query_by_label(reason.message()).is_some(),
+                "{reason:?}"
+            );
+        }
+        // Real failures still show what went wrong.
+        let mut updater = updater(State::Idle);
+        updater.target = Err(anyhow!("the app file changed"));
+        let mut harness = Harness::builder().build_ui(|ui| {
+            crate::ui::install(ui.ctx());
+            updater.settings(ui);
+        });
+        harness.run();
+        assert!(harness.query_by_label("the app file changed").is_some());
     }
 
     #[test]
