@@ -11,7 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
-- On a computer, calls and "join my voice channel" requests open a small window in a corner of your main screen (bottom right, or the one you pick in Settings → Notifications) that stays on top of other apps, even when RustTalk is minimized, and a mini bar with mute and hang up shows while you're in a call elsewhere.
+- On a computer, calls and "join my voice channel" requests open a small window in a corner of your main screen (bottom right, or the one you pick in Settings → Notifications) that stays on top of other apps, even when RustTalk is minimized, and a mini bar with mute and hang up shows while you're in a call elsewhere. Calls and requests no longer also pop up as a system notification on a computer, which covered that window.
 - The call bar that shows over other apps during a call can be turned off for good, from its × or in Settings → Notifications, and the call window moves from anywhere you grab it and opens where you last left it.
 - Calls and "join my voice channel" requests ring with a new, calmer ringtone, a short electric piano tune. In Settings → Notifications you can pick it or the classic ring, and test it.
 - A new Sound panel beside Members shows every voice and shared sound in the call, with its own volume and a live level, and a dot when someone starts sharing sound.
