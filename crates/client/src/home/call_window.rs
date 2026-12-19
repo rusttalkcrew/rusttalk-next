@@ -321,7 +321,9 @@ fn frame(ctx: &Context, home: &mut Home, memory: &mut Memory) -> Option<Id> {
     let closing = memory.closing;
     let (action, measured, outer, held) = ctx.show_viewport_immediate(id, builder, |ui, _class| {
         // The window has no title bar: it moves from anywhere but its buttons, which
-        // are added later and so take the pointer first.
+        // are added later and so take the pointer first. Its text isn't selectable,
+        // or a drag on a name would select it instead.
+        ui.style_mut().interaction.selectable_labels = false;
         let grab = ui
             .interact(
                 ui.max_rect(),
