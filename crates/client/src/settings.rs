@@ -1056,7 +1056,7 @@ fn notifications_page(ui: &mut Ui, home: &mut Home) {
     desktop_notifications(ui, &mut prefs, PHONE);
     let mut audio = home.voice.audio.settings();
     call_sounds(ui, &mut audio.call_sounds, &home.voice.audio);
-    call_window(ui, &mut audio.call_window_corner, PHONE);
+    call_window(ui, &mut audio, PHONE);
     home.voice.audio.set_settings(audio);
     ui::page_section(ui, t!("settings.servers_and_channels"));
     ui.weak(t!("settings.servers_and_channels_help"));
@@ -1092,19 +1092,28 @@ fn desktop_notifications(ui: &mut Ui, prefs: &mut crate::notify::Prefs, phone: b
     });
 }
 
-/// The corner the call window opens in. Phones have no call window: calls show in the app.
-fn call_window(ui: &mut Ui, corner: &mut crate::audio::Corner, phone: bool) {
+/// The call bar on or off, and where the call window opens: a corner, or where the
+/// person dragged it. Phones have no call window: calls show in the app.
+fn call_window(ui: &mut Ui, settings: &mut crate::audio::Settings, phone: bool) {
     use crate::audio::Corner;
     if phone {
         return;
     }
     ui::page_section(ui, t!("call_window.section"));
+    ui::toggle_row(
+        ui,
+        &mut settings.call_bar,
+        t!("call_window.bar"),
+        t!("call_window.bar_help"),
+    );
+    ui.add_space(ui::SPACE_S);
     ui::caption_label(ui, t!("call_window.corner"));
     ui.add_space(ui::SPACE_XS);
     let help = t!("call_window.corner_help");
+    let before = settings.call_window_corner;
     ui::segmented(
         ui,
-        corner,
+        &mut settings.call_window_corner,
         &[
             (Corner::TopLeft, t!("call_window.top_left"), help),
             (Corner::TopRight, t!("call_window.top_right"), help),
@@ -1112,6 +1121,19 @@ fn call_window(ui: &mut Ui, corner: &mut crate::audio::Corner, phone: bool) {
             (Corner::BottomRight, t!("call_window.bottom_right"), help),
         ],
     );
+    // Picking a corner takes the window back from where it was dragged.
+    if settings.call_window_corner != before {
+        settings.call_window_place = None;
+    }
+    if settings.call_window_place.is_some() {
+        ui.add_space(ui::SPACE_XS);
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(t!("call_window.moved"));
+            if ui::secondary(ui, t!("call_window.back_to_corner")).clicked() {
+                settings.call_window_place = None;
+            }
+        });
+    }
 }
 
 /// The ringtone to pick, and a button that plays it once (or stops it).
@@ -1562,7 +1584,7 @@ mod tests {
         for dark in [true, false] {
             for (size, width) in [("desktop", 700.0), ("phone", 390.0)] {
                 let audio = audio.clone();
-                let mut corner = crate::audio::Corner::default();
+                let mut audio_settings = crate::audio::Settings::default();
                 let mut prefs = crate::sounds::Preferences::default();
                 let mut harness = Harness::builder()
                     .with_size(egui::Vec2::new(width, 600.0))
@@ -1573,7 +1595,7 @@ mod tests {
                             .inner_margin(egui::Margin::same(crate::ui::SPACE_L as i8))
                             .show(ui, |ui| {
                                 ringtone(ui, &mut prefs, &audio);
-                                call_window(ui, &mut corner, false);
+                                call_window(ui, &mut audio_settings, false);
                             });
                     });
                 harness.ctx.set_theme(if dark {
@@ -1588,6 +1610,12 @@ mod tests {
                         .is_some()
                 );
                 assert!(harness.query_by_label(t!("sounds.ringtone_test")).is_some());
+                assert!(
+                    harness
+                        .query_all_by_label_contains(t!("call_window.bar"))
+                        .next()
+                        .is_some()
+                );
                 harness.fit_contents();
                 if let Ok(dir) = std::env::var("RUSTTALK_TEST_SCREENSHOTS") {
                     let theme = if dark { "dark" } else { "light" };

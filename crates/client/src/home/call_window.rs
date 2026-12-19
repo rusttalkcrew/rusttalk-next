@@ -8,8 +8,9 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    Align, Color32, Context, FontId, Frame, Id as UiId, Label, Layout, Margin, Pos2, Rect,
-    Response, RichText, Sense, Stroke, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+    Align, Color32, Context, CursorIcon, FontId, Frame, Id as UiId, Label, Layout, Margin, Pos2,
+    Rect, Response, RichText, Sense, Stroke, Ui, Vec2, ViewportBuilder, ViewportCommand,
+    ViewportId,
 };
 use rusttalk_core::messages::VoiceAnswer;
 
@@ -80,6 +81,8 @@ struct Memory {
     /// Where the window is put, and whether the person dragged it from there.
     place: Option<Pos2>,
     moved: bool,
+    /// The call bar's × was clicked: it asks whether to hide it once or for good.
+    closing: bool,
     /// The content's height in the last frame, which the window takes.
     height: f32,
 }
@@ -92,7 +95,12 @@ enum Action {
     Open,
     /// The person dragged the window: it stays where they leave it.
     Moved,
+    /// The call bar's ×: ask whether to hide it for this call or for good.
+    AskHide,
+    KeepShowing,
     Hide,
+    /// Hide the call bar in every call, until turned on again in Settings.
+    HideForever,
 }
 
 impl Card {
@@ -227,9 +235,12 @@ pub(super) fn waiting(ctx: &Context, home: &Home) -> bool {
     }
     let calling = (home.requests.outgoing.iter())
         .any(|sent| sent.state == State::Waiting && sent.call.is_some());
-    let connected = (home.voice.call.as_ref())
-        .filter(|call| call.state == CallState::Connected)
-        .is_some_and(|call| memory.hidden != Some(Key::Call(call.server.clone(), call.channel)));
+    let connected = home.voice.audio.settings().call_bar
+        && (home.voice.call.as_ref())
+            .filter(|call| call.state == CallState::Connected)
+            .is_some_and(|call| {
+                memory.hidden != Some(Key::Call(call.server.clone(), call.channel))
+            });
     !home.requests.incoming.is_empty() || calling || connected
 }
 
@@ -252,15 +263,25 @@ fn frame(ctx: &Context, home: &mut Home, memory: &mut Memory) -> Option<Id> {
         memory.hidden = None;
     }
 
+    let settings = home.voice.audio.settings();
     let picked = pick(home, time);
-    let open = (picked.as_ref())
-        .is_some_and(|(key, card)| opens(key, card, memory.hidden.as_ref(), focused));
+    let open = (picked.as_ref()).is_some_and(|(key, card)| {
+        opens(
+            key,
+            card,
+            memory.hidden.as_ref(),
+            focused,
+            settings.call_bar,
+        )
+    });
     let Some((key, card)) = picked.filter(|_| open) else {
         (memory.shown, memory.place, memory.moved) = (None, None, false);
+        memory.closing = false;
         return None;
     };
     if memory.shown.as_ref().map(|(shown, _)| shown) != Some(&key) {
         memory.shown = Some((key.clone(), time));
+        memory.closing = false;
     }
     let since = match (&key, &memory.call) {
         (Key::Call(..), Some((_, since))) => *since,
@@ -271,12 +292,15 @@ fn frame(ctx: &Context, home: &mut Home, memory: &mut Memory) -> Option<Id> {
     } else {
         START_HEIGHT
     };
-    // In the chosen corner of the main screen, growing from it as the content changes,
-    // until the person drags it somewhere else.
+    // Where the person last dragged it; else in the chosen corner of the main screen,
+    // growing from it as the content changes.
     if !memory.moved {
-        let corner = home.voice.audio.settings().call_window_corner;
         let size = Vec2::new(WIDTH, height);
-        memory.place = (memory.screen.or(memory.monitor)).map(|screen| place(screen, corner, size));
+        memory.place = match settings.call_window_place {
+            Some([x, y]) => Some(Pos2::new(x, y)),
+            None => (memory.screen.or(memory.monitor))
+                .map(|screen| place(screen, settings.call_window_corner, size)),
+        };
     }
     let mut builder = ViewportBuilder::default()
         .with_title(t!("call_window.header"))
@@ -294,20 +318,49 @@ fn frame(ctx: &Context, home: &mut Home, memory: &mut Memory) -> Option<Id> {
     ctx.request_repaint_after(Duration::from_secs(1));
     let elapsed = time - since;
     let id = ViewportId::from_hash_of("rusttalk call window");
-    let (action, measured) = ctx.show_viewport_immediate(id, builder, |ui, _class| {
+    let closing = memory.closing;
+    let (action, measured, outer, held) = ctx.show_viewport_immediate(id, builder, |ui, _class| {
+        // The window has no title bar: it moves from anywhere but its buttons, which
+        // are added later and so take the pointer first.
+        let grab = ui
+            .interact(
+                ui.max_rect(),
+                UiId::unique("call window grab"),
+                Sense::drag(),
+            )
+            .on_hover_cursor(CursorIcon::Grab);
         let shown = Frame::new()
             .fill(ui::colors(ui).main)
             .stroke(Stroke::new(1.0, ui::colors(ui).border))
             .inner_margin(Margin::same(PADDING as i8))
             .show(ui, |ui| {
                 ui.set_width(WIDTH - 2.0 * PADDING);
-                body(ui, home, &card, elapsed)
+                body(ui, home, &card, elapsed, closing)
             });
+        let dragged = grab.drag_started() && ui.ctx().viewport_id() != ViewportId::ROOT;
+        if dragged {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
         let closed = ui.input(|input| input.viewport().close_requested());
-        let action = shown.inner.or(closed.then_some(Action::Hide));
-        (action, shown.response.rect.height())
+        let action = (shown.inner)
+            .or(dragged.then_some(Action::Moved))
+            .or(closed.then_some(Action::Hide));
+        let (outer, held) =
+            ui.input(|input| (input.viewport().outer_rect, input.pointer.any_down()));
+        (action, shown.response.rect.height(), outer, held)
     });
     memory.height = measured;
+    // Once a drag ends, the window stays there, also in later calls.
+    if memory.moved
+        && !held
+        && let Some(outer) = outer
+        && memory.place != Some(outer.min)
+    {
+        memory.place = Some(outer.min);
+        let mut settings = home.voice.audio.settings();
+        settings.call_window_place = Some([outer.min.x, outer.min.y]);
+        home.voice.audio.set_settings(settings);
+    }
     let shown = match &key {
         Key::Message(id) => Some(*id),
         Key::Call(..) => None,
@@ -319,9 +372,9 @@ fn frame(ctx: &Context, home: &mut Home, memory: &mut Memory) -> Option<Id> {
 }
 
 /// Whether the window opens for `card`: not when the person closed it, and the bar of
-/// the call this device is in only over other apps.
-fn opens(key: &Key, card: &Card, hidden: Option<&Key>, focused: bool) -> bool {
-    hidden != Some(key) && !(matches!(card, Card::Call { .. }) && focused)
+/// the call this device is in only over other apps, and only while `bar` is on.
+fn opens(key: &Key, card: &Card, hidden: Option<&Key>, focused: bool, bar: bool) -> bool {
+    hidden != Some(key) && !(matches!(card, Card::Call { .. }) && (focused || !bar))
 }
 
 fn apply(
@@ -360,7 +413,15 @@ fn apply(
             }
         }
         Action::Open => open_main(ctx),
-        Action::Hide => memory.hidden = Some(key),
+        Action::AskHide => memory.closing = true,
+        Action::KeepShowing => memory.closing = false,
+        Action::Hide => (memory.hidden, memory.closing) = (Some(key), false),
+        Action::HideForever => {
+            (memory.hidden, memory.closing) = (Some(key), false);
+            let mut settings = home.voice.audio.settings();
+            settings.call_bar = false;
+            home.voice.audio.set_settings(settings);
+        }
         Action::Moved => memory.moved = true,
     }
 }
@@ -412,32 +473,50 @@ fn clock(seconds: f64) -> String {
 }
 
 /// The window's content: a header, who and what, and the buttons.
-fn body(ui: &mut Ui, home: &Home, card: &Card, elapsed: f64) -> Option<Action> {
+fn body(ui: &mut Ui, home: &Home, card: &Card, elapsed: f64, closing: bool) -> Option<Action> {
     let mut action = None;
     let muted = ui::colors(ui).muted;
+    let bar = matches!(card, Card::Call { .. });
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if matches!(card, Card::Call { .. })
-                && ui::small_close(ui, t!("call_window.hide")).clicked()
-            {
-                action = Some(Action::Hide);
+            if bar && !closing && ui::small_close(ui, t!("call_window.hide")).clicked() {
+                action = Some(Action::AskHide);
             }
             let pin = RichText::new("📌").size(ui::TEXT_CAPTION).color(muted);
             ui.add(Label::new(pin).selectable(false))
                 .on_hover_text(t!("call_window.on_top"));
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                // The window has no title bar: the header moves it.
+                // Not selectable, so a drag on it moves the window.
                 let header = Label::new(ui::caption(t!("call_window.header")))
                     .selectable(false)
-                    .truncate()
-                    .sense(Sense::drag());
-                if ui.add(header).drag_started() && ui.ctx().viewport_id() != ViewportId::ROOT {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-                    action = Some(Action::Moved);
-                }
+                    .truncate();
+                ui.add(header);
             });
         });
     });
+    if bar && closing {
+        ui.add_space(ui::SPACE_S);
+        ui.add(Label::new(ui::bold(t!("call_window.hide_ask"))).wrap());
+        let hint = RichText::new(t!("call_window.hide_where"))
+            .size(ui::TEXT_SMALL)
+            .color(muted);
+        ui.add(Label::new(hint).wrap());
+        ui.add_space(ui::SPACE_M);
+        let full = ui.available_width();
+        if ui::wide_button(ui, t!("call_window.hide_once"), true, full).clicked() {
+            action = Some(Action::Hide);
+        }
+        let labels = [t!("call_window.hide_forever"), t!("common.cancel")];
+        let [forever, cancel] = pair(ui, labels, |ui, _, label, width| {
+            ui::wide_button(ui, label, false, width)
+        });
+        if forever {
+            action = Some(Action::HideForever);
+        } else if cancel {
+            action = Some(Action::KeepShowing);
+        }
+        return action;
+    }
     ui.add_space(ui::SPACE_S);
     let (title, subtitle) = card.text(elapsed);
     ui.horizontal(|ui| {
@@ -781,37 +860,62 @@ mod tests {
             person: Some(ANN),
             title: "Ann".into(),
         };
-        assert!(!opens(&call, &bar, None, true));
-        assert!(opens(&call, &bar, None, false));
-        assert!(!opens(&call, &bar, Some(&call), false));
+        assert!(!opens(&call, &bar, None, true, true));
+        assert!(opens(&call, &bar, None, false, true));
+        assert!(!opens(&call, &bar, Some(&call), false, true));
+        // Turned off for good, it never shows.
+        assert!(!opens(&call, &bar, None, false, false));
         // What rings shows over RustTalk too.
         let calling = Card::Calling {
             index: Some(0),
             person: ANN,
             name: "Ann".into(),
         };
-        assert!(opens(&Key::Message([3; 32]), &calling, Some(&call), true));
-        // Its × closes it.
+        assert!(opens(
+            &Key::Message([3; 32]),
+            &calling,
+            Some(&call),
+            true,
+            false
+        ));
+        // Its × asks whether to hide it for this call or for good.
         let (mut app, _sent) = window(Vec2::new(900.0, 600.0), true);
         let screen = app.state_mut().take().unwrap();
+        type State = (Option<Screen>, bool, Vec<&'static str>);
         let mut alone = Harness::builder()
             .with_size(Vec2::new(WIDTH, 300.0))
             .build_ui_state(
-                move |ui, (screen, hide): &mut (Option<Screen>, bool)| {
+                move |ui, (screen, closing, picked): &mut State| {
                     if let Some((home, ..)) = screen {
-                        let action = body(ui, home, &bar, 221.0);
-                        *hide |= matches!(action, Some(Action::Hide));
+                        match body(ui, home, &bar, 221.0, *closing) {
+                            Some(Action::AskHide) => *closing = true,
+                            Some(Action::KeepShowing) => *closing = false,
+                            Some(Action::Hide) => picked.push("once"),
+                            Some(Action::HideForever) => picked.push("forever"),
+                            _ => {}
+                        }
                     }
                 },
-                (None, false),
+                (None, false, Vec::new()),
             );
         ui::install(&alone.ctx);
         alone.state_mut().0 = Some(screen);
         alone.run_steps(2);
         assert!(alone.query_by_label_contains("Connected · 3:41").is_some());
-        alone.get_by_label("Hide for this call").click();
+        alone.get_by_label("Hide the call bar").click();
         alone.run_steps(2);
         assert!(alone.state().1);
+        assert!(alone.query_by_label_contains("Connected · 3:41").is_none());
+        alone.get_by_label("Cancel").click();
+        alone.run_steps(2);
+        assert!(!alone.state().1);
+        alone.get_by_label("Hide the call bar").click();
+        alone.run_steps(2);
+        alone.get_by_label("Only for this call").click();
+        alone.run_steps(2);
+        alone.get_by_label("Don't show again").click();
+        alone.run_steps(2);
+        assert_eq!(alone.state().2, ["once", "forever"]);
     }
 
     #[test]
@@ -908,7 +1012,7 @@ mod tests {
                                 .inner_margin(Margin::same(PADDING as i8))
                                 .show(ui, |ui| {
                                     ui.set_width(WIDTH - 2.0 * PADDING);
-                                    body(ui, home, &card, elapsed);
+                                    body(ui, home, &card, elapsed, false);
                                 });
                         },
                         None,

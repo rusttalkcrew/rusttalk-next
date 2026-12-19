@@ -166,6 +166,11 @@ pub struct Settings {
     pub call_nerd_stats: bool,
     /// The screen corner the call window opens in, on the main screen; this device only.
     pub call_window_corner: Corner,
+    /// Where the person last dragged the call window, in points; `None` opens it in
+    /// `call_window_corner`. This device only.
+    pub call_window_place: Option<[f32; 2]>,
+    /// The bar with mute and hang up over other apps while in a call; this device only.
+    pub call_bar: bool,
     /// The last "Share your screen" choices, kept on this device only: the height
     /// cap (`None` shares at the screen's own size), frame rate and cursor.
     pub screen_height: Option<u32>,
@@ -310,6 +315,8 @@ impl Default for Settings {
             call_show_fps: false,
             call_nerd_stats: false,
             call_window_corner: Corner::default(),
+            call_window_place: None,
+            call_bar: true,
             screen_height: Some(1080),
             screen_fps: 30,
             screen_cursor: true,

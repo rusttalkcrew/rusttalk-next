@@ -476,6 +476,7 @@ pub(super) fn options(phone: bool) -> Vec<(Tab, &'static str, &'static str)> {
             t!("sounds.ringtone_help"),
         ),
         (Tab::Notifications, t!("call_window.section"), ""),
+        (Tab::Notifications, t!("call_window.bar"), ""),
         (
             Tab::Notifications,
             t!("call_window.corner"),
@@ -522,6 +523,7 @@ pub(super) fn options(phone: bool) -> Vec<(Tab, &'static str, &'static str)> {
         t!("settings.desktop_notifications"),
         t!("settings.unfocused_only"),
         t!("call_window.section"),
+        t!("call_window.bar"),
         t!("call_window.corner"),
     ];
     options.retain(|(_, label, _)| !(phone && desktop_only.contains(label)));
