@@ -29,7 +29,7 @@ fn device(who: u8) -> Vec<u8> {
 async fn seeded(dir: &std::path::Path) -> Result<App> {
     let app = app(dir, 5).await?;
     let (channel, dm) = (id(10), id(11));
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO categories VALUES ('category', 0, X'00');
          INSERT INTO channels (id, kind, category_id, position, name_ct)
              VALUES ('{channel}', 'text', 'category', 0, X'00'),
@@ -37,7 +37,7 @@ async fn seeded(dir: &std::path::Path) -> Result<App> {
          INSERT INTO channel_permissions (channel_id, role_id, flags)
              VALUES ('{channel}', 'member', 3), ('{channel}', 'moderator', 3);",
         other = id(12),
-    ))
+    )))
     .execute(&app.db)
     .await?;
     query(

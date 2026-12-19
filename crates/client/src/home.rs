@@ -116,6 +116,8 @@ struct Embeds<'a> {
 const TOOLBAR_BUTTON: Vec2 = Vec2::new(30.0, 26.0);
 
 pub(crate) mod banner_editor;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod call_window;
 mod custom_status;
 mod dm_call;
 pub(crate) mod embed;
@@ -1605,6 +1607,28 @@ impl Home {
             .position(|server| &server.address == address)
     }
 
+    /// The main screen's free area in points, where the call window opens.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) fn main_screen(ctx: &egui::Context, screen: Option<egui::Rect>) {
+        call_window::set_screen(ctx, screen);
+    }
+
+    /// For a minimized window, which gets no `ui` pass: take in what arrived, so a call
+    /// still rings, and ask for one pass when the call window has to open.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) fn minimized(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|input| input.time);
+        while let Ok(update) = self.net.updates.try_recv() {
+            self.apply(ctx, update, now);
+        }
+        if call_window::waiting(ctx, self) {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::RequestPaintWhileHidden,
+            );
+        }
+    }
+
     /// A moderator muting or unmuting this person during a connected call.
     fn server_mute_sound(&mut self) {
         let connected = (self.voice.call.as_ref())
@@ -2865,6 +2889,9 @@ pub fn show(
         call::screen_dialog(ui.ctx(), home);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         call::phone::windows(ui.ctx(), home);
+        // A call still rings in its own window.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        call_window::show(ui.ctx(), home);
         call::terminal::dialog(ui.ctx(), home);
         call::frame(ui.ctx(), home);
         // Settings only show outside full screen, like "Voice settings" in the mic menu.

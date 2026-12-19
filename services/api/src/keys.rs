@@ -227,9 +227,9 @@ const PQ_ROTATION_DUE: &str = "NOT rotate AND (pq_rotated_at IS NULL OR pq_rotat
 /// Whether any scope is due a post-quantum rotation; a plain read, so the hourly check takes
 /// the writer only when there is something to flag.
 pub async fn pq_rotation_due(db: &mut SqliteConnection, now: i64) -> ApiResult<bool> {
-    Ok(query_scalar(&format!(
+    Ok(query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS(SELECT 1 FROM key_scopes WHERE {PQ_ROTATION_DUE})"
-    ))
+    )))
     .bind(now)
     .bind(PQ_ROTATION_RETRY)
     .bind(CLASSIC_ENVELOPE_LEN as i64)
@@ -241,9 +241,9 @@ pub async fn pq_rotation_due(db: &mut SqliteConnection, now: i64) -> ApiResult<b
 /// An older app may take the turn and wrap classic again, so a scope is asked at most once a
 /// week. Returns how many scopes were asked.
 pub async fn request_pq_rotations(db: &mut SqliteConnection, now: i64) -> ApiResult<u64> {
-    Ok(query(&format!(
+    Ok(query(sqlx::AssertSqlSafe(format!(
         "UPDATE key_scopes SET rotate = TRUE, pq_rotated_at = ?1 WHERE {PQ_ROTATION_DUE}"
-    ))
+    )))
     .bind(now)
     .bind(PQ_ROTATION_RETRY)
     .bind(CLASSIC_ENVELOPE_LEN as i64)

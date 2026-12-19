@@ -82,6 +82,10 @@ pub struct Requests {
     pub with: Option<(Url, Id, bool, Option<f64>)>,
     /// When a call last rang, in the window's clock: it rings again every few seconds.
     pub rang: f64,
+    /// The incoming call whose ringing was muted in the call window: it still shows.
+    pub hushed: Option<Id>,
+    /// Whether something rang in the last frame, so the ringtone stops once nothing does.
+    pub ringing: bool,
 }
 
 impl Requests {
