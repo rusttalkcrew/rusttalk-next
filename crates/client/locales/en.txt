@@ -1532,8 +1532,8 @@ completion.mentions = Mention suggestions
 completion.emoji = Emoji suggestions
 
 # crates/client/src/audio.rs
-audio.mic_failed = Can't use your microphone. Pick another one in Settings.
-audio.speakers_failed = Can't use your speakers. Pick others in Settings.
+audio.mic_failed = Can't use your microphone. Pick another one above.
+audio.speakers_failed = Can't use your speakers. Pick others above.
 
 # crates/client/src/home/mentions.rs
 mentions.role = Role

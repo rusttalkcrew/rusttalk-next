@@ -23,6 +23,9 @@ Unreleased under the new version and date.
 - A poke from someone who isn't your friend now waits quietly in their message request, and shows on the Pokes page once you accept it. Poking someone first no longer puts your chat with them under Message requests.
 - Settings → Updates explains in your language how a copy of RustTalk that can't update itself gets new versions, instead of showing an English error.
 - In German, voice is now called "Sprachchat" (and "Stimme" for a person's voice), so it no longer looks like the app language setting "Sprache".
+- Before your first server, the bottom bar shows your name instead of "You". Continue waits until you've pasted an invite, a new invite link shows in full, and Enter sends a poke.
+- Small fixes in Settings: "Show (you) after your name" moved to Layout, a broken microphone points to the picker right above it, and German and Japanese labels no longer get cut off.
+- The Kick question puts Cancel on the left and Kick on the right, like every other dialog.
 
 ## v0.17.0 - 2026-12-15
 
