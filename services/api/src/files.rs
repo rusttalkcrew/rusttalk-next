@@ -544,10 +544,10 @@ pub(crate) async fn unshare_from(
     .await?;
     for id in &ids {
         // A page's newest version may keep the same file; it stays then.
-        query(&format!(
+        query(sqlx::AssertSqlSafe(format!(
             "UPDATE files SET expires_at = created_at + ? WHERE id = ? AND id NOT IN ({})",
             crate::page_files::KEPT
-        ))
+        )))
         .bind(retention)
         .bind(id)
         .execute(&mut *db)
