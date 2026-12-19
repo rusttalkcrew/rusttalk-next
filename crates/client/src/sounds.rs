@@ -44,10 +44,16 @@ pub enum Cue {
     Message,
     /// Someone pokes this person, also outside a call.
     Poked,
+    /// What the caller hears while their DM call rings the other person.
+    Ringback,
+    /// The other person ended a DM call.
+    CallEnded,
+    /// A DM call was declined or not answered.
+    CallDeclined,
 }
 
 impl Cue {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::YouJoined,
         Self::YouLeft,
         Self::ChannelChanged,
@@ -72,7 +78,38 @@ impl Cue {
         Self::Ring,
         Self::Message,
         Self::Poked,
+        Self::Ringback,
+        Self::CallEnded,
+        Self::CallDeclined,
     ];
+
+    /// Still plays while deafened in a call: it is about the call itself, not about
+    /// the people in it.
+    pub fn heard_deafened(self) -> bool {
+        matches!(
+            self,
+            Self::Deafened
+                | Self::Undeafened
+                | Self::Dropped
+                | Self::Reconnecting
+                | Self::Reconnected
+                | Self::CallEnded
+                | Self::CallDeclined
+        )
+    }
+
+    /// Set off by what others in the call do, so many can come at once.
+    pub fn by_others(self) -> bool {
+        matches!(
+            self,
+            Self::PeerJoined
+                | Self::PeerLeft
+                | Self::FriendJoined
+                | Self::PeerStreamStarted
+                | Self::ViewerStarted
+                | Self::ViewerStopped
+        )
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -100,6 +137,9 @@ impl Cue {
             Self::Ring => t!("sounds.ring"),
             Self::Message => t!("sounds.message"),
             Self::Poked => t!("sounds.poked"),
+            Self::Ringback => t!("sounds.ringback"),
+            Self::CallEnded => t!("sounds.call_ended"),
+            Self::CallDeclined => t!("sounds.call_declined"),
         }
     }
 
@@ -141,6 +181,13 @@ impl Cue {
             Self::Message => &[1046.5, 1318.51],
             // High, down and back up, like a tap on the shoulder.
             Self::Poked => &[1318.51, 1046.5, 1318.51],
+            // One low, long tone with a rest, like a phone ringing on the other end:
+            // calmer than the ring, so the caller never mistakes it for an incoming call.
+            Self::Ringback => &[440.0, 440.0, 440.0, 0.0, 0.0],
+            // Falling like the leave chime, from higher up: the other side ended it.
+            Self::CallEnded => &[783.99, 587.33, 392.0],
+            // Three short beeps, like a busy line.
+            Self::CallDeclined => &[480.0, 0.0, 480.0, 0.0, 480.0],
         };
         let volume = volume.clamp(0.0, 1.0);
         let ring = if self == Self::Ring {
@@ -295,7 +342,7 @@ macro_rules! lines {
     };
 }
 
-/// A pack with a line for every cue.
+/// A pack with a line for every cue but the ring: a ringtone says that better than words.
 macro_rules! every_line {
     ($pack:literal) => {
         lines!($pack:
@@ -320,7 +367,6 @@ macro_rules! every_line {
             Undeafened => "undeafened",
             Muted => "muted",
             Unmuted => "unmuted",
-            Ring => "ring",
             Message => "message",
             Poked => "poked",
         )
@@ -507,9 +553,15 @@ impl Snapshot {
                 .difference(&previous.streams)
                 .map(|_| Cue::PeerStreamStarted),
         );
+        // Viewers of a replaced share come back on its new track: not a new viewer.
+        let followed = |person: &Id| {
+            (previous.viewers.iter())
+                .any(|(id, sid)| id == person && !self.viewers.contains(&(*id, sid.clone())))
+        };
         cues.extend(
             self.viewers
                 .difference(&previous.viewers)
+                .filter(|(person, sid)| continuing(sid) || !followed(person))
                 .map(|_| Cue::ViewerStarted),
         );
         cues.extend(
@@ -533,8 +585,9 @@ pub struct Detector {
     switched: bool,
     /// The new call only lets this person listen.
     listen_only: bool,
-    /// The next `end` comes from the server or the connection, not this person.
-    dropped: bool,
+    /// What the next `end` plays in place of the leave sound, when not this person
+    /// ended the call: the server, the connection or the other side of a DM call.
+    ending: Option<Cue>,
 }
 
 impl Detector {
@@ -569,6 +622,11 @@ impl Detector {
         Some(Cue::StreamStopped)
     }
 
+    /// Whether the call was joined, as its first roster said.
+    pub fn joined(&self) -> bool {
+        self.previous.is_some()
+    }
+
     pub fn reconnecting(&mut self) {
         self.resuming = self.previous.is_some();
     }
@@ -585,7 +643,12 @@ impl Detector {
 
     /// The server or the connection is ending the call.
     pub fn dropped(&mut self) {
-        self.dropped = true;
+        self.ending(Cue::Dropped);
+    }
+
+    /// The call is ending for a reason this person didn't choose; `cue` says which.
+    pub fn ending(&mut self, cue: Cue) {
+        self.ending = Some(cue);
     }
 
     /// A moderator moved this person after the server already ended the old call:
@@ -594,15 +657,24 @@ impl Detector {
         self.switched = true;
     }
 
+    /// A switch or move stopped before its join started (a notice, a question, a
+    /// refusal): the next join is a join of its own, not a channel change.
+    pub fn cancel_switch(&mut self) {
+        self.switched = false;
+    }
+
     pub fn end(&mut self) -> Option<Cue> {
         let joined = self.previous.is_some();
-        let (switching, dropped) = (self.switching, self.dropped);
+        let (switching, ending) = (self.switching, self.ending);
         *self = Self::default();
         self.switched = switching;
-        match (joined, switching, dropped) {
-            (false, ..) | (true, true, _) => None,
-            (true, false, true) => Some(Cue::Dropped),
-            (true, false, false) => Some(Cue::YouLeft),
+        match (joined, switching, ending) {
+            (true, true, _) => None,
+            // A join the server refused or that failed: say so, also after a switch
+            // whose old call already ended quietly.
+            (_, _, Some(cue)) => Some(cue),
+            (false, _, None) => None,
+            (true, false, None) => Some(Cue::YouLeft),
         }
     }
 }
@@ -798,6 +870,75 @@ mod tests {
             [Cue::ChannelChanged]
         );
         assert_eq!(detector.end(), Some(Cue::YouLeft));
+    }
+
+    #[test]
+    fn a_failed_join_and_a_dm_call_ended_by_the_other_side_say_so() {
+        let mut detector = Detector::default();
+        // Not let in: no leave sound, but not silence either.
+        detector.dropped();
+        assert_eq!(detector.end(), Some(Cue::Dropped));
+        // A switch whose new channel refuses the join.
+        detector.update(Snapshot::default(), no_friends);
+        detector.switching();
+        assert_eq!(detector.end(), None);
+        detector.dropped();
+        assert_eq!(detector.end(), Some(Cue::Dropped));
+        assert_eq!(
+            detector.update(Snapshot::default(), no_friends),
+            [Cue::YouJoined]
+        );
+        detector.ending(Cue::CallEnded);
+        assert_eq!(detector.end(), Some(Cue::CallEnded));
+        // Leaving by yourself after that is a leave again.
+        detector.update(Snapshot::default(), no_friends);
+        assert_eq!(detector.end(), Some(Cue::YouLeft));
+    }
+
+    #[test]
+    fn a_move_that_never_joins_leaves_no_channel_change_behind() {
+        let mut detector = Detector::default();
+        detector.moved();
+        detector.cancel_switch();
+        assert_eq!(
+            detector.update(Snapshot::default(), no_friends),
+            [Cue::YouJoined]
+        );
+    }
+
+    #[test]
+    fn viewers_following_a_replaced_share_play_nothing() {
+        let (old, new) = (track("old"), track("new"));
+        let before = Snapshot {
+            screen: Some(old.clone()),
+            viewers: HashSet::from([([1; 32], old.clone()), ([2; 32], old)]),
+            ..Snapshot::default()
+        };
+        let after = Snapshot {
+            screen: Some(new.clone()),
+            viewers: HashSet::from([([1; 32], new.clone()), ([2; 32], new.clone())]),
+            ..Snapshot::default()
+        };
+        assert!(after.changes(Some(&before), no_friends).is_empty());
+        // Someone new watching the new share still plays.
+        let more = Snapshot {
+            screen: Some(new.clone()),
+            viewers: HashSet::from([
+                ([1; 32], new.clone()),
+                ([2; 32], new.clone()),
+                ([3; 32], new),
+            ]),
+            ..Snapshot::default()
+        };
+        assert_eq!(more.changes(Some(&after), no_friends), [Cue::ViewerStarted]);
+    }
+
+    #[test]
+    fn deafened_and_crowd_rules_keep_call_news_audible() {
+        assert!(Cue::Dropped.heard_deafened() && Cue::CallEnded.heard_deafened());
+        assert!(!Cue::PeerJoined.heard_deafened() && !Cue::Ring.heard_deafened());
+        assert!(Cue::PeerLeft.by_others() && !Cue::Ring.by_others());
+        assert!(!Cue::Ringback.by_others() && !Cue::YouJoined.by_others());
     }
 
     #[test]

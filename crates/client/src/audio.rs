@@ -934,7 +934,7 @@ impl Audio {
             self.clear_talking();
         }
         if self.shared().muted.swap(on, Relaxed) != on && !self.deafened() {
-            self.play_cue(if on { Cue::Muted } else { Cue::Unmuted });
+            self.alert(if on { Cue::Muted } else { Cue::Unmuted });
         }
     }
 
@@ -955,7 +955,8 @@ impl Audio {
             mixer.cues.clear();
             mixer.cue_until = None;
         }
-        self.play_cue(if on { Cue::Deafened } else { Cue::Undeafened });
+        // A hotkey can toggle these outside a call: that opens the speakers for it.
+        self.alert(if on { Cue::Deafened } else { Cue::Undeafened });
     }
 
     /// Forget queued chimes, for one that turned out wrong.
@@ -970,8 +971,10 @@ impl Audio {
     /// speakers. Returns whether the sound was queued.
     pub fn play_cue(&self, cue: Cue) -> bool {
         let settings = lock(&self.shared().settings);
-        // Deafened people only hear the chimes about deafening itself.
-        if self.deafened() && !matches!(cue, Cue::Deafened | Cue::Undeafened) {
+        // Deafening mutes the call, not what happens to it, and not life outside a call:
+        // a deafen left on after the call must not silence an incoming ring.
+        let in_call = self.shared().voice.load(Relaxed);
+        if self.deafened() && in_call && !cue.heard_deafened() {
             return false;
         }
         let Some(sound) = settings.call_sounds.sound(cue) else {
@@ -986,14 +989,15 @@ impl Audio {
         if mixer.ringing && cue != Cue::Ring {
             mixer.cues.clear();
         }
-        // Keep cues timely if several people join at once or the output stalls.
-        if mixer.cues.len() >= RATE as usize / 2 {
+        // Keep cues timely if several people join at once or the output stalls. Only
+        // what others do piles up; this person's own sounds always play.
+        if cue.by_others() && mixer.cues.len() >= RATE as usize / 2 {
             return false;
         }
         mixer.cues.extend(sound);
         mixer.ringing = cue == Cue::Ring;
-        // A ring is longer, and these two may first have to open the speakers.
-        let secs = if matches!(cue, Cue::Ring | Cue::Message | Cue::Poked) {
+        // A ring is longer, and these may first have to open the speakers.
+        let secs = if matches!(cue, Cue::Ring | Cue::Ringback | Cue::Message | Cue::Poked) {
             2.0
         } else {
             1.0
@@ -1006,8 +1010,12 @@ impl Audio {
 
     /// Ring for a voice request, also outside a call: that opens the speakers for it.
     pub fn ring(&self) {
-        self.play_cue(Cue::Ring);
-        self.refresh();
+        self.alert(Cue::Ring);
+    }
+
+    /// What the caller hears while a DM call they started rings the other side.
+    pub fn ringback(&self) {
+        self.alert(Cue::Ringback);
     }
 
     /// Whether the ringtone is playing, for the settings' Test button.
@@ -1641,9 +1649,8 @@ fn list(host: &Host) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
     (list(host.input_devices()), list(host.output_devices()))
 }
 
-fn pick(host: &Host, id: Option<&str>, input: bool) -> Result<(Device, bool)> {
+fn pick(host: &Host, id: Option<&str>, input: bool) -> Result<Device> {
     let chosen = id.and_then(|id| host.device_by_id(&id.parse::<DeviceId>().ok()?));
-    let is_selected = id.is_none() || chosen.is_some();
     if id.is_some() && chosen.is_none() {
         tracing::warn!("saved audio device missing, using the default");
     }
@@ -1655,7 +1662,6 @@ fn pick(host: &Host, id: Option<&str>, input: bool) -> Result<(Device, bool)> {
                 host.default_output_device()
             }
         })
-        .map(|device| (device, is_selected))
         .ok_or_else(|| anyhow!("no audio device"))
 }
 
@@ -1721,7 +1727,7 @@ fn open_input(
     mic: SyncSender<Mic>,
     error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<Stream> {
-    let (device, _) = pick(host, id, true)?;
+    let device = pick(host, id, true)?;
     let supported = config(&device, true)?;
     let format = supported.sample_format();
     let config = low_latency(&supported);
@@ -1793,7 +1799,7 @@ fn open_output(
     mic: SyncSender<Mic>,
     error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<Stream> {
-    let (device, play_cues) = pick(host, id, false)?;
+    let device = pick(host, id, false)?;
     let supported = config(&device, false)?;
     let format = supported.sample_format();
     let config = low_latency(&supported);
@@ -1804,9 +1810,9 @@ fn open_output(
         "speakers opened"
     );
     let stream = match format {
-        SampleFormat::F32 => play::<f32>(&device, config, shared, mic, error, play_cues),
-        SampleFormat::I16 => play::<i16>(&device, config, shared, mic, error, play_cues),
-        SampleFormat::I32 => play::<i32>(&device, config, shared, mic, error, play_cues),
+        SampleFormat::F32 => play::<f32>(&device, config, shared, mic, error),
+        SampleFormat::I16 => play::<i16>(&device, config, shared, mic, error),
+        SampleFormat::I32 => play::<i32>(&device, config, shared, mic, error),
         other => return Err(anyhow!("unsupported sample format {other}")),
     }?;
     stream.play()?;
@@ -1819,7 +1825,6 @@ fn play<T: SizedSample + FromSample<i16>>(
     shared: &Arc<Shared>,
     mic: SyncSender<Mic>,
     error: impl FnMut(cpal::Error) + Send + 'static,
-    play_cues: bool,
 ) -> Result<Stream> {
     let channels = usize::from(config.channels);
     let rate = config.sample_rate;
@@ -1834,7 +1839,7 @@ fn play<T: SizedSample + FromSample<i16>>(
             shared.output_delay.store(delay, Relaxed);
             let frames = data.len() / channels;
             while ready.len() < frames {
-                let chunk = mix(&shared, play_cues);
+                let chunk = mix(&shared);
                 if rate == RATE {
                     ready.extend(&chunk);
                 } else {
@@ -1860,12 +1865,10 @@ fn play<T: SizedSample + FromSample<i16>>(
 }
 
 /// 10 ms of all tracks at their streams' volumes.
-fn mix(shared: &Shared, play_cues: bool) -> [i16; FRAME] {
+/// Cues play on a default device standing in for a missing saved one too, like the
+/// voices: an incoming ring must not go silent because a headset was unplugged.
+fn mix(shared: &Shared) -> [i16; FRAME] {
     let mut mixer = lock(&shared.mixer);
-    // Remote voices can fall back to the default device when a saved device is missing.
-    if !play_cues {
-        mixer.cues.clear();
-    }
     let mut phone = lock(&shared.phone);
     mix_tracks(&mut mixer, shared.deafened.load(Relaxed), phone.as_mut())
 }
