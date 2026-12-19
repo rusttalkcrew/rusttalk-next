@@ -303,7 +303,7 @@ impl Button {
             Self::Call(enabled) => {
                 let tip = t!("dm_call.call_name", name = name);
                 ui.add_enabled_ui(enabled, |ui| {
-                    ui::icon_button(ui, "ðŸ“ž", &tip, ui::Look::Plain, size)
+                    ui::icon_button(ui, "📞", &tip, ui::Look::Plain, size)
                 })
                 .inner
                 .clicked()
