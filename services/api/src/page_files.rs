@@ -96,11 +96,11 @@ pub(crate) async fn refresh(app: &App, db: &mut SqliteConnection, channel: &str)
     .await?;
     const NEWEST: &str = "SELECT p.file_id FROM page_files p JOIN messages m ON m.id = p.message_id
          WHERE m.sequence = (SELECT MAX(sequence) FROM messages WHERE channel_id = ?)";
-    query(&format!(
+    query(sqlx::AssertSqlSafe(format!(
         "UPDATE files SET expires_at = created_at + ?
          WHERE channel_id = ? AND expires_at = ? AND id NOT IN (SELECT id FROM shared_files)
              AND id NOT IN ({NEWEST})"
-    ))
+    )))
     .bind(retention)
     .bind(channel)
     .bind(i64::MAX)
@@ -108,9 +108,9 @@ pub(crate) async fn refresh(app: &App, db: &mut SqliteConnection, channel: &str)
     .execute(&mut *db)
     .await?;
     // An already expired file stays expired.
-    query(&format!(
+    query(sqlx::AssertSqlSafe(format!(
         "UPDATE files SET expires_at = ? WHERE channel_id = ? AND expires_at > ? AND id IN ({NEWEST})"
-    ))
+    )))
     .bind(i64::MAX)
     .bind(channel)
     .bind(now)

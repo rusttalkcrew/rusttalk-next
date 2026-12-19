@@ -150,6 +150,12 @@ fn lookup(lang: Lang, key: &str) -> Option<&'static str> {
     find(&TABLES, lang, key)
 }
 
+/// The text for `key` in `lang`, for tests that check every language.
+#[cfg(test)]
+pub fn text_in(lang: Lang, key: &str) -> &'static str {
+    lookup(lang, key).expect("every key has English text")
+}
+
 fn find<'a>(tables: &'a [Table], lang: Lang, key: &str) -> Option<&'a str> {
     (tables[lang as usize].get(key))
         .or_else(|| tables[Lang::En as usize].get(key))

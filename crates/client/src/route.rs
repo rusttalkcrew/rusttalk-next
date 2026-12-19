@@ -42,7 +42,9 @@ const MAX_FIELD_WIDTH: f32 = 460.0;
 const POLL: Duration = Duration::from_millis(80);
 
 /// Account files that indicate an existing profile created before per-app routing existed.
-const EXISTING_PROFILE_FILES: [&str; 3] = ["servers.json", "sync.json", "keystore.json"];
+/// Not `keystore.json`: the key store writes it at every start, before the route is chosen,
+/// so closing the app on the route step would otherwise connect Direct next time.
+const EXISTING_PROFILE_FILES: [&str; 2] = ["servers.json", "sync.json"];
 
 #[derive(Clone)]
 struct StoreContext {
@@ -1468,6 +1470,47 @@ mod tests {
                 ..
             }
         ));
+        reset();
+    }
+
+    #[test]
+    fn closing_on_the_route_step_still_asks_for_a_route_next_start() {
+        let _guard = ROUTE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The first start wrote keystore.json and the lock file, then the app was closed
+        // on the route step: no route was chosen, so the next start asks again.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("keystore.json"), br#"{"storage":null}"#).unwrap();
+        fs::write(dir.path().join("identity.lock"), b"").unwrap();
+        assert_eq!(
+            init(dir.path(), "RustTalk-test-closed-on-route"),
+            InitState::Onboarding
+        );
+        assert_eq!(route::snapshot().status, RouteStatus::Pending);
+        assert!(route::http_proxy().is_err());
+        assert!(init_blocking(dir.path(), "RustTalk-test-closed-on-route").is_err());
+
+        // A profile from before routing that has an account keeps connecting Direct.
+        for file in EXISTING_PROFILE_FILES {
+            let old = tempfile::tempdir().unwrap();
+            fs::write(old.path().join("keystore.json"), b"{}").unwrap();
+            fs::write(old.path().join(file), b"[]").unwrap();
+            route::enter_pending();
+            assert_eq!(
+                init(old.path(), "RustTalk-test-old"),
+                InitState::Ready,
+                "{file}"
+            );
+            assert!(
+                matches!(
+                    route::snapshot().status,
+                    RouteStatus::Active {
+                        kind: RouteKind::Direct,
+                        ..
+                    }
+                ),
+                "{file}"
+            );
+        }
         reset();
     }
 

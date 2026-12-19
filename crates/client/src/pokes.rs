@@ -4,7 +4,7 @@
 //! over every server both people share. The history of received and sent pokes
 //! stays on this device only (`pokes.json`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -56,18 +56,35 @@ impl Pokes {
         }
     }
 
-    /// Newest first.
-    pub fn list(&self) -> impl Iterator<Item = &Poke> {
-        self.list.iter().rev()
+    /// Newest first, without those still waiting in a message request: pokes from
+    /// the people in `waiting`, whose DMs don't show yet.
+    pub fn list<'a>(&'a self, waiting: &'a HashSet<Id>) -> impl Iterator<Item = &'a Poke> {
+        (self.list.iter().rev()).filter(|poke| !waits(poke, waiting))
     }
 
-    pub fn unread(&self) -> usize {
-        self.list.iter().filter(|poke| !poke.read).count()
+    /// Their pokes, newest first, for the message request card.
+    pub fn from<'a>(&'a self, person: &'a Id) -> impl Iterator<Item = &'a Poke> {
+        (self.list.iter().rev()).filter(move |poke| poke.incoming && poke.person == *person)
     }
 
-    pub fn mark_read(&mut self) {
-        if self.unread() > 0 {
-            self.list.iter_mut().for_each(|poke| poke.read = true);
+    /// Everyone who poked this person.
+    pub fn senders(&self) -> HashSet<Id> {
+        (self.list.iter())
+            .filter(|poke| poke.incoming)
+            .map(|poke| poke.person)
+            .collect()
+    }
+
+    pub fn unread(&self, waiting: &HashSet<Id>) -> usize {
+        self.list(waiting).filter(|poke| !poke.read).count()
+    }
+
+    /// Those waiting stay unread, so they count once their request is accepted.
+    pub fn mark_read(&mut self, waiting: &HashSet<Id>) {
+        if self.unread(waiting) > 0 {
+            (self.list.iter_mut())
+                .filter(|poke| !waits(poke, waiting))
+                .for_each(|poke| poke.read = true);
             self.save();
         }
     }
@@ -111,6 +128,11 @@ impl Pokes {
     }
 }
 
+/// A poke from someone whose DMs wait under Message requests (#876).
+fn waits(poke: &Poke, waiting: &HashSet<Id>) -> bool {
+    poke.incoming && waiting.contains(&poke.person)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,10 +162,11 @@ mod tests {
         assert!(pokes.add(poke(5, 2, 130), true, 130));
         // A minute after the first, one more fits.
         assert!(pokes.add(poke(6, 1, 161), true, 161));
-        assert_eq!(pokes.unread(), 5);
-        pokes.mark_read();
-        assert_eq!(pokes.unread(), 0);
-        let newest: Vec<u8> = pokes.list().map(|poke| poke.id[0]).collect();
+        let none = HashSet::new();
+        assert_eq!(pokes.unread(&none), 5);
+        pokes.mark_read(&none);
+        assert_eq!(pokes.unread(&none), 0);
+        let newest: Vec<u8> = pokes.list(&none).map(|poke| poke.id[0]).collect();
         assert_eq!(newest, [6, 5, 3, 2, 1]);
     }
 
@@ -151,14 +174,43 @@ mod tests {
     fn old_pokes_loaded_from_history_are_read() {
         let mut pokes = Pokes::default();
         let now = 10 * FRESH;
+        let none = HashSet::new();
         assert!(pokes.add(poke(1, 1, now - FRESH - 1), false, now));
         assert!(pokes.add(poke(2, 2, now - 60), false, now));
-        assert_eq!(pokes.unread(), 1);
+        assert_eq!(pokes.unread(&none), 1);
         let sent = Poke {
             incoming: false,
             ..poke(3, 1, now)
         };
         assert!(pokes.add(sent, true, now));
-        assert_eq!(pokes.unread(), 1);
+        assert_eq!(pokes.unread(&none), 1);
+    }
+
+    /// A stranger's poke waits with their message request (#876): off the list and
+    /// the badge, unread until the request is accepted.
+    #[test]
+    fn pokes_in_a_message_request_wait_unread() {
+        let mut pokes = Pokes::default();
+        assert!(pokes.add(poke(1, 1, 100), true, 100));
+        assert!(pokes.add(poke(2, 2, 110), true, 110));
+        // One I sent to the stranger still lists.
+        let sent = Poke {
+            incoming: false,
+            ..poke(3, 1, 120)
+        };
+        assert!(pokes.add(sent, true, 120));
+        assert_eq!(pokes.senders(), HashSet::from([[1; 32], [2; 32]]));
+        let waiting = HashSet::from([[1; 32]]);
+        let listed: Vec<u8> = pokes.list(&waiting).map(|poke| poke.id[0]).collect();
+        assert_eq!(listed, [3, 2]);
+        let theirs: Vec<u8> = pokes.from(&[1; 32]).map(|poke| poke.id[0]).collect();
+        assert_eq!(theirs, [1]);
+        assert_eq!(pokes.unread(&waiting), 1);
+        pokes.mark_read(&waiting);
+        assert_eq!(pokes.unread(&waiting), 0);
+        // Accepted: it lists and counts like any other.
+        let none = HashSet::new();
+        assert_eq!(pokes.list(&none).count(), 3);
+        assert_eq!(pokes.unread(&none), 1);
     }
 }

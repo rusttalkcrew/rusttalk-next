@@ -590,7 +590,44 @@ impl eframe::App for App<'_> {
         let _ = back;
     }
 
-    fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // A minimized window gets no `ui` pass, yet a call must still show.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Screen::Home(home) = &mut self.screen
+            && frame
+                .winit_window()
+                .is_some_and(|window| window.is_minimized() == Some(true))
+        {
+            home.minimized(ctx);
+        }
+        // The call window opens on the main screen, which only the system knows.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Screen::Home(_) = &self.screen
+            && let Some(window) = frame.winit_window()
+        {
+            let screen = (window
+                .primary_monitor()
+                .or_else(|| window.current_monitor()))
+            .map(|monitor| {
+                let scale = monitor.scale_factor() as f32 * ctx.zoom_factor();
+                let (at, size) = (monitor.position(), monitor.size());
+                #[cfg(windows)]
+                let (min, max) = work_area().unwrap_or((
+                    [at.x, at.y],
+                    [at.x + size.width as i32, at.y + size.height as i32],
+                ));
+                #[cfg(not(windows))]
+                let (min, max) = (
+                    [at.x, at.y],
+                    [at.x + size.width as i32, at.y + size.height as i32],
+                );
+                let point = |[x, y]: [i32; 2]| egui::pos2(x as f32 / scale, y as f32 / scale);
+                egui::Rect::from_min_max(point(min), point(max))
+            });
+            crate::home::Home::main_screen(ctx, screen);
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let _ = ctx;
         // eframe reports frame time after painting and showing the first frame.
         if frame.info().cpu_usage.is_some() {
             self.window_started.set(true);
@@ -938,6 +975,29 @@ fn restore(ui: &mut Ui, words: &mut Zeroizing<String>, error: Option<&str>) -> O
     primary(ui, t!("app.sign_in"))
         .clicked()
         .then_some(Action::Continue)
+}
+
+/// The main screen without the taskbar, in pixels: the call window opens in it.
+#[cfg(windows)]
+fn work_area() -> Option<([i32; 2], [i32; 2])> {
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{
+            SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        },
+    };
+    let mut area = RECT::default();
+    // SAFETY: SPI_GETWORKAREA writes one RECT to the pointer, which outlives the call.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut area).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()?;
+    Some(([area.left, area.top], [area.right, area.bottom]))
 }
 
 #[cfg(test)]

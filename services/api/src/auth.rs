@@ -292,13 +292,15 @@ pub async fn check_public_limit(
         PublicLimit::OpenJoin => ("open_joins", "open_join_limit", 25, 5),
     };
     let ip = limit_key(ip);
-    query(&format!("DELETE FROM {table} WHERE expires_at <= ?"))
-        .bind(at)
-        .execute(&mut *db)
-        .await?;
-    let (total, from_ip): (i64, i64) = query_as(&format!(
+    query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {table} WHERE expires_at <= ?"
+    )))
+    .bind(at)
+    .execute(&mut *db)
+    .await?;
+    let (total, from_ip): (i64, i64) = query_as(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*), COUNT(*) FILTER (WHERE ip = ?) FROM {table}"
-    ))
+    )))
     .bind(&ip)
     .fetch_one(db)
     .await?;
@@ -388,10 +390,10 @@ pub(crate) async fn redeem(
 ) -> ApiResult<()> {
     let code = decode::<16>(invite)?;
     // A creator who lost the right gets the same answer as an unknown code.
-    let (id, owner, remaining): (String, bool, i64) = query_as(&format!(
+    let (id, owner, remaining): (String, bool, i64) = query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, is_owner, remaining_uses FROM invites
          WHERE code_hash = ? AND expires_at > ? AND {CREATOR_CAN_INVITE}"
-    ))
+    )))
     .bind(hash(&code).as_slice())
     .bind(at)
     .fetch_optional(&mut *db)
