@@ -40,7 +40,7 @@ pub async fn open(dir: &Path) -> Result<SqlitePool> {
         .connect_with(options)
         .await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    tx.ensure_migrations_table().await?;
+    tx.ensure_migrations_table("_sqlx_migrations").await?;
     query("CREATE TEMP TABLE upgrading_to_calendar AS SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 34)")
         .execute(&mut *tx).await?;
     let migrations = sqlx::migrate!();
@@ -449,7 +449,9 @@ mod tests {
                         35,
                         "calendar delegation".into(),
                         sqlx::migrate::MigrationType::Simple,
-                        include_str!("../preview/0035_calendar_delegation.sql").into(),
+                        sqlx::SqlStr::from_static(include_str!(
+                            "../preview/0035_calendar_delegation.sql"
+                        )),
                         false,
                     ));
                 }
