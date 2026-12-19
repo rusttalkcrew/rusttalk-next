@@ -11,7 +11,7 @@ Unreleased under the new version and date.
 
 ## Unreleased
 
-- Call sounds fit what happens: new sounds when a DM call rings out, is declined or is ended by the other person, a sound when a join fails or you're kicked, no more double or stuck sounds, incoming calls still ring after you left a call deafened, and voice announcements play the ringtone instead of saying "Voice request".
+- Call sounds fit what happens: new sounds when a DM call rings out, is declined or is ended by the other person, a sound when a join fails or you're kicked, no more double or stuck sounds, incoming calls still ring after you left a call deafened, voice announcements play the ringtone instead of saying "Voice request", and asking someone into your voice channel plays the calling sound, not the ringtone.
 - A new Sound panel beside Members shows every voice and shared sound in the call, with its own volume and a live level, and a dot when someone starts sharing sound.
 - Channel headers are tidier: Chat, Files and Gallery are tabs, and a voice channel's view options are in one View menu.
 - Quiet channels and DMs get a new post-quantum key once everyone in them has an app that supports it.

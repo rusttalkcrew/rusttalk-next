@@ -56,7 +56,8 @@ impl Home {
         let name = self.servers[index].member_name(&person);
         self.requests.asked(*id, person, name, sent, None);
         self.servers[index].send(Command::Ring);
-        self.voice.audio.ring();
+        // The one asking hears that it calls out, like a DM call; the call rings.
+        self.voice.audio.ringback();
     }
 
     /// Only on the channel's own server, which the other person needs anyway.
